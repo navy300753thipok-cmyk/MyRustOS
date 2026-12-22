@@ -4,6 +4,7 @@
 A Unix-like x86_64 operating system written from scratch in Rust, as a learning project.
 
 - Kernel: preemptive multitasking, own heap, ring-3 programs with system calls, ATA/AHCI/USB (xHCI) drivers, FAT32
+- Users: login screen, Linux-style accounts, groups and file permissions, sudo
 - Desktop: windows, Dock, Files, Terminal, Text Editor, System Monitor, games, Thai font and keyboard
 - Network: own TCP/IP stack, HTTPS (rustls), text browser, NetSurf with basic JavaScript
 - Boots from BIOS (GRUB) and UEFI (own loader)

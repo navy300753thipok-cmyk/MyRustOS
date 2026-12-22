@@ -8,5 +8,6 @@ user/out/
 __pycache__/
 # the virtual disk: holds the user's own files
 disk.img
+disk-*.img
 *.ppm
 serial.log

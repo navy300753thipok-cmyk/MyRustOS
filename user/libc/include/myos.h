@@ -10,7 +10,8 @@ enum {
     SYS_WIN_TITLE = 23, SYS_HTTP = 24, SYS_STAT = 25, SYS_MKDIR = 26, SYS_LISTDIR = 27,
     /* threads: use pthread.h */
     SYS_THREAD_CREATE = 32, SYS_THREAD_EXIT = 33, SYS_FUTEX_WAIT = 34, SYS_FUTEX_WAKE = 35, SYS_SET_TLS = 36,
-    SYS_GETTID = 37, SYS_THREAD_COUNT = 38, SYS_YIELD = 39, SYS_CORES = 40
+    SYS_GETTID = 37, SYS_THREAD_COUNT = 38, SYS_YIELD = 39, SYS_CORES = 40,
+    SYS_GETUID = 41, SYS_CHMOD = 42, SYS_CHOWN = 43, SYS_STAT_FULL = 44, SYS_USER = 45
 };
 
 static inline long __syscall(long n, long a, long b, long c, long d) {

@@ -13,6 +13,8 @@ use crate::calc::{self, Calculator};
 use crate::calendar::{self, Calendar};
 use crate::viewer::{self, Viewer};
 use crate::webview::{self, WebView};
+use crate::login::Login;
+use crate::users::{self, User};
 use crate::usergfx::{self, UserWin};
 use crate::clock::{self, Clock};
 use crate::editor::{self, Editor};
@@ -327,6 +329,7 @@ enum Target {
 #[derive(Clone, Copy, PartialEq)]
 enum StartTarget {
     App(usize),
+    LogOut,
     Restart,
     ShutDown,
 }
@@ -339,9 +342,9 @@ const DOCK_SEP: i32 = 18; // ช่องว่างก่อนถังขย
 const DESKTOP_CFG: &str = "desktop.cfg";
 
 // อ่านตำแหน่งไอคอนที่จำไว้: (ชื่อ, col, row)
-fn saved_positions() -> Vec<(String, i32, i32)> {
+fn saved_positions(home: &str) -> Vec<(String, i32, i32)> {
     let fs = FS.lock();
-    let Ok(data) = fs.read(DESKTOP_CFG) else { return Vec::new() };
+    let Ok(data) = fs.read(&crate::fs::join(home, DESKTOP_CFG)) else { return Vec::new() };
     let text = String::from_utf8_lossy(data);
     text.lines()
         .filter_map(|line| {
@@ -361,6 +364,7 @@ struct DesktopIcon {
     name: String,
     col: i32, // คอลัมน์นับจากขวา (0 = ชิดขวาสุด)
     row: i32,
+    is_dir: bool,
 }
 
 // แอปที่ปักไว้ใน Dock (หน้าต่างของแอปอื่นที่เปิดอยู่ต่อท้ายให้เอง)
@@ -460,6 +464,9 @@ enum Cursor {
 }
 
 pub struct Desktop {
+    login: Option<Login>, // Some = ยังไม่มีใครล็อกอิน: เห็นแค่หน้าล็อกอิน
+    user: String,         // ชื่อคนที่ล็อกอินอยู่
+    home: String,         // บ้านของเขา (path เต็ม): ไอคอนบน desktop = ของในนี้
     windows: Vec<Option<Window>>, // ช่องที่ปิดไปแล้วเป็น None (เอากลับมาใช้ใหม่ได้ เลข slot ของบานอื่นจึงไม่เปลี่ยน)
     order: Vec<usize>,            // ลำดับซ้อน: order[0] ล่างสุด, ตัวสุดท้ายบนสุด
     width: i32,
@@ -502,6 +509,9 @@ const NO_RECT: Rect = Rect::new(0, 0, 0, 0);
 impl Desktop {
     const fn new() -> Desktop {
         Desktop {
+            login: None,
+            user: String::new(),
+            home: String::new(),
             windows: Vec::new(),
             order: Vec::new(),
             width: 0,
@@ -543,10 +553,64 @@ impl Desktop {
         self.pointer_x = self.width / 2;
         self.pointer_y = self.height / 2;
         self.clock = Some(rtc::now());
+        // ตั้งแต่นี้ desktop ไม่ใช่ root แล้ว: เป็น "ไม่มีใคร" จนกว่าจะล็อกอิน
+        crate::tasks::set_cred(users::Cred::NOBODY);
+        self.login = Some(Login::new());
+        self.mark_all();
+    }
+
+    // ล็อกอินสำเร็จ: desktop (และทุกอย่างที่เปิดจากมัน) ทำในนามของผู้ใช้คนนี้
+    fn start_session(&mut self, user: User) {
+        crate::tasks::set_cred(users::cred_of(&user));
+        serial_println!("login: {} (uid {})", user.name, user.uid);
+        self.login = None;
+        self.user = user.name;
+        self.home = user.home;
         self.wallpaper = wallpaper::load();
         self.sync_icons();
         self.open(AppKind::Terminal);
         self.mark_all();
+    }
+
+    // ออกจากระบบ: ปิดทุกหน้าต่าง (terminal ปิด = โปรแกรมและงานที่สั่งจากมันหยุดด้วย) แล้วกลับไปหน้าล็อกอิน
+    fn log_out(&mut self) {
+        let unsaved = self.windows.iter().flatten().any(|w| matches!(&w.app, App::Editor(e) if e.is_modified()));
+        if unsaved {
+            self.show_toast(String::from("Save or close your open text files first"));
+            return;
+        }
+        self.windows.clear();
+        self.order.clear();
+        self.icons.clear();
+        self.chosen_icons.clear();
+        self.selected_icon = None;
+        self.renaming = None;
+        self.menu = None;
+        self.drag = None;
+        self.snap = None;
+        self.switcher = None;
+        self.start_open = false;
+        self.net_menu_open = false;
+        self.clipboard = None; // ของที่คัดลอกไว้เป็นของคนเก่า คนใหม่ต้องไม่เห็น
+        crate::clipboard::set("");
+        crate::tasks::set_cred(users::Cred::NOBODY);
+        let mut login = Login::new();
+        login.choose(&self.user);
+        self.login = Some(login);
+        self.user.clear();
+        self.home.clear();
+        self.wallpaper = 0;
+        self.mark_all();
+    }
+
+    // path เต็มของไอคอน
+    fn icon_path(&self, i: usize) -> Option<String> {
+        self.icons.get(i).map(|icon| crate::fs::join(&self.home, &icon.name))
+    }
+
+    // ชื่อโฟลเดอร์สำหรับแสดงในข้อความแจ้งเตือน
+    fn place_name(&self, dir: &str) -> String {
+        if dir == self.home { String::from("Home") } else if dir.is_empty() { String::from("Computer") } else { String::from(crate::fs::base_name(dir)) }
     }
 
     fn mark(&mut self, r: Rect) {
@@ -616,9 +680,15 @@ impl Desktop {
                 t.start();
                 self.open_window(kind, "Terminal", App::Terminal(t), terminal::PIXEL_WIDTH, terminal::PIXEL_HEIGHT);
             }
-            AppKind::Files => self.open_files(""),
+            AppKind::Files => {
+                let home = self.home.clone();
+                self.open_files(&home)
+            }
             AppKind::About => self.open_window(kind, "About", App::About, 460, 270),
-            AppKind::Editor => self.open_editor("untitled.txt"),
+            AppKind::Editor => {
+                let path = crate::fs::join(&self.home, "untitled.txt");
+                self.open_editor(&path)
+            }
             AppKind::Snake => self.open_window(kind, "Snake", App::Snake(Snake::new()), snake::PIXEL_WIDTH, snake::PIXEL_HEIGHT),
             AppKind::Mines => self.open_window(kind, "Minesweeper", App::Mines(Mines::new()), mines::PIXEL_WIDTH, mines::PIXEL_HEIGHT),
             AppKind::Calendar => {
@@ -631,7 +701,7 @@ impl Desktop {
             AppKind::Browser => self.open_browser(None),
             AppKind::Web => self.open_web(None),
             AppKind::User => self.open_terminal_app(),
-            AppKind::Viewer => self.open_files(""), // เลือกรูปจาก Files ก่อน
+            AppKind::Viewer => self.open(AppKind::Files), // เลือกรูปจาก Files ก่อน
             AppKind::Network => self.open_window(
                 kind,
                 "Network Settings",
@@ -741,7 +811,7 @@ impl Desktop {
     }
 
     fn open_editor(&mut self, name: &str) {
-        let title = alloc::format!("{} - Text Editor", name);
+        let title = alloc::format!("{} - Text Editor", crate::fs::base_name(name));
         self.open_window(AppKind::Editor, &title, App::Editor(Editor::open(name)), editor::PIXEL_WIDTH, editor::PIXEL_HEIGHT);
     }
 
@@ -889,6 +959,16 @@ impl Desktop {
         self.pointer_x = (self.pointer_x + event.dx).clamp(0, self.width - 1);
         self.pointer_y = (self.pointer_y - event.dy).clamp(0, self.height - 1); // dy บวก = ขึ้น
 
+        if let Some(login) = &mut self.login {
+            // หน้าล็อกอิน: มีแค่คลิกซ้าย
+            if event.buttons.left && !self.left_down {
+                login.click(self.pointer_x, self.pointer_y, self.width, self.height);
+                self.mark_all();
+            }
+            self.left_down = event.buttons.left;
+            self.right_down = event.buttons.right;
+            return;
+        }
         self.update_drag();
         if (event.dx != 0 || event.dy != 0) && self.drag.is_none() {
             self.pointer_over_program();
@@ -1148,12 +1228,13 @@ impl Desktop {
                         Some(None) => {}
                         None if !self.on_bars(px, py) => {
                             // ปล่อยบน desktop: บนไอคอนโฟลเดอร์ = ใส่โฟลเดอร์นั้น, ที่ว่าง = ย้ายมาที่ราก (โผล่บน desktop ตรงนั้น)
-                            let folder = self.icon_at(px, py).and_then(|i| self.icons.get(i)).map(|i| i.name.clone()).filter(|n| FS.lock().is_dir(n));
+                            let folder = self.icon_at(px, py).filter(|&i| self.icons[i].is_dir).and_then(|i| self.icon_path(i));
+                            let home = self.home.clone();
                             match folder {
                                 Some(f) => self.move_all_into(&paths, &f),
-                                None if paths.len() > 1 => self.move_all_into(&paths, ""),
+                                None if paths.len() > 1 => self.move_all_into(&paths, &home),
                                 None => {
-                                    self.move_into(&path, "");
+                                    self.move_into(&path, &home);
                                     self.sync_icons();
                                     let name = String::from(crate::fs::base_name(&path));
                                     let (col, row) = self.cell_at(px, py);
@@ -1231,6 +1312,10 @@ impl Desktop {
             self.mark(self.taskbar());
             match item {
                 Some(StartTarget::App(i)) => self.activate(START_APPS[i].1),
+                Some(StartTarget::LogOut) => {
+                    self.log_out();
+                    return;
+                }
                 Some(StartTarget::Restart) => outb(0x64, 0xFE), // สั่งรีเซ็ตเครื่องผ่านชิปคีย์บอร์ด
                 Some(StartTarget::ShutDown) => {
                     outw(0x604, 0x2000); // พอร์ตปิดเครื่องของ QEMU (เครื่องจริงต้องใช้ ACPI ซึ่งยังไม่มี)
@@ -1394,12 +1479,13 @@ impl Desktop {
 
     // เปิดถังขยะ: มีหน้าต่าง Files ที่ดูถังอยู่แล้ว = ยกขึ้นมา ไม่งั้นเปิดใหม่
     fn open_trash(&mut self) {
+        let bin = crate::fs::join(&self.home, crate::fs::TRASH);
         let existing = self.windows_of(AppKind::Files).into_iter().find(|&s| {
-            matches!(&self.windows[s], Some(Window { app: App::Files(f), .. }) if f.dir == crate::fs::TRASH)
+            matches!(&self.windows[s], Some(Window { app: App::Files(f), .. }) if f.dir == bin)
         });
         match existing {
             Some(slot) => self.bring_to_front(slot),
-            None => self.open_files(crate::fs::TRASH),
+            None => self.open_files(&bin),
         }
     }
 
@@ -1568,7 +1654,7 @@ impl Desktop {
         self.focus_desktop();
         let hit = self.icon_at(x, y);
         self.select_icon(hit);
-        let hit_dir = hit.and_then(|i| self.icons.get(i)).map_or(false, |icon| FS.lock().is_dir(&icon.name));
+        let hit_dir = hit.and_then(|i| self.icons.get(i)).map_or(false, |icon| icon.is_dir);
         let items = match hit {
             Some(i) => vec![
                 item("Open", "Enter", MenuCmd::Open(i), true),
@@ -1602,6 +1688,11 @@ impl Desktop {
     // ---------- แป้นพิมพ์ ----------
 
     pub fn key(&mut self, key: Key) {
+        if let Some(login) = &mut self.login {
+            login.key(key);
+            self.mark_all();
+            return;
+        }
         // เมนูคลิกขวาเปิดอยู่: แป้นอะไรก็ปิดเมนู (Esc ปิดแล้วจบ)
         if self.menu.is_some() && !matches!(key, Key::LanguageChanged) {
             self.close_menu();
@@ -1677,7 +1768,7 @@ impl Desktop {
                     _ => {}
                 }
             } else if key == Key::Delete && !self.chosen_icons.is_empty() {
-                let names = self.chosen_icons.clone();
+                let names = self.chosen_paths();
                 self.trash_paths(&names);
                 self.chosen_icons.clear();
             }
@@ -1692,6 +1783,7 @@ impl Desktop {
         let Some(slot) = self.focused() else { return };
         let mut close = false; // แอปขอปิดหน้าต่าง
         let mut files_changed = false; // ไฟล์เปลี่ยน แอป Files ต้องวาดใหม่
+        let mut request_cred = crate::tasks::cred(); // คนที่สั่ง (sudo edit = root)
         let mut request = None; // terminal ขอให้เปิดแอปอื่น
         let mut area = NO_RECT;
         let mut title_changed = false;
@@ -1705,6 +1797,7 @@ impl Desktop {
                     t.key(key);
                     close = t.wants_close;
                     files_changed = core::mem::take(&mut t.files_changed); // อ่านแล้วตั้งกลับเป็น false
+                    request_cred = t.request_cred;
                     request = t.request.take(); // take = เอาค่าออกจาก Option ทิ้ง None ไว้แทน
                 }
                 App::Editor(e) => {
@@ -1772,7 +1865,10 @@ impl Desktop {
             self.mark(self.taskbar());
         }
         match request {
-            Some(Request::Edit(name)) => self.open_editor(&name),
+            Some(Request::Edit(name)) => {
+                let _as = crate::tasks::AsUser::new(request_cred); // Editor จำไว้ว่าเปิดในนามใคร
+                self.open_editor(&name)
+            }
             Some(Request::View(path)) => self.open_path(&path),
             Some(Request::Snake) => self.open(AppKind::Snake),
             Some(Request::Calculator) => self.open(AppKind::Calculator),
@@ -1871,6 +1967,15 @@ impl Desktop {
 
     pub fn tick(&mut self) {
         crate::sound::tick(crate::pic::ticks()); // ถึงเวลาปิดเสียง beep แล้วหรือยัง
+        if let Some(login) = &mut self.login {
+            let (changed, user) = login.update();
+            if changed {
+                self.mark_all();
+            }
+            if let Some(user) = user {
+                self.start_session(user);
+            }
+        }
         self.sync_program_windows();
         // งานเบื้องหลังที่จบแล้ว: terminal ที่สั่งงานแจ้งผล, คืน stack ของงานที่จบ
         let mut changed = NO_RECT;
@@ -1886,7 +1991,7 @@ impl Desktop {
         crate::tasks::reap();
 
         // ไฟล์เปลี่ยน (สร้าง/ลบ/เปลี่ยนชื่อ จาก terminal, editor, wget ...) = จัดไอคอนบน desktop ใหม่
-        if FS.lock().version() != self.fs_version {
+        if self.login.is_none() && FS.lock().version() != self.fs_version {
             self.close_menu(); // เลขไอคอนในเมนูอาจไม่ตรงแล้ว
             self.sync_icons();
         }
@@ -1953,6 +2058,7 @@ impl Desktop {
         let edges = match self.drag {
             Some(Drag::Resize { edges, .. }) => edges,
             Some(Drag::Move { .. }) | Some(Drag::Icon { .. }) | Some(Drag::Row { .. }) | Some(Drag::Band { .. }) | Some(Drag::Select { .. }) => 0,
+            None if self.login.is_some() => 0,
             None if self.start_open || self.net_menu_open || self.menu.is_some() || self.taskbar().contains(self.pointer_x, self.pointer_y) => 0,
             None => {
                 let (x, y) = (self.pointer_x, self.pointer_y);
@@ -1979,6 +2085,10 @@ impl Desktop {
 
     fn draw(&self, c: &mut Canvas) {
         wallpaper::draw(c, self.wallpaper, self.width, self.height);
+        if let Some(login) = &self.login {
+            login.draw(c, self.width, self.height);
+            return;
+        }
         self.draw_icons(c);
 
         let focused = self.active_window();
@@ -2016,7 +2126,7 @@ impl Desktop {
         // ไอคอนที่กำลังลาก วาดทับทุกอย่างตามเมาส์
         if let Some(Drag::Icon { index, ghost, .. }) = self.drag {
             if let Some(icon) = self.icons.get(index).filter(|_| !ghost.is_empty()) {
-                draw_desktop_icon(c, ghost, &icon.name, true, false, None);
+                draw_desktop_icon(c, ghost, icon, true, false, None);
             }
         }
         // กรอบเลือกไอคอน: ฟ้าโปร่ง + ขอบ
@@ -2208,7 +2318,8 @@ impl Desktop {
         let dragging_over = self.drag_carries_files() && self.over_trash(self.pointer_x, self.pointer_y);
         let lifted = self.hot == Some(trash) || dragging_over;
         let y = dock.y + DOCK_PAD - if lifted { 6 } else { 0 };
-        let full = FS.try_lock().map_or(false, |fs| fs.list_dir(crate::fs::TRASH).iter().any(|e| !crate::fs::is_hidden(&e.name)));
+        let bin = crate::fs::join(&self.home, crate::fs::TRASH);
+        let full = FS.try_lock().map_or(false, |fs| fs.list_dir(&bin).iter().any(|e| !crate::fs::is_hidden(&e.name)));
         draw_dock_trash(c, trash.x, y, full, dragging_over);
         if lifted {
             draw_tooltip(c, trash, dock.y, "Trash");
@@ -2247,6 +2358,7 @@ impl Desktop {
         let y = m.bottom() - 48;
         out.push((Rect::new(m.right() - 24 - 116, y + 8, 116, 32), StartTarget::ShutDown));
         out.push((Rect::new(m.right() - 24 - 116 - 8 - 96, y + 8, 96, 32), StartTarget::Restart));
+        out.push((Rect::new(m.right() - 24 - 116 - 8 - 96 - 8 - 92, y + 8, 92, 32), StartTarget::LogOut));
         out
     }
 
@@ -2267,6 +2379,14 @@ impl Desktop {
                     draw_icon(c, r.x + (r.w - 40) / 2, r.y + 10, 40, action_icon(action));
                     c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 58, label, TASKBAR_TEXT);
                 }
+                StartTarget::LogOut => {
+                    // ประตู + ลูกศรออก
+                    let (x, y) = (r.x + 10, r.y + 9);
+                    c.stroke_rect(Rect::new(x, y, 9, 14), TASKBAR_TEXT);
+                    c.fill_rect(Rect::new(x + 6, y + 6, 10, 2), TASKBAR_TEXT);
+                    c.fill_rect(Rect::new(x + 13, y + 4, 2, 6), TASKBAR_TEXT);
+                    c.draw_text(r.x + 34, r.y + 8, "Log out", TASKBAR_TEXT);
+                }
                 StartTarget::Restart | StartTarget::ShutDown => {
                     let label = if target == StartTarget::Restart { "Restart" } else { "Shut down" };
                     // ไอคอนปุ่มเปิด/ปิด: วงกลมกลวง + ขีดตั้ง
@@ -2283,8 +2403,8 @@ impl Desktop {
         let y = m.bottom() - 48;
         c.blend_rect(Rect::new(m.x + 1, y, m.w - 2, 47), BLACK, 50);
         c.fill_circle(m.x + 40, y + 24, 13, Rgb(90, 96, 112));
-        c.draw_char(m.x + 36, y + 16, b'r', WHITE, None);
-        c.draw_text(m.x + 62, y + 16, "root", TASKBAR_TEXT);
+        c.draw_char(m.x + 36, y + 16, self.user.bytes().next().unwrap_or(b'?'), WHITE, None);
+        c.draw_text(m.x + 62, y + 16, &self.user, TASKBAR_TEXT);
     }
 
     // ---------- เมนูเน็ต ----------
@@ -2419,29 +2539,32 @@ impl Desktop {
 
     // ทำให้ไอคอนตรงกับไฟล์จริง: ไฟล์ที่หายไปเอาไอคอนออก ไฟล์ใหม่ลงช่องว่าง ไอคอนเดิมอยู่ที่เดิม
     fn sync_icons(&mut self) {
-        let (version, names) = {
+        let (version, entries) = {
             let fs = FS.lock();
-            // ของในโฟลเดอร์ราก (ไฟล์ + โฟลเดอร์) ยกเว้นไฟล์ตั้งค่า
-            let names: Vec<String> = fs.list_dir("").into_iter().filter(|e| !crate::fs::is_hidden(&e.name)).map(|e| e.name).collect();
-            (fs.version(), names)
+            // ของในบ้านของผู้ใช้ (ไฟล์ + โฟลเดอร์) ยกเว้นไฟล์ตั้งค่า
+            let entries: Vec<crate::fs::Entry> = fs.list_dir(&self.home).into_iter().filter(|e| !crate::fs::is_hidden(&e.name)).collect();
+            (fs.version(), entries)
         }; // ปลดล็อก FS ตรงนี้
-        let saved = saved_positions();
+        let names: Vec<&String> = entries.iter().map(|e| &e.name).collect();
+        let saved = saved_positions(&self.home);
         self.fs_version = version;
         // จำ "ชื่อ" ที่เลือก/กำลังเปลี่ยนชื่อไว้ เพราะเลขลำดับอาจเลื่อนหลังลบไอคอน
         let selected = self.selected_icon.and_then(|i| self.icons.get(i)).map(|icon| icon.name.clone());
         let renaming = self.renaming.take().and_then(|(i, text)| self.icons.get(i).map(|icon| (icon.name.clone(), text)));
-        self.icons.retain(|icon| names.contains(&icon.name));
-        self.chosen_icons.retain(|n| names.contains(n));
+        self.icons.retain(|icon| names.contains(&&icon.name));
+        self.chosen_icons.retain(|n| names.contains(&n));
         let mut added = false;
-        for name in names {
-            if self.find_icon(&name).is_none() {
+        for crate::fs::Entry { name, is_dir, .. } in entries {
+            if let Some(i) = self.find_icon(&name) {
+                self.icons[i].is_dir = is_dir; // ลบไฟล์แล้วสร้างโฟลเดอร์ชื่อเดิม = รูปเปลี่ยน
+            } else {
                 // เคยจำตำแหน่งไว้ (และช่องยังว่าง) = กลับไปที่เดิม ไม่งั้นช่องว่างช่องแรก
                 let remembered = saved.iter().find(|(n, ..)| *n == name).map(|&(_, c, r)| (c, r));
                 let (col, row) = match remembered {
                     Some((c, r)) if !self.cell_taken(c, r) && r < self.icon_rows() => (c, r),
                     _ => self.free_cell(),
                 };
-                self.icons.push(DesktopIcon { name, col, row });
+                self.icons.push(DesktopIcon { name, col, row, is_dir });
                 added = true;
             }
         }
@@ -2485,9 +2608,10 @@ impl Desktop {
         for icon in &self.icons {
             text.push_str(&alloc::format!("{} {} {}\n", icon.col, icon.row, icon.name));
         }
+        let path = crate::fs::join(&self.home, DESKTOP_CFG);
         let mut fs = FS.lock();
-        if fs.read(DESKTOP_CFG).map_or(true, |old| old != text.as_bytes()) {
-            let _ = fs.write(DESKTOP_CFG, text.as_bytes(), false);
+        if fs.read(&path).map_or(true, |old| old != text.as_bytes()) {
+            let _ = fs.write(&path, text.as_bytes(), false);
         }
     }
 
@@ -2499,9 +2623,9 @@ impl Desktop {
         let (col, row) = self.cell_at(ghost.x + ghost.w / 2, ghost.y + ghost.h / 2);
         // วางบนไอคอนโฟลเดอร์ (ที่ไม่ใช่ตัวเอง) = ย้ายเข้าไปในโฟลเดอร์นั้น
         if let Some(target) = self.icons.iter().position(|icon| icon.col == col && icon.row == row) {
-            let (name, folder) = (self.icons[index].name.clone(), self.icons[target].name.clone());
-            if target != index && FS.lock().is_dir(&folder) {
-                self.move_into(&name, &folder);
+            if target != index && self.icons[target].is_dir {
+                let (Some(path), Some(folder)) = (self.icon_path(index), self.icon_path(target)) else { return };
+                self.move_into(&path, &folder);
                 self.mark(self.work());
                 return; // ไอคอนหายจาก desktop ตอน sync_icons ใน tick ถัดไป
             }
@@ -2591,11 +2715,11 @@ impl Desktop {
 
     // เปิดไฟล์: หน้าเว็บ (.html) เปิดใน Browser ที่เหลือเปิดใน Text Editor
     fn open_icon(&mut self, i: usize) {
-        let Some(name) = self.icons.get(i).map(|icon| icon.name.clone()) else { return };
-        if FS.lock().is_dir(&name) {
-            self.open_files(&name); // โฟลเดอร์ = เปิดแอป Files ข้างใน
+        let Some(path) = self.icon_path(i) else { return };
+        if self.icons[i].is_dir {
+            self.open_files(&path); // โฟลเดอร์ = เปิดแอป Files ข้างใน
         } else {
-            self.open_path(&name);
+            self.open_path(&path);
         }
     }
 
@@ -2607,10 +2731,14 @@ impl Desktop {
         self.sync_icons();
     }
 
-    // ไอคอนนี้ + ทุกตัวที่เลือกไว้ด้วยกัน (ถ้าไอคอนนี้อยู่ในกลุ่ม) ไม่งั้นแค่ตัวนี้
+    fn chosen_paths(&self) -> Vec<String> {
+        self.chosen_icons.iter().map(|n| crate::fs::join(&self.home, n)).collect()
+    }
+
+    // path เต็มของไอคอนนี้ + ทุกตัวที่เลือกไว้ด้วยกัน (ถ้าไอคอนนี้อยู่ในกลุ่ม) ไม่งั้นแค่ตัวนี้
     fn icon_group(&self, i: usize) -> Vec<String> {
         let Some(name) = self.icons.get(i).map(|icon| icon.name.clone()) else { return Vec::new() };
-        if self.chosen_icons.len() > 1 && self.chosen_icons.contains(&name) { self.chosen_icons.clone() } else { vec![name] }
+        if self.chosen_icons.len() > 1 && self.chosen_icons.contains(&name) { self.chosen_paths() } else { vec![crate::fs::join(&self.home, &name)] }
     }
 
     fn icon_chosen(&self, i: usize) -> bool {
@@ -2633,9 +2761,10 @@ impl Desktop {
     fn trash_paths(&mut self, paths: &[String]) {
         let mut done = 0;
         let mut error = None;
+        let bin = users::trash_dir();
         for path in paths {
             // ดิสก์ USB (/mnt) ไม่มีถังขยะ: ลบจริง
-            let result = if crate::fs::is_mounted(path) { crate::fs::remove_tree_any(path).map(|_| String::new()) } else { FS.lock().trash(path) };
+            let result = if crate::fs::is_mounted(path) { crate::fs::remove_tree_any(path).map(|_| String::new()) } else { FS.lock().trash(path, &bin) };
             match result {
                 Ok(_) => done += 1,
                 Err(e) => error = Some(alloc::format!("Can't delete {}: {}", crate::fs::base_name(path), e)),
@@ -2712,7 +2841,7 @@ impl Desktop {
             Some(task) => {
                 crate::tasks::detach(task); // ไม่มีใครรอผล จบแล้วล้างเอง
                 let verb = if cut { "Moving" } else { "Copying" };
-                let place = if dir.is_empty() { "Home" } else { crate::fs::base_name(dir) };
+                let place = self.place_name(dir);
                 self.show_toast(alloc::format!("{} {} to {}...", verb, files::items_text(count), place));
             }
             None => self.show_toast(String::from("Too many tasks running")),
@@ -2739,12 +2868,13 @@ impl Desktop {
                 continue; // ที่เดิม หรือย้ายโฟลเดอร์เข้าไปในตัวเอง
             }
             let to = FS.lock().free_name(dir, crate::fs::base_name(path));
-            if crate::fs::rename_any(path, &to).is_ok() {
-                moved += 1;
+            match crate::fs::rename_any(path, &to) {
+                Ok(()) => moved += 1,
+                Err(e) => self.show_toast(alloc::format!("Can't move {}: {}", crate::fs::base_name(path), e)),
             }
         }
         if moved > 0 {
-            let place = if dir.is_empty() { "Home" } else { crate::fs::base_name(dir) };
+            let place = self.place_name(dir);
             self.show_toast(alloc::format!("Moved {} to {}", files::items_text(moved), place));
         }
     }
@@ -2760,12 +2890,12 @@ impl Desktop {
             return;
         }
         let result = if crate::fs::in_trash(dir) {
-            if crate::fs::is_mounted(path) { crate::fs::remove_tree_any(path).map(|_| ()) } else { FS.lock().trash(path).map(|_| ()) }
+            if crate::fs::is_mounted(path) { crate::fs::remove_tree_any(path).map(|_| ()) } else { let bin = users::trash_dir(); FS.lock().trash(path, &bin).map(|_| ()) }
         } else {
             let to = FS.lock().free_name(dir, &name);
             crate::fs::rename_any(path, &to)
         };
-        let place = if dir.is_empty() { String::from("Home") } else if crate::fs::in_trash(dir) { String::from("the Trash") } else { String::from(crate::fs::base_name(dir)) };
+        let place = if crate::fs::in_trash(dir) { String::from("the Trash") } else { self.place_name(dir) };
         match result {
             Ok(()) => self.show_toast(alloc::format!("Moved {} to {}", name, place)),
             Err(e) => self.show_toast(alloc::format!("Can't move {}: {}", name, e)),
@@ -2778,9 +2908,10 @@ impl Desktop {
         // (1..) = นับ 1, 2, 3, ... ไม่รู้จบ แล้ว find เอาชื่อแรกที่ยังไม่มีใครใช้
         let name = (1..)
             .map(|n| if n == 1 { alloc::format!("{}{}", base, ext) } else { alloc::format!("{}{}{}", base, n, ext) })
-            .find(|n| !FS.lock().exists(n))
+            .find(|n| !FS.lock().exists(&crate::fs::join(&self.home, n)))
             .unwrap_or_default();
-        let result = if folder { FS.lock().mkdir(&name) } else { FS.lock().create(&name).map(|_| ()) };
+        let path = crate::fs::join(&self.home, &name);
+        let result = if folder { FS.lock().mkdir(&path) } else { FS.lock().create(&path).map(|_| ()) };
         if let Err(e) = result {
             self.show_toast(alloc::format!("Can't create file: {}", e));
             return;
@@ -2868,7 +2999,7 @@ impl Desktop {
         if text == old || text.is_empty() {
             return;
         }
-        let result = FS.lock().rename(&old, &text);
+        let result = FS.lock().rename(&crate::fs::join(&self.home, &old), &crate::fs::join(&self.home, &text));
         match result {
             Ok(()) => {
                 self.icons[i].name = text; // เปลี่ยนชื่อไอคอนเลย จะได้อยู่ช่องเดิม
@@ -2923,24 +3054,18 @@ impl Desktop {
         match cmd {
             MenuCmd::Open(i) => self.open_icon(i),
             MenuCmd::OpenInBrowser(i) => {
-                if let Some(name) = self.icons.get(i).map(|icon| icon.name.clone()) {
-                    self.open_browser(Some(alloc::format!("file:{}", name)));
+                if let Some(path) = self.icon_path(i) {
+                    self.open_browser(Some(alloc::format!("file:{}", path)));
                 }
             }
             MenuCmd::Rename(i) => self.start_rename(i),
             MenuCmd::Delete(i) => self.delete_icon(i),
             MenuCmd::Properties(i) => {
-                if let Some(name) = self.icons.get(i).map(|icon| icon.name.clone()) {
-                    let text = {
-                        let fs = FS.lock();
-                        if fs.is_dir(&name) {
-                            alloc::format!("{}  -  folder, {}", name, files::items_text(fs.count_in(&name)))
-                        } else {
-                            let size = fs.read(&name).map(|d| d.len()).unwrap_or(0);
-                            alloc::format!("{}  -  {}", name, files::size_text(size))
-                        }
-                    };
-                    self.show_toast(text);
+                if let Some(path) = self.icon_path(i) {
+                    let info = { let fs = FS.lock(); fs.stat(&path).map(|e| (e, fs.count_in(&path))) };
+                    if let Ok((e, inside)) = info {
+                        self.show_toast(files::describe(&e, inside));
+                    }
                 }
             }
             MenuCmd::NewTextFile => self.new_item(x, y, false),
@@ -2951,10 +3076,14 @@ impl Desktop {
                     self.clipboard = Some((names, matches!(cmd, MenuCmd::Cut(_))));
                 }
             }
-            MenuCmd::Paste => self.paste_into(""),
+            MenuCmd::Paste => {
+                let home = self.home.clone();
+                self.paste_into(&home);
+            }
             MenuCmd::OpenTrash => self.open_trash(),
             MenuCmd::EmptyTrash => {
-                FS.lock().empty_trash();
+                let bin = users::trash_dir();
+                FS.lock().empty_trash(&bin);
                 self.show_toast(String::from("Trash emptied"));
             }
             MenuCmd::FilesCopy(slot) | MenuCmd::FilesCut(slot) | MenuCmd::FilesPaste(slot) => {
@@ -3054,7 +3183,7 @@ impl Desktop {
             }
             // filter บน Option: เอาข้อความที่พิมพ์อยู่ถ้ากำลังเปลี่ยนชื่อไอคอนนี้
             let rename = self.renaming.as_ref().filter(|(j, _)| *j == i).map(|(_, t)| (t.as_str(), self.rename_fresh));
-            draw_desktop_icon(c, r, &icon.name, self.icon_chosen(i), self.hot == Some(r), rename);
+            draw_desktop_icon(c, r, icon, self.icon_chosen(i), self.hot == Some(r), rename);
         }
     }
 }
@@ -3065,14 +3194,15 @@ fn icon_paint_area(r: Rect) -> Rect {
 
 // วาดไอคอนไฟล์หนึ่งตัว: รูปกระดาษ + ชื่อสองบรรทัดใต้รูป
 // เลือกอยู่ = กรอบเทารอบรูป + ชื่อมีพื้นน้ำเงิน (แบบ Mac)
-fn draw_desktop_icon(c: &mut Canvas, r: Rect, name: &str, selected: bool, hot: bool, rename: Option<(&str, bool)>) {
+fn draw_desktop_icon(c: &mut Canvas, r: Rect, icon: &DesktopIcon, selected: bool, hot: bool, rename: Option<(&str, bool)>) {
+    let name = icon.name.as_str();
     let pic = Rect::new(r.x + (r.w - 48) / 2, r.y + 2, 48, 46);
     if selected {
         blend_round(c, pic, BLACK, 80);
     } else if hot {
         blend_round(c, pic, WHITE, 36);
     }
-    if FS.try_lock().map_or(false, |fs| fs.is_dir(name)) {
+    if icon.is_dir {
         files::draw_folder(c, pic.x + 4, pic.y + 8, 40, false);
     } else {
         draw_file_icon(c, pic.x + 4, pic.y + 3, name);

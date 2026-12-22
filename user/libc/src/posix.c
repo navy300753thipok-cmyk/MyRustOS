@@ -24,11 +24,13 @@ static long check(long r) {
 /* ---- files and folders ---- */
 
 int stat(const char *path, struct stat *st) {
-    unsigned long info[2];
-    if (check(__syscall(SYS_STAT, (long)path, (long)strlen(path), (long)info, 0)) < 0) return -1;
+    unsigned long info[5]; /* size, is a folder, mode, owner, group */
+    if (check(__syscall(SYS_STAT_FULL, (long)path, (long)strlen(path), (long)info, 0)) < 0) return -1;
     memset(st, 0, sizeof *st);
     st->st_size = (off_t)info[0];
-    st->st_mode = info[1] ? (S_IFDIR | 0755) : (S_IFREG | 0644);
+    st->st_mode = (info[1] ? S_IFDIR : S_IFREG) | (mode_t)info[2];
+    st->st_uid = (uid_t)info[3];
+    st->st_gid = (gid_t)info[4];
     st->st_nlink = 1;
     st->st_blksize = 4096;
     st->st_blocks = (st->st_size + 511) / 512;
@@ -47,7 +49,15 @@ int fstat(int fd, struct stat *st) {
 }
 int mkdir(const char *path, mode_t mode) { (void)mode; return (int)check(__syscall(SYS_MKDIR, (long)path, (long)strlen(path), 0, 0)); }
 mode_t umask(mode_t mask) { (void)mask; return 022; }
-int access(const char *path, int mode) { struct stat st; (void)mode; return stat(path, &st); }
+int access(const char *path, int mode) {
+    struct stat st;
+    if (stat(path, &st) < 0) return -1;
+    if (getuid() == 0) return 0;
+    int shift = st.st_uid == getuid() ? 6 : st.st_gid == getgid() ? 3 : 0;
+    if ((((int)st.st_mode >> shift) & mode & 7) == (mode & 7)) return 0;
+    errno = EACCES;
+    return -1;
+}
 int unlink(const char *path) { return remove(path); }
 int rmdir(const char *path) { return remove(path); }
 char *getcwd(char *buf, size_t size) {
@@ -171,14 +181,18 @@ int select(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *timeout) {
 /* ---- process ---- */
 
 pid_t getpid(void) { return (pid_t)__syscall(SYS_GETPID, 0, 0, 0, 0); }
-uid_t getuid(void) { return 0; }
-uid_t geteuid(void) { return 0; }
+uid_t getuid(void) { return (uid_t)(__syscall(SYS_GETUID, 0, 0, 0, 0) & 0xffffffff); }
+uid_t geteuid(void) { return getuid(); }
+gid_t getgid(void) { return (gid_t)(__syscall(SYS_GETUID, 0, 0, 0, 0) >> 32); }
+gid_t getegid(void) { return getgid(); }
+int chmod(const char *path, mode_t mode) { return (int)check(__syscall(SYS_CHMOD, (long)path, (long)strlen(path), mode & 01777, 0)); }
+int chown(const char *path, uid_t uid, gid_t gid) {
+    return (int)check(__syscall(SYS_CHOWN, (long)path, (long)strlen(path), (long)((unsigned long)(unsigned)uid | (unsigned long)(unsigned)gid << 32), 0));
+}
 long sysconf(int name) {
     if (name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF) return __syscall(SYS_CORES, 0, 0, 0, 0);
     return name == _SC_PAGESIZE ? 4096 : -1;
 }
-int setenv(const char *name, const char *value, int overwrite) { (void)name; (void)value; (void)overwrite; return 0; }
-int unsetenv(const char *name) { (void)name; return 0; }
 long random(void) { return rand(); }
 void srandom(unsigned seed) { srand(seed); }
 div_t div(int a, int b) { div_t r = { a / b, a % b }; return r; }

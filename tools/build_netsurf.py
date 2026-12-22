@@ -278,7 +278,7 @@ FB_IMAGES = {
     **{f"throbber{i}": f"throbber/throbber{i}.png" for i in range(9)},
 }
 
-# files NetSurf reads at run time; main_myos.c writes them to /.netsurf/res
+# files NetSurf reads at run time; main_myos.c writes them to $HOME/.netsurf/res
 RESOURCES = {
     "Messages": None,  # made from resources/FatMessages
     "Choices": None,   # our default options
@@ -461,8 +461,8 @@ NETSURF_DEFINES = [
     "-DNETSURF_LOG_LEVEL=WARNING",
     "-Dutf8proc_normalize_utf32=utf8proc_normalise",  # libutf8proc 1.3 spells it the British way
     '-DNETSURF_BUILTIN_LOG_FILTER="(level:WARNING)"',
-    '-DNETSURF_BUILTIN_VERBOSE_FILTER="(level:VERBOSE)"', '-DNETSURF_FB_RESPATH="/.netsurf/res"',
-    '-DNETSURF_FB_FONTPATH="/.netsurf/fonts"', "-DSTMTEXPR=1",
+    '-DNETSURF_BUILTIN_VERBOSE_FILTER="(level:VERBOSE)"', '-DNETSURF_FB_RESPATH="${HOME}/.netsurf/res"',
+    '-DNETSURF_FB_FONTPATH="${HOME}/.netsurf/fonts"', "-DSTMTEXPR=1",
 ] + [f'-DNETSURF_FB_FONT_{k}="none"' for k in (
     "SANS_SERIF", "SANS_SERIF_BOLD", "SANS_SERIF_ITALIC", "SANS_SERIF_ITALIC_BOLD", "SERIF", "SERIF_BOLD",
     "MONOSPACE", "MONOSPACE_BOLD", "CURSIVE", "FANTASY")]

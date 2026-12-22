@@ -27,8 +27,9 @@ pub fn find(name: &str) -> Option<usize> {
 
 // อ่านค่าที่บันทึกไว้ ("wallpaper=night") ไม่มีไฟล์หรืออ่านไม่ออกใช้ตัวแรก
 pub fn load() -> usize {
+    let path = crate::fs::join(&crate::users::home(), SETTINGS_FILE); // แต่ละคนมีพื้นหลังของตัวเอง
     let fs = FS.lock();
-    let Ok(data) = fs.read(SETTINGS_FILE) else { return 0 };
+    let Ok(data) = fs.read(&path) else { return 0 };
     let text = core::str::from_utf8(data).unwrap_or("");
     text.lines()
         .filter_map(|line| line.strip_prefix("wallpaper=")) // strip_prefix = ตัดคำนำหน้าออก ถ้าไม่ได้ขึ้นต้นแบบนั้นได้ None
@@ -38,7 +39,8 @@ pub fn load() -> usize {
 
 pub fn save(index: usize) {
     let text = format!("wallpaper={}\n", WALLPAPERS[index].name);
-    let _ = FS.lock().write(SETTINGS_FILE, text.as_bytes(), false);
+    let path = crate::fs::join(&crate::users::home(), SETTINGS_FILE);
+    let _ = FS.lock().write(&path, text.as_bytes(), false);
 }
 
 pub fn draw(c: &mut Canvas, index: usize, width: i32, height: i32) {

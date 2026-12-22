@@ -72,7 +72,7 @@ pub struct WebView {
 impl WebView {
     pub fn new(address: Option<String>) -> WebView {
         // ที่อยู่ของ webhost: ไฟล์ webhost.cfg (บรรทัดแรก เช่น 192.168.1.20:8765) ไม่มี = ค่ามาตรฐานของ QEMU
-        let host = crate::fs::read_any("webhost.cfg")
+        let host = crate::fs::read_any(&crate::fs::join(&crate::users::home(), "webhost.cfg"))
             .ok()
             .and_then(|d| String::from_utf8(d).ok())
             .map(|s| String::from(s.lines().next().unwrap_or("").trim()))

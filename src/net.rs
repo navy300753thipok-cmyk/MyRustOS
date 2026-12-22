@@ -271,6 +271,8 @@ pub fn set_dns(dns: Option<Ip>) {
         s.dns_override = dns;
         s.dns_cache.clear(); // คำตอบเก่ามาจาก DNS ตัวเดิม
     });
+    // ใครที่นั่งอยู่หน้าเครื่องตั้งค่าเน็ตได้ (แบบ desktop ของ Linux) แต่ตัวไฟล์เป็นของระบบ
+    let _root = crate::tasks::AsUser::root();
     let mut fs = crate::fs::FS.lock();
     match dns {
         Some(ip) => {

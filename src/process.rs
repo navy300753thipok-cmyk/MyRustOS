@@ -270,7 +270,7 @@ fn errno(e: crate::fs::FsError) -> i64 {
         ReadOnly => EROFS,
         DiskFull => ENOSPC,
         TooBig => EFBIG,
-        CrossDisk => EACCES,
+        CrossDisk | Denied => EACCES,
         DiskIo | Damaged | Stopped => EIO,
     }
 }
@@ -676,8 +676,14 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         27 => {
             // รายชื่อในโฟลเดอร์: "d" หรือ "f" + ชื่อ + \0 ต่อกันไป คืนจำนวนไบต์ (ที่ไม่พอ = -ERANGE)
             let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, p)) else { return -EINVAL };
-            if !path.is_empty() && !crate::fs::FS.lock().is_dir(&path) {
-                return -ENOENT;
+            {
+                let fs = crate::fs::FS.lock();
+                if !path.is_empty() && !fs.is_dir(&path) {
+                    return -ENOENT;
+                }
+                if let Err(e) = fs.check(&path, crate::fs::R | crate::fs::X) {
+                    return errno(e);
+                }
             }
             let list = crate::fs::FS.lock().list_dir(&path);
             let mut data = Vec::new();
@@ -747,6 +753,52 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             0
         }
         40 => tasks::cores() as i64,
+        // ---------- ผู้ใช้และสิทธิ์ ----------
+        41 => {
+            let cred = tasks::cred();
+            (cred.uid as i64) | ((cred.gid as i64) << 32)
+        }
+        42 | 43 => {
+            // 42 chmod(path, len, mode), 43 chown(path, len, uid | gid << 32) ค่า u32::MAX = ไม่เปลี่ยน
+            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, p)) else { return -EINVAL };
+            let mut fs = crate::fs::FS.lock();
+            let result = if number == 42 {
+                fs.chmod(&path, c as u16)
+            } else {
+                fs.stat(&path).and_then(|e| {
+                    let keep = |new: u32, old: u32| if new == u32::MAX { old } else { new };
+                    fs.chown(&path, keep(c as u32, e.meta.uid), keep((c >> 32) as u32, e.meta.gid))
+                })
+            };
+            result.map_or_else(errno, |_| 0)
+        }
+        44 => {
+            // stat แบบเต็ม: เขียน u64 5 ช่องลง c = ขนาด, เป็นโฟลเดอร์, mode, uid, gid
+            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, p)) else { return -EINVAL };
+            let Some(out) = user_slice(c, 40) else { return -EINVAL };
+            let found = crate::fs::FS.lock().stat(&path);
+            match found {
+                Ok(e) => {
+                    let values = [e.size as u64, e.is_dir as u64, e.meta.mode as u64, e.meta.uid as u64, e.meta.gid as u64];
+                    for (chunk, v) in out.chunks_exact_mut(8).zip(values) {
+                        chunk.copy_from_slice(&v.to_le_bytes());
+                    }
+                    0
+                }
+                Err(e) => errno(e),
+            }
+        }
+        45 => {
+            // ชื่อผู้ใช้ + \0 + บ้าน (/home/ชื่อ) ให้ getenv("USER") / getenv("HOME") ของ libc
+            let Some(out) = user_slice(a, b) else { return -EINVAL };
+            let Some(user) = crate::users::by_uid(tasks::cred().uid) else { return -ENOENT };
+            let text = format!("{}\0/{}", user.name, user.home);
+            if text.len() > out.len() {
+                return -ERANGE;
+            }
+            out[..text.len()].copy_from_slice(text.as_bytes());
+            text.len() as i64
+        }
         _ => -1, // ไม่รู้จักบริการนี้
     }
 }
@@ -927,6 +979,13 @@ fn open(pid: u32, path: String, flags: u64) -> i64 {
             Err(e) => return errno(e),
         }
     };
+    // ไฟล์ที่มีอยู่แล้ว: ตรวจสิทธิ์เขียนตั้งแต่เปิด (ไม่งั้นโปรแกรมจะรู้ว่าเขียนไม่ได้ตอนปิดไฟล์ ซึ่งสายไป)
+    if writable {
+        match crate::fs::FS.lock().check(&path, crate::fs::W) {
+            Ok(()) | Err(crate::fs::FsError::NotFound) => {}
+            Err(e) => return errno(e),
+        }
+    }
     let mut file = OpenFile { path, data, pos: 0, readable, writable, append: flags & O_APPEND != 0, dirty: false };
     // สร้างไฟล์ใหม่/ตัดไฟล์ทิ้ง = เขียนลงระบบไฟล์ทันที (โปรแกรมอื่นเห็นว่ามีไฟล์แล้ว และรู้เร็วถ้าเขียนไม่ได้)
     if writable && flags & (O_TRUNC | O_CREAT) != 0 {

@@ -123,7 +123,39 @@ _Noreturn void __libc_start_main(void) {
 }
 
 /* ---- things this OS does not have (yet) ---- */
-char *getenv(const char *name) { (void)name; return 0; }
+/* the only environment there is: who runs the program and where that person's files are,
+   plus what the program itself sets with setenv */
+static struct { char name[32], value[256]; } vars[16];
+static int find_var(const char *name) {
+    for (int i = 0; i < 16; i++) if (vars[i].name[0] && !strcmp(vars[i].name, name)) return i;
+    return -1;
+}
+int setenv(const char *name, const char *value, int overwrite) {
+    int i = find_var(name);
+    if (i >= 0 && !overwrite) return 0;
+    if (!*name || strlen(name) > 31 || strlen(value) > 255) { errno = EINVAL; return -1; }
+    for (int k = 0; i < 0 && k < 16; k++) if (!vars[k].name[0]) i = k;
+    if (i < 0) { errno = ENOMEM; return -1; }
+    strcpy(vars[i].value, value);
+    strcpy(vars[i].name, name);
+    return 0;
+}
+int unsetenv(const char *name) { int i = find_var(name); if (i >= 0) vars[i].name[0] = 0; return 0; }
+char *getenv(const char *name) {
+    static int asked;
+    if (!asked) {
+        asked = 1;
+        char who[300]; /* "tom" 0 "/home/tom" */
+        long n = __syscall(SYS_USER, (long)who, sizeof who - 1, 0, 0);
+        if (n > 0) {
+            who[n] = 0;
+            setenv("USER", who, 0);
+            setenv("HOME", who + strlen(who) + 1, 0);
+        }
+    }
+    int i = find_var(name);
+    return i >= 0 ? vars[i].value : 0;
+}
 int system(const char *cmd) { return cmd ? -1 : 0; } /* system(NULL) = 0 means "no shell" */
 sighandler_t signal(int sig, sighandler_t handler) { (void)sig; (void)handler; return SIG_DFL; }
 int raise(int sig) { if (sig == SIGABRT) abort(); return 0; }

@@ -61,6 +61,7 @@ pub struct Editor {
     typing: bool,        // แป้นก่อนหน้าเป็นการพิมพ์ตัวอักษร: พิมพ์ต่อกันนับเป็น undo ครั้งเดียว (แบบ Notepad)
     message: String,
     pub wants_close: bool,
+    cred: crate::users::Cred, // เปิดไฟล์ในนามใคร บันทึกก็ในนามคนนั้น (เช่น sudo edit)
     pub saved: bool, // เพิ่งบันทึก ให้ desktop วาดแอป Files ใหม่
     view_cols: usize, // ขนาดที่เห็น (เปลี่ยนตามขนาดหน้าต่าง)
     view_rows: usize,
@@ -75,7 +76,8 @@ impl Editor {
         let (text, message) = match crate::fs::read_any(name) {
             Ok(data) if data.len() > MAX_FILE => (String::new(), String::from("File is too big for the editor (max 1 MB)")),
             Ok(data) => (String::from_utf8_lossy(&data).into_owned(), String::from("Ctrl+S save  Ctrl+Z undo  Ctrl+Q quit")),
-            Err(_) => (String::new(), String::from("New file - Ctrl+S to create it")),
+            Err(crate::fs::FsError::NotFound) => (String::new(), String::from("New file - Ctrl+S to create it")),
+            Err(e) => (String::new(), alloc::format!("Cannot open: {}", e)),
         };
         // Tab → 4 ช่องว่าง, ตัดอักขระ \r ตัวอื่นเก็บไว้ทั้งหมด (ไทยแสดงได้, ตัวที่ฟอนต์ไม่มีขึ้นเป็น ■ แต่ไม่หาย)
         let mut lines: Vec<String> = Vec::new();
@@ -111,6 +113,7 @@ impl Editor {
             typing: false,
             message,
             wants_close: false,
+            cred: crate::tasks::cred(),
             saved: false,
             view_cols: VIEW_COLS,
             view_rows: VIEW_ROWS,
@@ -455,6 +458,10 @@ impl Editor {
         }
     }
 
+    pub fn is_modified(&self) -> bool {
+        self.modified
+    }
+
     fn save(&mut self) {
         // join = ต่อทุกบรรทัดด้วย \n คั่น (ไฟล์ข้อความแบบ Unix จบด้วย \n)
         let mut text = self.lines.join("\n");
@@ -465,7 +472,10 @@ impl Editor {
             self.message = String::from("File too large to save (max 1 MB)");
             return;
         }
-        let result = crate::fs::write_any(&self.name, text.as_bytes());
+        let result = {
+            let _as = crate::tasks::AsUser::new(self.cred);
+            crate::fs::write_any(&self.name, text.as_bytes())
+        };
         self.message = match result {
             Ok(()) => {
                 self.modified = false;

@@ -11,7 +11,10 @@
 use crate::jobs;
 use crate::net;
 use crate::net_jobs;
-use crate::tasks::{self, Exit, Outcome};
+use crate::spin::SpinLock;
+use crate::tasks::{self, AsUser, Exit, Outcome};
+use crate::users::{self, Cred, User};
+use alloc::sync::Arc;
 use crate::fs::FS;
 use crate::gfx::{glyph_char, is_combining, next_cluster, prev_char, prev_cluster, str_cells, to_glyph, Canvas, Glyph, Rect, Rgb};
 
@@ -92,6 +95,8 @@ const HELP: &str = "Commands:
 Background jobs (run while you keep working):
   primes N, sleep N, spin, crashjob, panicjob
   cores             how busy each CPU core is
+  id, users, su NAME, sudo COMMAND, passwd [NAME], adduser, userdel, groupadd
+  chmod MODE FILE, chown USER[:GROUP] FILE   who may use a file (ls -l shows it)
   ps, kill PID, top  list tasks / stop one / open System Monitor
 Disks: mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
 Sound (PC speaker): beep [HZ] [MS], play [NOTES]  e.g. play C D E F G:2 - C5
@@ -106,7 +111,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "snake", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "netsettings", "primes", "sleep", "spin", "beep", "play", "mount",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "snake", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "primes", "sleep", "spin", "beep", "play", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "mines", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
@@ -131,7 +136,27 @@ pub enum Request {
     View(String),  // เปิดรูปใน Image Viewer
 }
 
+// ขั้นที่กำลังรอรหัสผ่าน (พิมพ์แล้วไม่ขึ้นจอ)
+#[derive(Clone)]
+enum Ask {
+    Sudo(String),                // รหัสของตัวเอง แล้วรันคำสั่งนี้ในนาม root
+    Su(User),                    // รหัสของคนที่จะเปลี่ยนไปเป็น
+    Old(String),                 // passwd: รหัสเดิมของชื่อนี้
+    New(String),                 // passwd: รหัสใหม่
+    Again(String, String),       // passwd: รหัสใหม่อีกครั้ง (ชื่อ, รหัสที่พิมพ์ครั้งแรก)
+}
+
+// งานเบื้องหลังที่คำนวณรหัสผ่านให้ (ช้าโดยตั้งใจ ไม่ทำใน desktop) ผล: ถูก/ผิด
+type Verdict = Arc<SpinLock<Option<bool>>>;
+
+const SUDO_TICKS: u64 = 5 * 60 * 100; // ถามรหัส sudo ครั้งเดียว ใช้ได้ 5 นาที (แบบ Linux)
+
 pub struct Terminal {
+    shells: Vec<User>,          // ใครใช้อยู่: ตัวท้าย = คนปัจจุบัน (su ซ้อนกันได้ exit = กลับคนก่อน)
+    ask: Option<(Ask, String)>, // กำลังรอรหัสผ่าน + ที่พิมพ์ไปแล้ว
+    checking: Option<(Ask, Verdict)>,
+    sudo_until: u64,
+    pub request_cred: Cred,     // คำขอล่าสุด (เช่นเปิด Editor) สั่งในนามใคร
     // ตาราง: Vec ของแถว (จำนวนแถวเปลี่ยนได้) แต่ละแถวเป็น array ยาว MAX_COLS ใช้จริงแค่ cols ช่องแรก
     chars: Vec<[Glyph; MAX_COLS]>,
     marks: Vec<[[Glyph; 2]; MAX_COLS]>, // สระบน/ล่าง วรรณยุกต์ ที่ซ้อนบนช่องนั้น (0 = ไม่มี) สูงสุด 2 ตัว เช่น "นี้"
@@ -161,7 +186,14 @@ pub struct Terminal {
 
 impl Terminal {
     pub fn new() -> Terminal {
+        let user = users::by_uid(tasks::cred().uid).unwrap_or(User { name: String::from("nobody"), uid: 65534, gid: 65534, home: String::new() });
         Terminal {
+            cwd: user.home.clone(), // เริ่มที่บ้าน
+            shells: vec![user],
+            ask: None,
+            checking: None,
+            sudo_until: 0,
+            request_cred: tasks::cred(),
             // vec![ค่า; n] = Vec ที่มีค่านี้ n ตัว (สร้างบน heap)
             chars: vec![[BLANK; MAX_COLS]; ROWS],
             marks: vec![[[0; 2]; MAX_COLS]; ROWS],
@@ -184,7 +216,6 @@ impl Terminal {
             files_changed: false,
             request: None,
             jobs: Vec::new(),
-            cwd: String::new(),
             select: None,
             foreground: None,
         }
@@ -199,18 +230,30 @@ impl Terminal {
         self.prompt();
     }
 
-    // prompt แบบ Linux: root@myos:/$
+    fn user(&self) -> &User {
+        self.shells.last().unwrap() // มีอย่างน้อยหนึ่งเสมอ
+    }
+
+    // สิทธิ์ของคนปัจจุบัน (อ่านกลุ่มใหม่ทุกครั้ง: เพิ่งถูกเพิ่มเข้ากลุ่มก็มีผลเลย)
+    fn cred(&self) -> Cred {
+        users::cred_of(self.user())
+    }
+
+    // prompt แบบ Linux: tom@myos:~/docs$   (~ = บ้าน, # = กำลังเป็น root)
     fn prompt(&mut self) {
-        self.color = Color::Green;
-        let _ = write!(self, "root@myos");
+        let user = self.user().clone();
+        self.color = if user.uid == 0 { Color::Red } else { Color::Green };
+        let _ = write!(self, "{}@myos", user.name);
         self.color = Color::Normal;
         let _ = write!(self, ":");
         self.color = Color::Blue;
-        let _ = write!(self, "/");
-        let cwd = self.cwd.clone();
-        let _ = write!(self, "{}", cwd);
+        let shown = match self.cwd.strip_prefix(user.home.as_str()) {
+            Some(rest) if !user.home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => alloc::format!("~{}", rest),
+            _ => alloc::format!("/{}", self.cwd),
+        };
+        let _ = write!(self, "{}", shown);
         self.color = Color::Normal;
-        let _ = write!(self, "$ ");
+        let _ = write!(self, "{} ", if user.uid == 0 { '#' } else { '$' });
         // จำตำแหน่งเริ่มของบรรทัดคำสั่ง ไว้วาดบรรทัดใหม่เวลาแก้กลางบรรทัด
         self.input_row = self.row;
         self.input_col = self.col;
@@ -244,7 +287,7 @@ impl Terminal {
 
     // desktop เรียกเป็นระยะ: งานไหนจบแล้ว แจ้งผล (คืน true ถ้ามีอะไรขึ้นจอ)
     pub fn poll_jobs(&mut self) -> bool {
-        let mut printed = self.poll_program();
+        let mut printed = self.poll_program() | self.poll_password();
         let mut i = 0;
         while i < self.jobs.len() {
             let (pid, _) = self.jobs[i];
@@ -273,14 +316,290 @@ impl Terminal {
         printed
     }
 
+    // ---------- รหัสผ่าน: sudo, su, passwd ----------
+
+    fn ask(&mut self, ask: Ask) {
+        let text = match &ask {
+            Ask::Sudo(_) => alloc::format!("[sudo] password for {}: ", self.user().name),
+            Ask::Su(user) => alloc::format!("Password for {}: ", user.name),
+            Ask::Old(_) => String::from("Current password: "),
+            Ask::New(_) => String::from("New password: "),
+            Ask::Again(..) => String::from("New password again: "),
+        };
+        let _ = write!(self, "{}", text);
+        self.ask = Some((ask, String::new()));
+    }
+
+    fn waiting_password(&self) -> bool {
+        self.ask.is_some() || self.checking.is_some()
+    }
+
+    fn password_key(&mut self, key: Key) {
+        let Some((ask, mut text)) = self.ask.take() else { return }; // กำลังตรวจอยู่: ไม่รับแป้น
+        match key {
+            Key::Ctrl('c') => {
+                let _ = writeln!(self, "^C");
+                self.prompt();
+                return;
+            }
+            Key::Char('\n') => {
+                self.put_char('\n');
+                self.answer(ask, text);
+                return;
+            }
+            Key::Char('\u{8}') => {
+                text.pop();
+            }
+            Key::Char(c) if !c.is_control() && text.len() + c.len_utf8() <= users::MAX_PASSWORD => text.push(c),
+            _ => {}
+        }
+        self.ask = Some((ask, text));
+    }
+
+    // พิมพ์รหัสเสร็จแล้ว
+    fn answer(&mut self, ask: Ask, text: String) {
+        match ask {
+            Ask::New(name) => self.ask(Ask::Again(name, text)),
+            Ask::Again(_, first) if first != text => {
+                self.error("passwd: the two passwords are not the same, nothing changed");
+                self.prompt();
+            }
+            Ask::Again(name, _) => {
+                let who = name.clone();
+                self.check_in_background(Ask::Again(name, String::new()), move || users::set_password(&who, &text).is_ok());
+            }
+            Ask::Sudo(_) => {
+                let name = self.user().name.clone();
+                self.check_in_background(ask, move || users::verify(&name, &text));
+            }
+            Ask::Su(ref user) => {
+                let name = user.name.clone();
+                self.check_in_background(ask, move || users::verify(&name, &text));
+            }
+            Ask::Old(ref name) => {
+                let name = name.clone();
+                self.check_in_background(ask, move || users::verify(&name, &text));
+            }
+        }
+    }
+
+    fn check_in_background(&mut self, ask: Ask, work: impl FnOnce() -> bool + Send + 'static) {
+        let verdict: Verdict = Arc::new(SpinLock::new(None));
+        let result = verdict.clone();
+        let spawned = tasks::spawn("password", false, move || {
+            let ok = work();
+            *result.lock() = Some(ok);
+            String::new()
+        });
+        match spawned {
+            Some(task) => {
+                tasks::release(task);
+                self.checking = Some((ask, verdict));
+            }
+            None => {
+                self.error("too many tasks running");
+                self.prompt();
+            }
+        }
+    }
+
+    // ผลการตรวจมาหรือยัง (desktop เรียกเป็นระยะผ่าน poll_jobs)
+    fn poll_password(&mut self) -> bool {
+        let Some(ok) = self.checking.as_ref().and_then(|(_, v)| v.lock().take()) else { return false };
+        let Some((ask, _)) = self.checking.take() else { return false };
+        match (ask, ok) {
+            (Ask::Sudo(line), true) => {
+                self.sudo_until = crate::pic::ticks() + SUDO_TICKS;
+                self.run_as_root(&line);
+            }
+            (Ask::Su(user), true) => self.enter_shell(user),
+            (Ask::Old(name), true) => {
+                self.ask(Ask::New(name));
+                return true; // ยังไม่ขึ้น prompt
+            }
+            (Ask::Again(name, _), true) => {
+                let _ = writeln!(self, "passwd: password of {} changed", name);
+            }
+            (Ask::New(_), _) => {} // ขั้นนี้ไม่ผ่านการตรวจ (รอพิมพ์ซ้ำก่อน)
+            (Ask::Again(..), false) => self.error("passwd: could not save the new password"),
+            (_, false) => self.error("wrong password"),
+        }
+        if !self.wants_close && self.foreground.is_none() && !self.waiting_password() {
+            self.prompt();
+        }
+        true
+    }
+
+    fn enter_shell(&mut self, user: User) {
+        self.cwd = user.home.clone();
+        self.shells.push(user);
+    }
+
+    fn run_as_root(&mut self, line: &str) {
+        let _root = AsUser::root(); // กลับเป็นคนเดิมเองตอนจบฟังก์ชัน งานที่เริ่มในนี้เป็นของ root ต่อไป
+        self.request_cred = Cred::ROOT;
+        self.run(line);
+    }
+
+    // sudo COMMAND | sudo -i
+    fn sudo(&mut self, args: &str) {
+        if args.is_empty() {
+            self.error("usage: sudo COMMAND   or   sudo -i  (a root shell, exit leaves it)");
+            return;
+        }
+        let user = self.user().clone();
+        let line = if args == "-i" || args == "-s" { "su" } else { args };
+        if tasks::cred().is_root() {
+            self.run(line);
+        } else if !users::is_admin(&user) {
+            self.error(&alloc::format!("{} is not in the sudo group", user.name));
+        } else if crate::pic::ticks() < self.sudo_until {
+            self.run_as_root(line);
+        } else {
+            self.ask(Ask::Sudo(String::from(line)));
+        }
+    }
+
+    // su [NAME]: เปลี่ยนเป็นคนอื่น (ไม่ใส่ชื่อ = root) จนกว่าจะ exit
+    fn su(&mut self, args: &str) {
+        let name = args.trim_start_matches("- ").trim();
+        let name = if name.is_empty() || name == "-" { "root" } else { name };
+        match users::find(name) {
+            Some(user) if tasks::cred().is_root() => self.enter_shell(user),
+            Some(user) => self.ask(Ask::Su(user)),
+            None => self.error(&alloc::format!("su: no user {}", name)),
+        }
+    }
+
+    fn passwd(&mut self, args: &str) {
+        let me = self.user().name.clone();
+        let root = tasks::cred().is_root();
+        let name = if args.is_empty() { me.clone() } else { String::from(args) };
+        if users::find(&name).is_none() {
+            self.error(&alloc::format!("passwd: no user {}", name));
+        } else if root {
+            self.ask(Ask::New(name)); // root ตั้งให้ใครก็ได้ ไม่ต้องรู้รหัสเดิม
+        } else if name != me {
+            self.error("passwd: only root can change other passwords (use sudo)");
+        } else if users::has_password(&name) {
+            self.ask(Ask::Old(name));
+        } else {
+            self.ask(Ask::New(name));
+        }
+    }
+
+    // id [NAME], groups: ฉันคือใคร อยู่กลุ่มไหนบ้าง
+    fn id(&mut self, args: &str) {
+        let user = if args.is_empty() { users::by_uid(tasks::cred().uid) } else { users::find(args) };
+        let Some(user) = user else {
+            self.error(&alloc::format!("id: no user {}", args));
+            return;
+        };
+        let groups: Vec<String> = users::groups_of(&user).iter().map(|(n, g)| alloc::format!("{}({})", g, n)).collect();
+        let _ = writeln!(self, "uid={}({}) gid={}({}) groups={}", user.uid, user.name, user.gid, users::group_name(user.gid), groups.join(","));
+    }
+
+    // useradd [-G sudo] NAME, adduser NAME (ถามรหัสให้เลย), userdel [-r] NAME, groupadd NAME, usermod -aG GROUP NAME
+    fn accounts(&mut self, command: &str, args: &str) {
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let result = match (command, &words[..]) {
+            ("useradd" | "adduser", ["-G", "sudo", name]) => users::add_user(name, true).map(|u| u.name),
+            ("useradd" | "adduser", [name]) => users::add_user(name, false).map(|u| u.name),
+            ("userdel", ["-r", name]) | ("userdel", [name]) => {
+                if self.shells.iter().any(|u| u.name == *name) {
+                    Err(String::from("that user is logged in here"))
+                } else {
+                    users::remove_user(name, words[0] == "-r").map(|_| String::new())
+                }
+            }
+            ("groupadd", [name]) => users::add_group(name).map(|_| String::new()),
+            ("usermod", ["-aG", group, name]) => users::add_to_group(name, group).map(|_| String::new()),
+            ("usermod", _) => Err(String::from("usage: usermod -aG GROUP NAME")),
+            ("userdel", _) => Err(String::from("usage: userdel [-r] NAME   (-r also deletes the home folder)")),
+            ("groupadd", _) => Err(String::from("usage: groupadd NAME")),
+            _ => Err(String::from("usage: useradd [-G sudo] NAME")),
+        };
+        match result {
+            Ok(name) if command == "adduser" => self.ask(Ask::New(name)),
+            Ok(name) if command == "useradd" => {
+                let _ = writeln!(self, "created {} - set a password with: sudo passwd {}", name, name);
+            }
+            Ok(_) => {}
+            Err(why) => self.error(&alloc::format!("{}: {}", command, why)),
+        }
+        self.files_changed = true;
+    }
+
+    // chmod [-R] MODE FILE...  (MODE = 644, 1777 หรือ u+x, go-rwx, a=r ...)
+    // chown [-R] USER[:GROUP] FILE...   chgrp [-R] GROUP FILE...
+    fn change_meta(&mut self, command: &str, args: &str) {
+        let recursive = args.split_whitespace().any(|w| w == "-R");
+        let words: Vec<&str> = args.split_whitespace().filter(|w| *w != "-R").collect();
+        if words.len() < 2 {
+            self.error(match command {
+                "chmod" => "usage: chmod [-R] MODE FILE   (644, +x, u+w, go-r ...)",
+                "chown" => "usage: chown [-R] USER[:GROUP] FILE",
+                _ => "usage: chgrp [-R] GROUP FILE",
+            });
+            return;
+        }
+        // ชื่อ → เลข ให้เสร็จก่อนล็อก FS
+        let (user, group) = match command {
+            "chmod" => ("", ""),
+            "chgrp" => ("", words[0]),
+            _ => words[0].split_once(':').unwrap_or((words[0], "")),
+        };
+        let uid = users::find(user).map(|u| u.uid).or_else(|| user.parse().ok());
+        let gid = users::find_group(group).or_else(|| group.parse().ok());
+        if (!user.is_empty() && uid.is_none()) || (!group.is_empty() && gid.is_none()) {
+            self.error(&alloc::format!("{}: no such user or group: {}", command, words[0]));
+            return;
+        }
+        for name in &words[1..] {
+            let path = self.path(name);
+            let result = (|| {
+                let mut fs = FS.lock();
+                let first = fs.stat(&path)?;
+                let targets = if recursive && first.is_dir { fs.tree(&path) } else { vec![path.clone()] };
+                for t in targets {
+                    let e = fs.stat(&t)?;
+                    if command == "chmod" {
+                        let mode = new_mode(words[0], e.meta.mode, e.is_dir).ok_or(crate::fs::FsError::InvalidName)?;
+                        fs.chmod(&t, mode)?;
+                    } else {
+                        fs.chown(&t, uid.unwrap_or(e.meta.uid), gid.unwrap_or(e.meta.gid))?;
+                    }
+                }
+                Ok(())
+            })();
+            match result {
+                Err(crate::fs::FsError::InvalidName) => self.error(&alloc::format!("chmod: bad mode {}", words[0])),
+                Err(e) => self.fs_error(command, name, e),
+                Ok(()) => {}
+            }
+        }
+        self.files_changed = true;
+    }
+
     // ---------- โปรแกรมผู้ใช้ (process.rs) ----------
+
+    // ไฟล์โปรแกรม: ต้องมีสิทธิ์รัน (x) ด้วย ไม่ใช่แค่อ่าน
+    fn read_program(&self, name: &str) -> Result<Vec<u8>, crate::fs::FsError> {
+        let path = self.path(name);
+        FS.lock().check(&path, crate::fs::X)?;
+        crate::fs::read_any(&path)
+    }
 
     // รันไฟล์ ELF เป็นโปรแกรม ring 3 อยู่หน้าจอ (แบบ shell ของ Unix: รอโปรแกรมจบก่อนค่อยขึ้น prompt)
     fn start_program(&mut self, name: &str, args: &str) {
         let elf = match crate::programs::find(name) {
             Some(bytes) => bytes.to_vec(),
-            None => match crate::fs::read_any(&self.path(name)) {
+            None => match self.read_program(name) {
                 Ok(data) => data,
+                Err(crate::fs::FsError::Denied) => {
+                    self.error(&alloc::format!("{}: Permission denied (chmod +x lets it run)", name));
+                    return;
+                }
                 Err(_) => {
                     let _ = writeln!(self, "run: {}: no such program (installed: {})", name, crate::programs::names().join(", "));
                     return;
@@ -398,20 +717,20 @@ impl Terminal {
     }
 
     fn ps(&mut self) {
-        let _ = writeln!(self, "  PID  NAME          STATE     THR  CPU%   TIME  AGE  PROGRESS");
+        let _ = writeln!(self, "  PID  USER      NAME          STATE     THR  CPU%   TIME  AGE");
         for t in tasks::list() {
-            let progress = if t.killable { alloc::format!("{}%", t.progress) } else { String::from("-") };
+            let owner = users::name_of(t.uid);
             let _ = writeln!(
                 self,
-                "{:5}  {:<12}  {:<9} {:3} {:4}% {:5}s {:4}s  {}",
+                "{:5}  {:<8}  {:<12}  {:<9} {:3} {:4}% {:5}s {:4}s",
                 t.id,
+                owner,
                 t.name.as_str(),
                 t.state.name(),
                 t.threads,
                 t.cpu_percent,
                 t.cpu_seconds,
-                t.age_seconds,
-                progress
+                t.age_seconds
             );
         }
         let _ = writeln!(self, "context switches so far: {}", tasks::switches());
@@ -522,6 +841,10 @@ impl Terminal {
             }
         }
         self.select = None; // แป้นอื่น = เลิกเลือก
+        if self.waiting_password() {
+            self.password_key(key);
+            return;
+        }
         if let Some((pid, _)) = self.foreground {
             self.program_key(pid, key);
             return;
@@ -554,8 +877,14 @@ impl Terminal {
                     self.history.push(String::from(command));
                 }
                 self.history_pos = self.history.len();
-                self.run(&line);
-                if !self.wants_close && self.foreground.is_none() {
+                {
+                    // ทำคำสั่งในนามของคนปัจจุบันของ terminal นี้ (หลัง su อาจไม่ใช่คนที่ล็อกอิน desktop)
+                    let cred = self.cred();
+                    let _as = AsUser::new(cred);
+                    self.request_cred = cred;
+                    self.run(&line);
+                }
+                if !self.wants_close && self.foreground.is_none() && !self.waiting_password() {
                     self.prompt();
                 }
             }
@@ -666,7 +995,8 @@ impl Terminal {
                 Some(i) => (&word[..=i], &word[i + 1..]),
                 None => ("", word.as_str()),
             };
-            let dir = crate::fs::resolve(&self.cwd, dir_part);
+            let dir = self.path(dir_part);
+            let _as = AsUser::new(self.cred());
             FS.lock()
                 .list_dir(&dir)
                 .into_iter()
@@ -873,6 +1203,9 @@ impl Terminal {
             "netsettings" => self.request = Some(Request::Network),
             "kill" => match args.parse::<u32>() {
                 // parse::<u32>() = แปลงข้อความเป็นตัวเลข ได้ Result (Ok(เลข) หรือ Err ถ้าไม่ใช่ตัวเลข)
+                Ok(pid) if !tasks::cred().is_root() && tasks::owner(pid).map_or(false, |uid| uid != tasks::cred().uid) => {
+                    self.error(&alloc::format!("kill: {}: not your task (use sudo)", pid));
+                }
                 Ok(pid) => match tasks::stop(pid) {
                     Ok(()) => {
                         let _ = writeln!(self, "kill: asked task {} to stop", pid);
@@ -988,11 +1321,28 @@ impl Terminal {
                 }
             }
             "whoami" => {
-                let _ = writeln!(self, "root");
+                let name = users::name_of(tasks::cred().uid);
+                let _ = writeln!(self, "{}", name);
+            }
+            "id" | "groups" => self.id(args),
+            "sudo" => self.sudo(args),
+            "su" => self.su(args),
+            "passwd" => self.passwd(args),
+            "useradd" | "adduser" | "userdel" | "groupadd" | "usermod" => self.accounts(command, args),
+            "chmod" | "chown" | "chgrp" => self.change_meta(command, args),
+            "users" => {
+                for u in users::all() {
+                    let admin = if users::is_admin(&u) { "  (sudo)" } else { "" };
+                    let _ = writeln!(self, "{:<16} {:5}  /{}{}", u.name, u.uid, u.home, admin);
+                }
             }
             "pwd" => {
                 let cwd = self.cwd.clone();
                 let _ = writeln!(self, "/{}", cwd);
+            }
+            "exit" if self.shells.len() > 1 => {
+                self.shells.pop(); // กลับเป็นคนก่อนหน้า su
+                self.cwd = self.user().home.clone();
             }
             "exit" => self.wants_close = true,
             "reboot" => {
@@ -1077,7 +1427,11 @@ impl Terminal {
 
     // แปลงสิ่งที่พิมพ์เป็น path เต็ม (นับจากโฟลเดอร์ปัจจุบัน)
     fn path(&self, input: &str) -> String {
-        crate::fs::resolve(&self.cwd, input)
+        // ~ = บ้านของคนปัจจุบัน
+        match input.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => crate::fs::resolve(&self.user().home, rest.trim_start_matches('/')),
+            _ => crate::fs::resolve(&self.cwd, input),
+        }
     }
 
     // แสดง error แบบ "คำสั่ง: ชื่อ: สาเหตุ"
@@ -1103,11 +1457,16 @@ impl Terminal {
             }
         }
         let dir = self.path(target);
+        let refused = FS.lock().check(&dir, crate::fs::R).err().filter(|e| matches!(e, crate::fs::FsError::Denied));
+        if let Some(e) = refused {
+            self.fs_error("ls", if target.is_empty() { "." } else { target }, e);
+            return;
+        }
         // ก๊อปรายชื่อออกมาก่อน แล้วค่อยปลดล็อก FS (ระหว่างถือล็อกห้ามทำงานนาน)
         let entries = {
             let fs = FS.lock();
             if !fs.is_dir(&dir) {
-                None
+                fs.stat(&dir).ok().filter(|_| !target.is_empty()).map(|e| vec![e]) // ls ไฟล์เดียว
             } else {
                 let mut entries = fs.list_dir(&dir);
                 if !all {
@@ -1127,11 +1486,8 @@ impl Terminal {
         for (i, e) in entries.iter().enumerate() {
             let shown = if e.is_dir { alloc::format!("{}/", e.name) } else { e.name.clone() };
             if long {
-                if e.is_dir {
-                    let _ = write!(self, "drwxr-xr-x 1 root root {:5} ", e.size);
-                } else {
-                    let _ = write!(self, "-rw-r--r-- 1 root root {:5} ", e.size);
-                }
+                let (owner, group) = (users::name_of(e.meta.uid), users::group_name(e.meta.gid));
+                let _ = write!(self, "{}{} {:<8} {:<8} {:7} ", if e.is_dir { 'd' } else { '-' }, e.meta.text(), owner, group, e.size);
             } else if self.col + str_cells(&shown) + 2 > self.cols && self.col > 0 {
                 // หลายชื่อต่อบรรทัด ขึ้นบรรทัดใหม่ถ้าไม่พอ
                 self.put_char('\n');
@@ -1153,9 +1509,12 @@ impl Terminal {
     }
 
     fn cd(&mut self, args: &str) {
-        // cd เฉย ๆ = กลับไปราก (แบบ cd ที่พากลับ home ของ Unix)
-        let dir = if args.is_empty() { String::new() } else { self.path(args) };
-        if FS.lock().is_dir(&dir) {
+        // cd เฉย ๆ = กลับบ้าน
+        let dir = if args.is_empty() { self.user().home.clone() } else { self.path(args) };
+        let enter = FS.lock().check(&dir, crate::fs::X); // เข้าโฟลเดอร์ = ต้องมีสิทธิ์ x
+        if let Err(e @ crate::fs::FsError::Denied) = enter {
+            self.fs_error("cd", args, e);
+        } else if FS.lock().is_dir(&dir) {
             self.cwd = dir;
         } else {
             self.fs_error("cd", args, crate::fs::FsError::NoFolder);
@@ -1243,14 +1602,16 @@ impl Terminal {
     // trash = ดูของในถังขยะ, trash empty = เทถัง (ลบถาวร)
     fn trash(&mut self, args: &str) {
         if args == "empty" {
-            FS.lock().empty_trash();
+            let bin = users::trash_dir();
+            FS.lock().empty_trash(&bin);
             self.files_changed = true;
             let _ = writeln!(self, "trash is empty");
             return;
         }
         let entries: Vec<crate::fs::Entry> = {
+            let bin = users::trash_dir();
             let fs = FS.lock();
-            fs.list_dir(crate::fs::TRASH).into_iter().filter(|e| !e.name.starts_with('.')).collect()
+            fs.list_dir(&bin).into_iter().filter(|e| !e.name.starts_with('.')).collect()
         };
         if entries.is_empty() {
             let _ = writeln!(self, "trash is empty");
@@ -1385,6 +1746,7 @@ impl Terminal {
                     let _ = writeln!(self, "{}", line);
                 }
             }
+            (Some("-w" | "-r"), Some(_)) if !tasks::cred().is_root() => self.error("mount: only root can do that (use sudo)"),
             (Some(flag @ ("-w" | "-r")), Some(name)) => {
                 let name = name.trim_start_matches("/mnt/").trim_start_matches("mnt/").trim_end_matches('/');
                 match crate::fat::set_writable(name, flag == "-w") {
@@ -1436,7 +1798,7 @@ impl Terminal {
         };
         self.files_changed = true;
         if !FS.lock().is_dir(&self.cwd) {
-            self.cwd = String::new(); // ลบโฟลเดอร์ที่ตัวเองอยู่ไปแล้ว: กลับไปราก
+            self.cwd = self.user().home.clone(); // ลบโฟลเดอร์ที่ตัวเองอยู่ไปแล้ว: กลับบ้าน
         }
         if let Err(e) = result {
             let mut msg: StrBuf<80> = StrBuf::new();
@@ -1635,4 +1997,45 @@ impl Drop for Terminal {
             crate::process::forget(pid);
         }
     }
+}
+
+// สิทธิ์ใหม่จากที่พิมพ์: เลขฐานแปด ("644") หรือแบบตัวอักษร ("u+x", "go-rw", "a=r", "+x" คั่นหลายชุดด้วย ,)
+fn new_mode(text: &str, old: u16, is_dir: bool) -> Option<u16> {
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return u16::from_str_radix(text, 8).ok().filter(|m| *m <= 0o1777);
+    }
+    let mut mode = old;
+    for part in text.split(',') {
+        let at = part.find(['+', '-', '='])?;
+        let who = if at == 0 { "a" } else { &part[..at] };
+        let mut mask = 0u16; // บิตของใครบ้าง
+        for w in who.chars() {
+            mask |= match w {
+                'u' => 0o700,
+                'g' => 0o070,
+                'o' => 0o007,
+                'a' => 0o777,
+                _ => return None,
+            };
+        }
+        let mut bits = 0u16;
+        let mut sticky = 0u16;
+        for p in part[at + 1..].chars() {
+            match p {
+                'r' => bits |= 0o444,
+                'w' => bits |= 0o222,
+                'x' => bits |= 0o111,
+                'X' if is_dir || old & 0o111 != 0 => bits |= 0o111, // X = เฉพาะโฟลเดอร์หรือของที่รันได้อยู่แล้ว
+                'X' => {}
+                't' => sticky = 0o1000,
+                _ => return None,
+            }
+        }
+        match part.as_bytes()[at] {
+            b'+' => mode |= bits & mask | sticky,
+            b'-' => mode &= !(bits & mask | sticky),
+            _ => mode = mode & !mask | bits & mask | sticky,
+        }
+    }
+    Some(mode)
 }

@@ -38,7 +38,7 @@ The kernel is a separate program; it only runs netsurf.elf, like Linux runs a GP
 - `surface_myos.c` — libnsfb surface: window create/resize/present, events → NetSurf input (mouse, wheel, keys, resize, close).
 - `fetch_myos.c` — NetSurf fetcher for http/https using the kernel's async HTTP (syscalls 24/28/31): headers, cookies, POST, redirects, 304, auth.
 - `image_myos.c` — PNG/JPEG content handler using the kernel decoder (syscalls 29/30).
-- `main_myos.c` — installs the embedded resources to `/.netsurf/res`, then starts NetSurf with `-f myos`.
+- `main_myos.c` — installs the embedded resources to `$HOME/.netsurf/res`, then starts NetSurf with `-f myos`.
 - `zlib_myos.c`, `include/zlib.h`, `include/curl/curl.h` — tiny stand-ins (no compression; only a type name for curl).
 - `relayout_myos.c` — lays the page out again after a script changed the DOM (upstream NetSurf lays out once, so nothing a script did later was visible). Keeps form controls, focus and fetched images; several changes share one relayout; the pause between two grows with their cost.
 - `host/` — getopt/unistd shims to build `convert_font` and nsgenbind on Windows; `nsgenbind_lexers.c` + `*-lexer.h` = hand-written scanners that replace flex.

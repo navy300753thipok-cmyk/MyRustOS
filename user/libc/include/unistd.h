@@ -24,7 +24,8 @@ unsigned sleep(unsigned seconds);
 int usleep(useconds_t us);
 pid_t getpid(void);
 uid_t getuid(void);
-uid_t geteuid(void);
+uid_t geteuid(void); gid_t getgid(void); gid_t getegid(void);
+int chown(const char *path, uid_t uid, gid_t gid);
 long sysconf(int name);
 #define _SC_PAGESIZE 30
 #define _SC_PAGE_SIZE 30

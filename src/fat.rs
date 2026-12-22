@@ -576,7 +576,7 @@ impl Volume {
                 // ไฟล์ระบบที่ซ่อนไว้ (เช่น System Volume Information) แสดงแบบมีจุดนำหน้า = ซ่อนตาม ls -a
                 let hidden = e.attr & (ATTR_HIDDEN | ATTR_SYSTEM) != 0 && !e.name.starts_with('.');
                 let name = if hidden { alloc::format!(".{}", e.name) } else { e.name };
-                Entry { name, is_dir: e.attr & ATTR_DIR != 0, size: e.size as usize }
+                Entry::on_fat(name, e.attr & ATTR_DIR != 0, e.size as usize)
             })
             .collect();
         out.sort_by(|a, b| (!a.is_dir, a.name.to_ascii_lowercase()).cmp(&(!b.is_dir, b.name.to_ascii_lowercase())));

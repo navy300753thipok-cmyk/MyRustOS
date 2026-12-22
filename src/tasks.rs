@@ -33,6 +33,7 @@ use crate::interrupts::InterruptFrame;
 use crate::strbuf::StrBuf;
 use alloc::boxed::Box;
 use alloc::string::String;
+use crate::users::Cred;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::Layout;
@@ -119,6 +120,7 @@ struct Slot {
     user: bool,                     // งานนี้เป็นโปรแกรม ring 3
     cr3: u64,                       // ตารางหน้าของงานนี้ (0 = ของเคอร์เนล)
     space: Option<Arc<crate::process::Space>>, // หน่วยความจำของโปรแกรม ทุก thread ถือร่วมกัน (คืนตอนคนสุดท้ายถูก reap)
+    cred: Cred,                     // ทำในนามของใคร (ระบบไฟล์ใช้ตัดสินสิทธิ์)
     process: u32,                   // หมายเลขโปรแกรมที่ thread นี้สังกัด (0 = งานของเคอร์เนล)
     fs_base: u64,                   // ที่อยู่ข้อมูลส่วนตัวของ thread (TLS): โปรแกรมอ่านผ่านรีจิสเตอร์ fs
     clear_tid: u64,                 // จบแล้วเขียน 0 ที่นี่และปลุกคนรอ (pthread_join รอที่ช่องนี้)
@@ -149,6 +151,7 @@ impl Slot {
         user: false,
         cr3: 0,
         space: None,
+        cred: Cred::ROOT,
         process: 0,
         fs_base: 0,
         clear_tid: 0,
@@ -419,8 +422,10 @@ pub fn spawn(name: &str, killable: bool, job: impl FnOnce() -> String + Send + '
         let free = s.slots[..MAX_TASKS].iter().position(|slot| slot.state == State::Free)?; // ? = ไม่มีช่องว่างก็คืน None
         let id = s.next_id;
         s.next_id += 1;
+        let cred = s.slots[s.current()].cred; // งานใหม่ทำในนามของคนที่สร้างมัน
         let slot = &mut s.slots[free];
         slot.id = id;
+        slot.cred = cred;
         set_name(&mut slot.name, name);
         slot.state = State::Ready;
         slot.context = context;
@@ -462,6 +467,47 @@ extern "C" fn task_entry(argument: *mut Job) -> ! {
 // จบงานปัจจุบันทันที (โปรแกรมผู้ใช้เรียกผ่าน system call exit)
 pub fn end(exit: Exit, result: Option<String>) -> ! {
     finish(exit, result)
+}
+
+// ---------- ทำในนามของใคร ----------
+
+// Cred ของงานที่กำลังทำ (ก่อนเริ่มระบบงาน = เคอร์เนลเอง = root)
+pub fn cred() -> Cred {
+    with(|s| if s.running { s.slots[s.current()].cred } else { Cred::ROOT })
+}
+
+pub fn set_cred(cred: Cred) -> Cred {
+    with(|s| {
+        if !s.running {
+            return Cred::ROOT;
+        }
+        let me = s.current();
+        core::mem::replace(&mut s.slots[me].cred, cred)
+    })
+}
+
+// เจ้าของงาน (ใช้ตัดสินว่า kill ได้ไหม)
+pub fn owner(id: u32) -> Option<u32> {
+    with(|s| s.slots.iter().find(|t| t.state != State::Free && t.id == id).map(|t| t.cred.uid))
+}
+
+// เปลี่ยนเป็นคนอื่นชั่วคราว พอตัวแปรนี้หมดอายุ (จบบล็อก) กลับเป็นคนเดิมเอง: let _root = AsUser::root();
+pub struct AsUser(Cred);
+
+impl AsUser {
+    pub fn new(cred: Cred) -> AsUser {
+        AsUser(set_cred(cred))
+    }
+
+    pub fn root() -> AsUser {
+        AsUser::new(Cred::ROOT)
+    }
+}
+
+impl Drop for AsUser {
+    fn drop(&mut self) {
+        set_cred(self.0);
+    }
 }
 
 pub fn current_id() -> u32 {
@@ -544,10 +590,12 @@ pub fn spawn_thread(new: NewThread) -> Result<u32, ThreadError> {
         }
         let free = s.slots[..MAX_TASKS].iter().position(|slot| slot.state == State::Free)?;
         let space = s.slots[s.current()].space.clone();
+        let cred = s.slots[s.current()].cred;
         let id = s.next_id;
         s.next_id += 1;
         let slot = &mut s.slots[free];
         slot.id = id;
+        slot.cred = cred;
         slot.name = name;
         slot.state = State::Ready;
         slot.context = context;
@@ -925,6 +973,7 @@ pub struct TaskInfo {
     pub progress: u8,
     pub killable: bool,
     pub age_seconds: u64,
+    pub uid: u32,
     pub threads: u32, // จำนวน thread (งานของเคอร์เนล = 1)
 }
 
@@ -947,6 +996,7 @@ pub fn list() -> Vec<TaskInfo> {
                 progress: slot.progress,
                 killable: slot.killable,
                 age_seconds: (now - slot.started) / crate::pic::TIMER_HZ,
+                uid: slot.cred.uid,
                 threads: 1,
             };
             if slot.process != 0 {

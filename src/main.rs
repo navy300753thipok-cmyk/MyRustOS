@@ -22,6 +22,8 @@ mod smp;
 mod ata;
 mod disk;
 mod usb;
+mod users;
+mod login;
 mod usb_storage;
 mod viewer;
 mod webview;
@@ -155,6 +157,7 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
             fs::FS.lock().seed();
         }
     }
+    users::prepare(); // โฟลเดอร์ระบบ + /etc/passwd ถ้ายังไม่มี (ดิสก์ใหม่ หรือจากรุ่นที่ยังไม่มีผู้ใช้)
     fs::sync(); // บันทึกไฟล์ตัวอย่าง (ถ้าเพิ่งสร้าง)
     // ดิสก์ FAT (USB stick, การ์ด SD ฯลฯ) ทุกอันขึ้นที่ /mnt แบบอ่านอย่างเดียว
     let disks = disk::DISKS.lock().clone();

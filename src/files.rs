@@ -40,6 +40,9 @@ pub enum Action {
 }
 
 pub struct Files {
+    home: String,          // บ้านของผู้ใช้ (ช่องแรกใน sidebar)
+    bin: String,           // ถังขยะของเขา
+    problem: Option<fs::FsError>, // เปิดโฟลเดอร์นี้ไม่ได้เพราะอะไร
     pub dir: String,       // โฟลเดอร์ที่ดูอยู่ ("" = ราก)
     entries: Vec<Entry>,   // ของข้างใน (ก๊อปมาจาก FS แล้ว ไม่ต้องล็อกตอนวาด)
     places: Vec<String>,   // โฟลเดอร์ชั้นบนสุด (แสดงใน sidebar)
@@ -57,6 +60,9 @@ pub struct Files {
 impl Files {
     pub fn new(dir: &str) -> Files {
         let mut f = Files {
+            home: crate::users::home(),
+            bin: crate::users::trash_dir(),
+            problem: None,
             dir: String::from(dir),
             entries: Vec::new(),
             places: Vec::new(),
@@ -76,9 +82,11 @@ impl Files {
 
     // ชื่อหน้าต่าง: "docs - Files"
     pub fn title(&self) -> String {
-        if self.dir.is_empty() {
+        if self.dir == self.home {
             String::from("Files")
-        } else if self.dir == fs::TRASH {
+        } else if self.dir.is_empty() {
+            String::from("Computer - Files")
+        } else if self.dir == self.bin {
             String::from("Trash - Files")
         } else {
             alloc::format!("{} - Files", fs::base_name(&self.dir))
@@ -97,13 +105,14 @@ impl Files {
         {
             let fs = FS.lock();
             // ถังขยะยังไม่เคยถูกสร้าง (ยังไม่เคยลบอะไร) ก็ยังเปิดดูได้ = ถังว่าง
-            if !fs.is_dir(&self.dir) && self.dir != fs::TRASH {
-                self.dir = String::new(); // โฟลเดอร์ที่ดูอยู่ถูกลบ/ย้าย: กลับไปราก
+            if !fs.is_dir(&self.dir) && self.dir != self.bin {
+                self.dir = self.home.clone(); // โฟลเดอร์ที่ดูอยู่ถูกลบ/ย้าย: กลับบ้าน
             }
+            self.problem = fs.check(&self.dir, fs::R | fs::X).err().filter(|e| matches!(e, fs::FsError::Denied));
             // retain = เก็บเฉพาะตัวที่เงื่อนไขจริง (ซ่อนไฟล์ตั้งค่า .cfg)
             self.entries = fs.list_dir(&self.dir);
             self.entries.retain(|e| !fs::is_hidden(&e.name));
-            self.places = fs.list_dir("").into_iter().filter(|e| e.is_dir && !fs::is_hidden(&e.name)).map(|e| e.name).collect();
+            self.places = fs.list_dir(&self.home).into_iter().filter(|e| e.is_dir && !fs::is_hidden(&e.name)).map(|e| e.name).collect();
         }
         self.selected = selected_name.and_then(|n| self.entries.iter().position(|e| e.name == n));
         // ชื่อที่หายไปแล้ว (ถูกลบ/ย้าย) ไม่นับว่าเลือกอยู่
@@ -171,9 +180,9 @@ impl Files {
         Rect::new(self.width - 108, 6, 100, 28)
     }
 
-    // แถวใน sidebar: 0 = Home (ราก), ต่อไปเป็นโฟลเดอร์ชั้นบนสุด, แถวสุดท้าย = Trash
+    // แถวใน sidebar: 0 = Home (บ้าน), ต่อไปเป็นโฟลเดอร์ในบ้าน, แล้ว Trash, แถวสุดท้าย = Computer (ราก)
     fn place_count(&self) -> usize {
-        self.places.len() + 2
+        self.places.len() + 3
     }
 
     fn place_rect(&self, k: usize) -> Rect {
@@ -182,11 +191,13 @@ impl Files {
 
     fn place_path(&self, k: usize) -> Option<String> {
         if k == 0 {
-            Some(String::new())
+            Some(self.home.clone())
         } else if k == self.places.len() + 1 {
-            Some(String::from(fs::TRASH))
+            Some(self.bin.clone())
+        } else if k == self.places.len() + 2 {
+            Some(String::new())
         } else {
-            self.places.get(k - 1).cloned()
+            self.places.get(k - 1).map(|n| fs::join(&self.home, n))
         }
     }
 
@@ -468,7 +479,7 @@ impl Files {
         } else {
             let mut fs = FS.lock();
             for path in &paths {
-                let result = if forever { fs.remove_tree(path) } else { fs.trash(path).map(|_| ()) };
+                let result = if forever { fs.remove_tree(path) } else { fs.trash(path, &self.bin).map(|_| ()) };
                 match result {
                     Ok(()) => done += 1,
                     Err(e) => error = Some(alloc::format!("Can't delete {}: {}", fs::base_name(path), e)),
@@ -489,7 +500,7 @@ impl Files {
         let paths = self.chosen_paths();
         let mut last = Err(fs::FsError::NotFound);
         for path in &paths {
-            last = FS.lock().restore(fs::base_name(path));
+            last = FS.lock().restore(fs::base_name(path), &self.bin);
         }
         self.pick(None);
         self.refresh();
@@ -501,19 +512,14 @@ impl Files {
     }
 
     pub fn empty_trash(&mut self) -> Option<Action> {
-        FS.lock().empty_trash();
+        FS.lock().empty_trash(&self.bin);
         self.refresh();
         Some(Action::Toast(String::from("Trash emptied")))
     }
 
     pub fn properties(&self) -> Option<Action> {
         let e = self.entries.get(self.selected?)?;
-        let text = if e.is_dir {
-            alloc::format!("{}  -  folder, {}", e.name, items_text(e.size))
-        } else {
-            alloc::format!("{}  -  {}", e.name, size_text(e.size))
-        };
-        Some(Action::Toast(text))
+        Some(Action::Toast(describe(e, e.size)))
     }
 
     pub fn new_folder(&mut self) -> Option<Action> {
@@ -607,8 +613,9 @@ impl Files {
         c.fill_rect(nf, Rgb(222, 224, 230));
         c.draw_text(nf.x + 14, nf.y + 6, "+ Folder", TEXT);
         // path แบบ breadcrumb: / docs / work
-        let mut crumbs = String::from("Home");
-        for part in self.dir.split('/').filter(|p| !p.is_empty()) {
+        let inside_home = self.dir.strip_prefix(self.home.as_str()).filter(|rest| !self.home.is_empty() && (rest.is_empty() || rest.starts_with('/')));
+        let mut crumbs = String::from(if inside_home.is_some() { "Home" } else { "Computer" });
+        for part in inside_home.unwrap_or(&self.dir).split('/').filter(|p| !p.is_empty()) {
             crumbs.push_str(" / ");
             crumbs.push_str(if part == fs::TRASH { "Trash" } else { part });
         }
@@ -627,7 +634,7 @@ impl Files {
             }
             let Some(path) = self.place_path(k) else { continue };
             // โฟลเดอร์ที่อยู่ (หรืออยู่ข้างใน) = ไฮไลต์
-            let here = if k == 0 { self.dir.is_empty() } else { self.dir == path || self.dir.starts_with(&alloc::format!("{}/", path)) };
+            let here = if path.is_empty() || k == 0 { self.dir == path } else { self.dir == path || self.dir.starts_with(&alloc::format!("{}/", path)) };
             if here {
                 c.fill_rect(row, Rgb(222, 226, 236));
             }
@@ -639,7 +646,8 @@ impl Files {
             let label = match k {
                 0 => String::from("Home"),
                 _ if k == trash_row => String::from("Trash"),
-                _ => crate::desktop::fit_text(&path, row.w - 40),
+                _ if k == trash_row + 1 => String::from("Computer"),
+                _ => crate::desktop::fit_text(fs::base_name(&path), row.w - 40),
             };
             c.draw_text(row.x + 32, row.y + 4, &label, TEXT);
         }
@@ -688,7 +696,7 @@ impl Files {
             }
         }
         if self.entries.is_empty() {
-            let msg = if self.in_trash() { "The Trash is empty" } else { "This folder is empty" };
+            let msg = if self.problem.is_some() { "You don't have permission to open this folder" } else if self.in_trash() { "The Trash is empty" } else { "This folder is empty" };
             c.draw_text(list.x + (list.w - text_width(msg)) / 2, list.y + 40, msg, DIM);
         }
         // แถบเลื่อนบาง ๆ เมื่อรายการยาวกว่าหน้าต่าง
@@ -715,6 +723,13 @@ impl Files {
 // "1 item" / "3 items" (ภาษาอังกฤษมีเอกพจน์/พหูพจน์)
 pub fn items_text(n: usize) -> String {
     if n == 1 { String::from("1 item") } else { alloc::format!("{} items", n) }
+}
+
+// บรรทัดเดียวบอกทุกอย่างของไฟล์: ชื่อ ขนาด สิทธิ์ เจ้าของ (ใช้ตอนเลือก Properties)
+pub fn describe(e: &Entry, inside: usize) -> String {
+    let size = if e.is_dir { items_text(inside) } else { size_text(e.size) };
+    let kind = if e.is_dir { "d" } else { "-" };
+    alloc::format!("{} - {}  {}{}  {}", e.name, size, kind, e.meta.text(), crate::users::name_of(e.meta.uid))
 }
 
 // ขนาดไฟล์อ่านง่าย: 512 B, 4.2 KB, 1.3 MB
