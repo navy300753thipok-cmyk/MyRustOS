@@ -55,6 +55,7 @@ mod anim;
 mod letters;
 mod smooth;
 mod theme;
+mod theme_choice;
 mod heap;
 mod image;
 mod http;

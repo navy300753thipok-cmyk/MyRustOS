@@ -24,6 +24,7 @@ use crate::files::{self, Files};
 use crate::fs::FS;
 use crate::anim::{Anim, Meter};
 use crate::gfx::{text_width, Canvas, PixelFormat, Rect, Rgb, ARROW, ARROW_HEIGHT, ARROW_WIDTH};
+use crate::theme::Tone;
 use crate::keyboard::Key;
 use crate::settings::{self, Page, Settings};
 use crate::taskman::{self, TaskManager, WindowInfo};
@@ -61,21 +62,21 @@ const MIN_H: i32 = 180;
 const MENU_ITEM_HEIGHT: i32 = 30;
 
 // ---------- สี (หน้าต่างสว่าง taskbar เข้มโปร่งแสง แบบ Windows 11) ----------
-const TASKBAR: Rgb = Rgb(24, 32, 52);
-const TASKBAR_TEXT: Rgb = Rgb(240, 240, 244);
-const TASKBAR_DIM: Rgb = Rgb(160, 162, 170);
-const PANEL: Rgb = Rgb(36, 38, 44); // เมนู Start, เมนูเน็ต, Alt+Tab, แจ้งเตือน
-const PANEL_EDGE: Rgb = Rgb(70, 72, 82);
-const HOVER_DARK: Rgb = Rgb(255, 255, 255); // ไฮไลต์บนพื้นเข้ม (ผสมแบบโปร่งแสง)
-const TITLE_ACTIVE: Rgb = Rgb(40, 40, 44);
-const TITLE_INACTIVE: Rgb = Rgb(48, 48, 52);
-const TITLE_TEXT_ACTIVE: Rgb = Rgb(238, 238, 244);
-const TITLE_TEXT_INACTIVE: Rgb = Rgb(140, 140, 148);
-const BORDER_ACTIVE: Rgb = Rgb(82, 82, 90);
-const BORDER_INACTIVE: Rgb = Rgb(66, 66, 72);
+const TASKBAR: Tone = Tone(Rgb(24, 32, 52), Rgb(236, 238, 244));
+const TASKBAR_TEXT: Tone = Tone(Rgb(240, 240, 244), Rgb(24, 24, 28));
+const TASKBAR_DIM: Tone = Tone(Rgb(160, 162, 170), Rgb(96, 98, 108));
+const PANEL: Tone = Tone(Rgb(36, 38, 44), Rgb(250, 250, 252)); // เมนู Start, เมนูเน็ต, Alt+Tab, แจ้งเตือน
+const PANEL_EDGE: Tone = Tone(Rgb(70, 72, 82), Rgb(200, 202, 210));
+const HOVER_DARK: Tone = crate::theme::HOVER; // ไฮไลต์ตรงที่ชี้ (ผสมแบบโปร่งแสง: ขาวบนพื้นเข้ม ดำบนพื้นสว่าง)
+const TITLE_ACTIVE: Tone = Tone(Rgb(40, 40, 44), Rgb(232, 232, 236));
+const TITLE_INACTIVE: Tone = Tone(Rgb(48, 48, 52), Rgb(243, 243, 246));
+const TITLE_TEXT_ACTIVE: Tone = Tone(Rgb(238, 238, 244), Rgb(36, 36, 40));
+const TITLE_TEXT_INACTIVE: Tone = Tone(Rgb(140, 140, 148), Rgb(150, 150, 158));
+const BORDER_ACTIVE: Tone = Tone(Rgb(82, 82, 90), Rgb(170, 172, 180));
+const BORDER_INACTIVE: Tone = Tone(Rgb(66, 66, 72), Rgb(198, 200, 206));
 const LIGHTS: [(Caption, Rgb); 3] =
     [(Caption::Close, Rgb(255, 95, 87)), (Caption::Minimize, Rgb(254, 188, 46)), (Caption::Maximize, Rgb(40, 200, 64))];
-const LIGHT_OFF: Rgb = Rgb(92, 92, 100); // หน้าต่างที่ไม่ได้ใช้อยู่ หรือปุ่มที่กดไม่ได้
+const LIGHT_OFF: Tone = Tone(Rgb(92, 92, 100), Rgb(200, 200, 206)); // หน้าต่างที่ไม่ได้ใช้อยู่ หรือปุ่มที่กดไม่ได้
 const WHITE: Rgb = Rgb(255, 255, 255);
 const BLACK: Rgb = Rgb(0, 0, 0);
 const PAGE_TEXT: Rgb = Rgb(30, 30, 36);
@@ -437,6 +438,7 @@ enum MenuCmd {
     Refresh,
     OpenTerminal,
     NextWallpaper,
+    SwitchTheme, // มืด <-> สว่าง
     About,
     Restore(usize),
     Minimize(usize),
@@ -657,6 +659,7 @@ impl Desktop {
         self.home = user.home;
         self.wallpaper = wallpaper::load();
         crate::letters::load();
+        crate::theme_choice::load();
         audio::load_settings();
         crate::display::load();
         self.sync_icons();
@@ -1002,7 +1005,7 @@ impl Desktop {
     fn settings_action(&mut self, action: Option<settings::Action>) {
         match action {
             Some(settings::Action::Wallpaper(i)) => self.set_wallpaper(i),
-            Some(settings::Action::TextChanged) => self.mark_all(),
+            Some(settings::Action::LookChanged) => self.mark_all(),
             Some(settings::Action::LanguageChanged) => self.mark(self.target_rect(Target::Language)),
             None => {}
         }
@@ -2048,6 +2051,7 @@ impl Desktop {
                     item("Refresh", "", MenuCmd::Refresh, true),
                     separator(),
                     item("Next wallpaper", "", MenuCmd::NextWallpaper, true),
+                    item(if crate::theme::light() { "Dark theme" } else { "Light theme" }, "", MenuCmd::SwitchTheme, true),
                 ],
                 "Window" => self.window_items(),
                 _ => vec![item("About My Rust OS", "", MenuCmd::About, true), item("Settings", "", MenuCmd::NewWindow(AppKind::Settings), true)],
@@ -2948,8 +2952,8 @@ impl Desktop {
             let r = self.toast_rect();
             draw_panel(c, r);
             c.fill_rect(Rect::new(r.x + 1, r.y + 1, 4, r.h - 2), net_color(self.net_status));
-            c.draw_text(r.x + 18, r.y + 12, "Notification", TASKBAR_DIM);
-            c.draw_text(r.x + 18, r.y + 34, text, TASKBAR_TEXT);
+            c.draw_text(r.x + 18, r.y + 12, "Notification", TASKBAR_DIM.now());
+            c.draw_text(r.x + 18, r.y + 34, text, TASKBAR_TEXT.now());
         }
         if self.switcher.is_some() {
             self.draw_switcher(c);
@@ -3085,14 +3089,14 @@ impl Desktop {
             return;
         }
         if see_top {
-            // กระจกเข้มบาง ๆ
-            c.blend_rect(top, TASKBAR, 176);
+            // กระจกบาง ๆ (ธีมสว่างทึบกว่า ตัวหนังสือเข้มจะได้อ่านออกบนภาพมืด)
+            c.blend_rect(top, TASKBAR.now(), if crate::theme::light() { 214 } else { 176 });
         }
         if see_dock {
             // แผ่นกระจกลอย: เงา ขอบสว่าง แล้วเนื้อกระจก
             c.blend_round(Rect::new(bar.x - 3, bar.y, bar.w + 6, bar.h + 5), 20, BLACK, 46);
             c.blend_round(bar, 18, WHITE, 60);
-            c.blend_round(Rect::new(bar.x + 1, bar.y + 1, bar.w - 2, bar.h - 2), 17, TASKBAR, 150);
+            c.blend_round(Rect::new(bar.x + 1, bar.y + 1, bar.w - 2, bar.h - 2), 17, TASKBAR.now(), 150);
         }
         for (r, target) in self.taskbar_targets() {
             if !(if r.y == 0 { see_top } else { see_dock }) {
@@ -3112,7 +3116,7 @@ impl Desktop {
             };
             let glow = |c: &mut Canvas, on: bool| {
                 if on {
-                    c.blend_round(Rect::new(r.x, r.y + 3, r.w, r.h - 6), 6, HOVER_DARK, 40);
+                    c.blend_round(Rect::new(r.x, r.y + 3, r.w, r.h - 6), 6, HOVER_DARK.now(), 40);
                 }
             };
             match target {
@@ -3120,9 +3124,9 @@ impl Desktop {
                     glow(c, self.bar_menu == Some(i) || (hover && self.menu.is_none()));
                     let title = self.bar_titles()[i];
                     if i == 0 {
-                        c.draw_text_bold(r.x + 8, 6, title, WHITE);
+                        c.draw_text_bold(r.x + 8, 6, title, TASKBAR_TEXT.now());
                     } else {
-                        c.draw_text(r.x + 8, 6, title, TASKBAR_TEXT);
+                        c.draw_text(r.x + 8, 6, title, TASKBAR_TEXT.now());
                     }
                 }
                 Target::Logo => {
@@ -3130,7 +3134,7 @@ impl Desktop {
                     // โลโก้แบบสีเดียว: สี่จุดเรียงเป็นรูปเพชร (รูปเดียวกับไอคอนเมนูแอป)
                     let (x, y) = (r.x + r.w / 2, r.h / 2);
                     for (dx, dy) in [(0, -5), (5, 0), (0, 5), (-5, 0)] {
-                        c.blend_round(Rect::new(x + dx - 3, y + dy - 3, 6, 6), 3, WHITE, 255);
+                        c.blend_round(Rect::new(x + dx - 3, y + dy - 3, 6, 6), 3, TASKBAR_TEXT.now(), 255);
                     }
                 }
                 Target::Start => icon(c, Icon::Start.look(), hover || self.start_open, "Apps"),
@@ -3138,7 +3142,7 @@ impl Desktop {
                     icon(c, kind.icon(), hover, kind.name());
                     if self.windows.iter().flatten().any(|w| w.kind == kind) {
                         // จุดใต้ไอคอน = เปิดอยู่
-                        c.blend_round(Rect::new(r.x + r.w / 2 - 2, bar.bottom() - 7, 4, 4), 2, WHITE, 230);
+                        c.blend_round(Rect::new(r.x + r.w / 2 - 2, bar.bottom() - 7, 4, 4), 2, TASKBAR_TEXT.now(), 230);
                     }
                 }
                 Target::Trash => {
@@ -3152,7 +3156,7 @@ impl Desktop {
                 Target::Language => {
                     glow(c, hover);
                     let label = if crate::keyboard::thai_mode() { "ไทย" } else { "ENG" };
-                    c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 6, label, TASKBAR_TEXT);
+                    c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 6, label, TASKBAR_TEXT.now());
                 }
                 Target::Sound => {
                     glow(c, hover || self.sound_menu_open);
@@ -3168,14 +3172,14 @@ impl Desktop {
                         let mut text: StrBuf<32> = StrBuf::new();
                         let month = MONTHS[(t.month as usize).clamp(1, 12) - 1];
                         let _ = write!(text, "{} {} {}  {:02}:{:02}", &t.weekday_name()[..3.min(t.weekday_name().len())], t.day, month, t.hour, t.minute);
-                        c.draw_text(r.x + (r.w - text_width(text.as_str())) / 2, r.y + 6, text.as_str(), WHITE);
+                        c.draw_text(r.x + (r.w - text_width(text.as_str())) / 2, r.y + 6, text.as_str(), TASKBAR_TEXT.now());
                     }
                 }
             }
         }
         if see_dock {
             let trash = self.target_rect(Target::Trash);
-            c.blend_rect(Rect::new(trash.x - (DOCK_SPLIT + DOCK_STEP - DOCK_ICON) / 2, bar.y + 12, 1, bar.h - 24), WHITE, 90);
+            c.blend_rect(Rect::new(trash.x - (DOCK_SPLIT + DOCK_STEP - DOCK_ICON) / 2, bar.y + 12, 1, bar.h - 24), HOVER_DARK.now(), if crate::theme::light() { 40 } else { 90 });
         }
     }
 
@@ -3300,61 +3304,61 @@ impl Desktop {
         let m = self.start_rect();
         draw_panel(c, m);
         let s = Rect::new(m.x + 24, m.y + 18, m.w - 48, 34);
-        c.blend_round(s, 8, crate::theme::FIELD, 255);
-        draw_magnifier(c, s.x + 12, s.y + 10, crate::theme::FIELD);
+        c.blend_round(s, 8, crate::theme::FIELD.now(), 255);
+        draw_magnifier(c, s.x + 12, s.y + 10, crate::theme::FIELD.now());
         let n = if self.start_search.is_empty() {
-            c.draw_text(s.x + 38, s.y + 9, "Search apps, files and the web", TASKBAR_DIM);
+            c.draw_text(s.x + 38, s.y + 9, "Search apps, files and the web", TASKBAR_DIM.now());
             0
         } else {
-            c.draw_text(s.x + 36, s.y + 9, &fit_text(&self.start_search, s.w - 60), TASKBAR_TEXT)
+            c.draw_text(s.x + 36, s.y + 9, &fit_text(&self.start_search, s.w - 60), TASKBAR_TEXT.now())
         };
-        c.fill_rect(Rect::new(s.x + 36 + n, s.y + 8, 1, 18), TASKBAR_TEXT);
+        c.fill_rect(Rect::new(s.x + 36 + n, s.y + 8, 1, 18), TASKBAR_TEXT.now());
         let items = self.start_items();
         for (r, target) in self.start_targets() {
             let hover = self.hot == Some(r);
             let picked = target == StartTarget::Found(self.start_pick);
             if hover || picked {
-                c.blend_round(r, 8, HOVER_DARK, if picked { 38 } else { 24 });
+                c.blend_round(r, 8, HOVER_DARK.now(), if picked { 38 } else { 24 });
             }
             match target {
                 StartTarget::Found(i) => {
                     let f = &self.start_found[i];
                     draw_icon(c, r.x + 8, r.y + 5, 28, f.icon);
                     let side = text_width(&f.detail);
-                    c.draw_text(r.x + 48, r.y + 11, &fit_text(&f.label, r.w - 48 - side - 30), TASKBAR_TEXT);
-                    c.draw_text(r.right() - 12 - side, r.y + 11, &f.detail, TASKBAR_DIM);
+                    c.draw_text(r.x + 48, r.y + 11, &fit_text(&f.label, r.w - 48 - side - 30), TASKBAR_TEXT.now());
+                    c.draw_text(r.right() - 12 - side, r.y + 11, &f.detail, TASKBAR_DIM.now());
                 }
                 StartTarget::App(i) => {
                     let (label, action) = items[i];
                     draw_icon(c, r.x + (r.w - 44) / 2, r.y + 8, 44, action_icon(action));
-                    c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 58, label, TASKBAR_TEXT);
+                    c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 58, label, TASKBAR_TEXT.now());
                 }
                 StartTarget::LogOut => {
                     // ประตู + ลูกศรออก
                     let (x, y) = (r.x + 10, r.y + 9);
-                    c.stroke_rect(Rect::new(x, y, 9, 14), TASKBAR_TEXT);
-                    c.fill_rect(Rect::new(x + 6, y + 6, 10, 2), TASKBAR_TEXT);
-                    c.fill_rect(Rect::new(x + 13, y + 4, 2, 6), TASKBAR_TEXT);
-                    c.draw_text(r.x + 34, r.y + 8, "Log out", TASKBAR_TEXT);
+                    c.stroke_rect(Rect::new(x, y, 9, 14), TASKBAR_TEXT.now());
+                    c.fill_rect(Rect::new(x + 6, y + 6, 10, 2), TASKBAR_TEXT.now());
+                    c.fill_rect(Rect::new(x + 13, y + 4, 2, 6), TASKBAR_TEXT.now());
+                    c.draw_text(r.x + 34, r.y + 8, "Log out", TASKBAR_TEXT.now());
                 }
                 StartTarget::Restart | StartTarget::ShutDown => {
                     let label = if target == StartTarget::Restart { "Restart" } else { "Shut down" };
                     // ไอคอนปุ่มเปิด/ปิด: วงกลมกลวง + ขีดตั้ง
                     let (cx, cy) = (r.x + 16, r.y + r.h / 2);
-                    c.fill_circle(cx, cy, 7, TASKBAR_TEXT);
-                    c.fill_circle(cx, cy, 5, PANEL);
-                    c.fill_rect(Rect::new(cx - 2, cy - 9, 5, 8), PANEL);
-                    c.fill_rect(Rect::new(cx - 1, cy - 9, 2, 8), TASKBAR_TEXT);
-                    c.draw_text(r.x + 30, r.y + 8, label, TASKBAR_TEXT);
+                    c.fill_circle(cx, cy, 7, TASKBAR_TEXT.now());
+                    c.fill_circle(cx, cy, 5, PANEL.now());
+                    c.fill_rect(Rect::new(cx - 2, cy - 9, 5, 8), PANEL.now());
+                    c.fill_rect(Rect::new(cx - 1, cy - 9, 2, 8), TASKBAR_TEXT.now());
+                    c.draw_text(r.x + 30, r.y + 8, label, TASKBAR_TEXT.now());
                 }
             }
         }
         // แถบล่าง: ผู้ใช้
         let y = m.bottom() - 48;
-        c.blend_rect(Rect::new(m.x + 1, y, m.w - 2, 47), BLACK, 50);
+        c.blend_rect(Rect::new(m.x + 1, y, m.w - 2, 47), BLACK, if crate::theme::light() { 14 } else { 50 });
         c.fill_circle(m.x + 40, y + 24, 13, Rgb(90, 96, 112));
         c.draw_char(m.x + 36, y + 16, self.user.bytes().next().unwrap_or(b'?'), WHITE, None);
-        c.draw_text(m.x + 62, y + 16, &self.user, TASKBAR_TEXT);
+        c.draw_text(m.x + 62, y + 16, &self.user, TASKBAR_TEXT.now());
     }
 
     // ---------- เมนูเน็ต ----------
@@ -3376,21 +3380,21 @@ impl Desktop {
         draw_panel(c, menu);
         let status = self.net_status;
         c.fill_circle(menu.x + 18, menu.y + 17, 5, net_color(status));
-        c.draw_text(menu.x + 30, menu.y + 9, status.text(), TASKBAR_TEXT);
+        c.draw_text(menu.x + 30, menu.y + 9, status.text(), TASKBAR_TEXT.now());
         let detail = match net::info() {
             Some(i) if status == net::Status::Ready => alloc::format!("{}  {}", i.card, i.ip),
             Some(i) => String::from(i.card),
             None => String::from("Wi-Fi is not supported"),
         };
-        c.draw_text(menu.x + 14, menu.y + 29, &fit_text(&detail, menu.w - 28), TASKBAR_DIM);
-        c.fill_rect(Rect::new(menu.x + 8, menu.y + NET_MENU_ACTIONS_TOP - 4, menu.w - 16, 1), PANEL_EDGE);
+        c.draw_text(menu.x + 14, menu.y + 29, &fit_text(&detail, menu.w - 28), TASKBAR_DIM.now());
+        c.fill_rect(Rect::new(menu.x + 8, menu.y + NET_MENU_ACTIONS_TOP - 4, menu.w - 16, 1), PANEL_EDGE.now());
         let toggle = if net::enabled() { "Disconnect" } else { "Connect" };
         for (item, label) in self.net_menu_items().iter().zip([toggle, "Network settings"]) {
             // zip = จับคู่ตัวที่ i ของสองรายการ
             if self.hot == Some(*item) {
-                c.blend_rect(*item, HOVER_DARK, 24);
+                c.blend_rect(*item, HOVER_DARK.now(), 24);
             }
-            c.draw_text(item.x + 10, item.y + 7, label, TASKBAR_TEXT);
+            c.draw_text(item.x + 10, item.y + 7, label, TASKBAR_TEXT.now());
         }
     }
 
@@ -3450,23 +3454,23 @@ impl Desktop {
         let menu = self.sound_menu_rect();
         draw_panel(c, menu);
         let card = if self.sound.card.is_empty() { "No sound card" } else { &self.sound.card };
-        c.draw_text(menu.x + 14, menu.y + 9, &fit_text(card, menu.w - 28), TASKBAR_TEXT);
+        c.draw_text(menu.x + 14, menu.y + 9, &fit_text(card, menu.w - 28), TASKBAR_TEXT.now());
         let outputs: Vec<&str> = self.sound.outputs.iter().filter(|o| o.2).map(|o| o.0).collect();
-        c.draw_text(menu.x + 14, menu.y + 29, &fit_text(&outputs.join(" + "), menu.w - 28), TASKBAR_DIM);
+        c.draw_text(menu.x + 14, menu.y + 29, &fit_text(&outputs.join(" + "), menu.w - 28), TASKBAR_DIM.now());
         let [mute, settings] = self.sound_menu_items();
         if self.hot == Some(mute) {
-            c.blend_rect(mute, HOVER_DARK, 24);
+            c.blend_rect(mute, HOVER_DARK.now(), 24);
         }
         draw_speaker(c, mute.x + 4, mute.y + 6, &self.sound);
         let s = self.volume_slider();
         draw_slider(c, s, self.sound.volume, self.sound.muted);
         let text = alloc::format!("{}%", self.sound.volume);
-        c.draw_text(menu.right() - 14 - text_width(&text), s.y - 4, &text, TASKBAR_TEXT);
-        c.fill_rect(Rect::new(menu.x + 8, settings.y - 6, menu.w - 16, 1), PANEL_EDGE);
+        c.draw_text(menu.right() - 14 - text_width(&text), s.y - 4, &text, TASKBAR_TEXT.now());
+        c.fill_rect(Rect::new(menu.x + 8, settings.y - 6, menu.w - 16, 1), PANEL_EDGE.now());
         if self.hot == Some(settings) {
-            c.blend_rect(settings, HOVER_DARK, 24);
+            c.blend_rect(settings, HOVER_DARK.now(), 24);
         }
-        c.draw_text(settings.x + 10, settings.y + 7, "Sound settings", TASKBAR_TEXT);
+        c.draw_text(settings.x + 10, settings.y + 7, "Sound settings", TASKBAR_TEXT.now());
     }
 
     fn toast_rect(&self) -> Rect {
@@ -3494,13 +3498,13 @@ impl Desktop {
             let Some(win) = &self.windows[slot] else { continue };
             let item = Rect::new(r.x + 12 + (i - first) as i32 * 168, r.y + 12, 160, 126);
             if i == *selected {
-                c.blend_rect(item, HOVER_DARK, 30);
+                c.blend_rect(item, HOVER_DARK.now(), 30);
                 c.stroke_rect(item, Rgb(76, 160, 255));
                 c.stroke_rect(Rect::new(item.x + 1, item.y + 1, item.w - 2, item.h - 2), Rgb(76, 160, 255));
             }
             draw_icon(c, item.x + 52, item.y + 18, 56, win.kind.icon());
             let label = fit_text(&win.title, item.w - 12);
-            c.draw_text(item.x + (item.w - text_width(&label)) / 2, item.y + 90, &label, TASKBAR_TEXT);
+            c.draw_text(item.x + (item.w - text_width(&label)) / 2, item.y + 90, &label, TASKBAR_TEXT.now());
         }
     }
 }
@@ -4171,6 +4175,10 @@ impl Desktop {
             }
             MenuCmd::OpenTerminal => self.open(AppKind::Terminal),
             MenuCmd::NextWallpaper => self.activate(MenuAction::NextWallpaper),
+            MenuCmd::SwitchTheme => {
+                crate::theme_choice::choose(!crate::theme::light());
+                self.mark_all();
+            }
             MenuCmd::Power(StartTarget::Restart) => restart(),
             MenuCmd::Power(StartTarget::ShutDown) => self.shut_down(),
             MenuCmd::Power(StartTarget::LogOut) => self.log_out(),
@@ -4198,16 +4206,16 @@ impl Desktop {
         for (r, i) in self.menu_targets() {
             let it = &m.items[i];
             if it.cmd == MenuCmd::Separator {
-                c.fill_rect(Rect::new(r.x + 6, r.y + SEP_H / 2, r.w - 12, 1), PANEL_EDGE);
+                c.fill_rect(Rect::new(r.x + 6, r.y + SEP_H / 2, r.w - 12, 1), PANEL_EDGE.now());
                 continue;
             }
             if it.enabled && (self.hot == Some(r) || (self.hot.is_none() && m.pick == Some(i))) {
                 c.blend_rect(r, ACCENT, 200); // รายการที่ชี้อยู่: แถบสีน้ำเงินแบบ Mac
             }
-            let color = if it.enabled { TASKBAR_TEXT } else { TASKBAR_DIM };
+            let color = if it.enabled { TASKBAR_TEXT.now() } else { TASKBAR_DIM.now() };
             c.draw_text(r.x + 12, r.y + 6, &it.label, color);
             if !it.hint.is_empty() {
-                c.draw_text(r.right() - 10 - text_width(it.hint), r.y + 6, it.hint, TASKBAR_DIM);
+                c.draw_text(r.right() - 10 - text_width(it.hint), r.y + 6, it.hint, TASKBAR_DIM.now());
             }
         }
     }
@@ -4300,7 +4308,7 @@ pub(crate) fn file_icon(name: &str) -> Icon {
 
 // แว่นขยาย 14x14: วงแหวน + ด้าม (hole = สีพื้นข้างใต้)
 pub(crate) fn draw_magnifier(c: &mut Canvas, x: i32, y: i32, hole: Rgb) {
-    let color = crate::theme::DIM;
+    let color = crate::theme::DIM.now();
     c.blend_round(Rect::new(x, y, 12, 12), 6, color, 255);
     c.blend_round(Rect::new(x + 2, y + 2, 8, 8), 4, hole, 255);
     for i in 0..5 {
@@ -4342,7 +4350,7 @@ fn blend_round(c: &mut Canvas, r: Rect, color: Rgb, alpha: u32) {
 // ลำโพง 20x16 + คลื่นเสียงตามความดัง (ปิดเสียง/ไม่มีการ์ด = กากบาท)
 fn draw_speaker(c: &mut Canvas, x: i32, y: i32, sound: &audio::Info) {
     let off = sound.muted || sound.volume == 0 || sound.card.is_empty();
-    let color = if off { TASKBAR_DIM } else { TASKBAR_TEXT };
+    let color = if off { TASKBAR_DIM.now() } else { TASKBAR_TEXT.now() };
     c.fill_rect(Rect::new(x, y + 5, 4, 6), color);
     for i in 0..5 {
         c.fill_rect(Rect::new(x + 4 + i, y + 5 - i, 1, 6 + 2 * i), color);
@@ -4387,8 +4395,8 @@ fn shadowed(r: Rect) -> Rect {
 // แผงเข้มโปร่งแสงขอบบาง + เงา (เมนู Start, เมนูเน็ต, แจ้งเตือน, Alt+Tab)
 fn draw_panel(c: &mut Canvas, r: Rect) {
     c.blend_round(Rect::new(r.x - 2, r.y + 2, r.w + 4, r.h + 3), 14, BLACK, 60);
-    c.blend_round(r, 12, PANEL_EDGE, 255);
-    c.blend_round(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), 11, PANEL, 255);
+    c.blend_round(r, 12, PANEL_EDGE.now(), 255);
+    c.blend_round(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), 11, PANEL.now(), 255);
 }
 
 // ไอคอนแอป: สี่เหลี่ยมสี + ตัวอักษร (ขนาดใหญ่ใช้ตัวอักษรขยาย 2-3 เท่า)
@@ -4396,8 +4404,8 @@ fn draw_panel(c: &mut Canvas, r: Rect) {
 fn draw_tooltip(c: &mut Canvas, r: Rect, dock_y: i32, name: &str) {
     let w = text_width(name) + 16;
     let tip = Rect::new(r.x + r.w / 2 - w / 2, dock_y - 30, w, 24);
-    blend_round(c, tip, PANEL, 235);
-    c.draw_text(tip.x + 8, tip.y + 4, name, TASKBAR_TEXT);
+    blend_round(c, tip, PANEL.now(), 235);
+    c.draw_text(tip.x + 8, tip.y + 4, name, TASKBAR_TEXT.now());
 }
 
 pub(crate) fn draw_icon(c: &mut Canvas, x: i32, y: i32, size: i32, (color, letter): (Rgb, char)) {
@@ -4456,8 +4464,8 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
         draw_shadow(c, r, 256);
         under = c.grab_corners(r);
     }
-    c.fill_rect(r, if focused { BORDER_ACTIVE } else { BORDER_INACTIVE });
-    let title_bg = if focused { TITLE_ACTIVE } else { TITLE_INACTIVE };
+    c.fill_rect(r, if focused { BORDER_ACTIVE.now() } else { BORDER_INACTIVE.now() });
+    let title_bg = if focused { TITLE_ACTIVE.now() } else { TITLE_INACTIVE.now() };
     c.fill_rect(Rect::new(r.x + BORDER, r.y + BORDER, r.w - 2 * BORDER, TITLE_HEIGHT - BORDER), title_bg);
 
     // ไอคอน + ชื่อ อยู่กลางแถบแบบ macOS (หน้าต่างแคบ = ขยับขวาพอไม่ให้ทับปุ่ม)
@@ -4466,7 +4474,7 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
     let title = fit_text(&win.title, r.right() - 12 - left - 30); // ตัวหนากว้างกว่าที่ fit_text วัดเล็กน้อย
     let x = (r.x + (r.w - crate::gfx::text_width_bold(&title) - 26) / 2).max(left);
     draw_icon(c, x, r.y + 7, 18, win.kind.icon());
-    c.draw_text_bold(x + 26, r.y + 8, &title, if focused { TITLE_TEXT_ACTIVE } else { TITLE_TEXT_INACTIVE });
+    c.draw_text_bold(x + 26, r.y + 8, &title, if focused { TITLE_TEXT_ACTIVE.now() } else { TITLE_TEXT_INACTIVE.now() });
 
     // ปุ่มกลม: สีเต็มเมื่อหน้าต่างใช้อยู่หรือเมาส์ชี้อยู่ สัญลักษณ์ขึ้นเฉพาะตอนชี้
     let hover = hot == Some(lights);
@@ -4474,7 +4482,7 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
         let b = win.caption_button(which);
         let disabled = which == Caption::Maximize && !win.resizable();
         let (x, y) = (b.x + (b.w - 12) / 2, r.y + (TITLE_HEIGHT - 12) / 2);
-        c.blend_round(Rect::new(x, y, 12, 12), 6, if (focused || hover) && !disabled { color } else { LIGHT_OFF }, 255);
+        c.blend_round(Rect::new(x, y, 12, 12), 6, if (focused || hover) && !disabled { color } else { LIGHT_OFF.now() }, 255);
         if !hover || disabled {
             continue;
         }

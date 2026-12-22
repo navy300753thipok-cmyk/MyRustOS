@@ -10,6 +10,7 @@ use crate::audio;
 use crate::bluetooth;
 use crate::display;
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
+use crate::theme::Tone;
 use crate::keyboard::{self, Key};
 use crate::netsettings::{self, NetSettings};
 use crate::spin::SpinLock;
@@ -29,17 +30,17 @@ const TOP_H: i32 = 52; // แถบค้นหาของหน้าแรก
 const TILE: i32 = 142;
 const TILE_GAP: i32 = 16;
 
-const PAGE: Rgb = crate::theme::PAGE;
-const SIDE: Rgb = crate::theme::SIDE;
-const LINE: Rgb = crate::theme::LINE;
-const TEXT: Rgb = crate::theme::TEXT;
-const DIM: Rgb = crate::theme::DIM;
-const SELECT: Rgb = crate::theme::SELECT;
+const PAGE: Tone = crate::theme::PAGE;
+const SIDE: Tone = crate::theme::SIDE;
+const LINE: Tone = crate::theme::LINE;
+const TEXT: Tone = crate::theme::TEXT;
+const DIM: Tone = crate::theme::DIM;
+const SELECT: Tone = crate::theme::SELECT;
 const ACCENT: Rgb = crate::theme::ACCENT;
-const BUTTON: Rgb = crate::theme::BUTTON;
+const BUTTON: Tone = crate::theme::BUTTON;
 const WHITE: Rgb = crate::theme::WHITE;
-const GOOD: Rgb = crate::theme::GOOD;
-const BAD: Rgb = crate::theme::BAD;
+const GOOD: Tone = crate::theme::GOOD;
+const BAD: Tone = crate::theme::BAD;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
@@ -59,7 +60,7 @@ const PAGES: [(Page, &str, Icon, &str); 9] = [
     // หน้า, ชื่อ, ไอคอน, คำอื่นที่คนอาจพิมพ์ค้น
     (Page::Accounts, "Accounts", Icon::Accounts, "user password login"),
     (Page::Display, "Display", Icon::Display, "screen resolution monitor"),
-    (Page::Personalization, "Personalization", Icon::Palette, "wallpaper background theme font text"),
+    (Page::Personalization, "Personalization", Icon::Palette, "wallpaper background theme font text dark light"),
     (Page::Network, "Network", Icon::Network, "internet dns ip lan wifi"),
     (Page::Sound, "Sound", Icon::Sound, "volume speaker audio mute"),
     (Page::Bluetooth, "Bluetooth", Icon::Bluetooth, "wireless mouse headphones"),
@@ -88,7 +89,7 @@ fn matches(page: &(Page, &str, Icon, &str), word: &str) -> bool {
 
 pub enum Action {
     Wallpaper(usize),
-    TextChanged, // สลับฟอนต์เรียบ/พิกเซล ต้องวาดใหม่ทั้งจอ
+    LookChanged, // สลับฟอนต์หรือธีม ต้องวาดใหม่ทั้งจอ
     LanguageChanged, // ป้ายภาษาบนแถบบนต้องวาดใหม่
 }
 
@@ -254,6 +255,11 @@ impl Settings {
         Rect::new(b.x + i as i32 * 190, b.y + 364, 180, 34)
     }
 
+    fn theme_rect(&self, i: usize) -> Rect {
+        let r = self.text_rect(i);
+        Rect::new(r.x, r.y + 72, r.w, r.h)
+    }
+
     fn language_rect(&self, i: usize) -> Rect {
         let b = self.body();
         Rect::new(b.x, b.y + 66 + i as i32 * 40, 240, 34)
@@ -291,21 +297,21 @@ impl Settings {
     }
 
     fn draw_display(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
-        c.draw_text(b.x, b.y + 46, "Display resolution", TEXT);
+        c.draw_text(b.x, b.y + 46, "Display resolution", TEXT.now());
         let now = display::current();
         if !display::can_change() {
-            c.draw_text(b.x, b.y + 74, &format!("{} x {}", now.0, now.1), DIM);
-            c.draw_text(b.x, b.y + 98, "This graphics card is set once, when the computer starts.", DIM);
-            c.draw_text(b.x, b.y + 116, "1920 x 1080 is used if the screen can show it.", DIM);
+            c.draw_text(b.x, b.y + 74, &format!("{} x {}", now.0, now.1), DIM.now());
+            c.draw_text(b.x, b.y + 98, "This graphics card is set once, when the computer starts.", DIM.now());
+            c.draw_text(b.x, b.y + 116, "1920 x 1080 is used if the screen can show it.", DIM.now());
             return;
         }
         for (i, &mode) in display::MODES.iter().enumerate() {
             let r = self.mode_rect(i);
             let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
             let on = mode == now;
-            c.blend_round(r, 6, if on { ACCENT } else { BUTTON }, 255);
+            c.blend_round(r, 6, if on { ACCENT } else { BUTTON.now() }, 255);
             let note = if mode == display::RECOMMENDED { "  (Recommended)" } else { "" };
-            c.draw_text(r.x + 12, r.y + 8, &format!("{} x {}{}", mode.0, mode.1, note), TEXT);
+            c.draw_text(r.x + 12, r.y + 8, &format!("{} x {}{}", mode.0, mode.1, note), TEXT.now());
         }
     }
 
@@ -316,31 +322,31 @@ impl Settings {
 
     fn draw_bluetooth(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
         let s = &self.bluetooth;
-        c.draw_text(b.x, b.y + 40, &crate::desktop::fit_text(&s.status, b.w), if s.ready { DIM } else { BAD });
+        c.draw_text(b.x, b.y + 40, &crate::desktop::fit_text(&s.status, b.w), if s.ready { DIM.now() } else { BAD.now() });
         if !s.ready {
             return;
         }
         let r = self.search_rect();
         let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
         let label = if s.searching { "Searching..." } else { "Search again" };
-        c.blend_round(r, 6, if s.searching { SELECT } else { BUTTON }, 255);
-        c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 7, label, TEXT);
-        c.draw_text(b.x, b.y + 110, &format!("Devices nearby ({})", s.devices.len()), TEXT);
+        c.blend_round(r, 6, if s.searching { SELECT.now() } else { BUTTON.now() }, 255);
+        c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 7, label, TEXT.now());
+        c.draw_text(b.x, b.y + 110, &format!("Devices nearby ({})", s.devices.len()), TEXT.now());
         let rows = ((b.h - 170) / 36).max(1) as usize;
         for (i, d) in s.devices.iter().take(rows).enumerate() {
             let top = b.y + 134 + i as i32 * 36;
             c.fill_rect(Rect::new(b.x, top, 28, 28), d.kind.color());
             c.draw_char(b.x + 10, top + 6, crate::gfx::to_font_byte(d.kind.letter()), WHITE, None);
-            c.draw_text(b.x + 38, top - 1, &crate::desktop::fit_text(&d.title(), b.w - 90), TEXT);
-            c.draw_text(b.x + 38, top + 14, &format!("{}  {}", d.kind.name(), if d.le { "Bluetooth LE" } else { "Bluetooth" }), DIM);
+            c.draw_text(b.x + 38, top - 1, &crate::desktop::fit_text(&d.title(), b.w - 90), TEXT.now());
+            c.draw_text(b.x + 38, top + 14, &format!("{}  {}", d.kind.name(), if d.le { "Bluetooth LE" } else { "Bluetooth" }), DIM.now());
             // แท่งสัญญาณ: -50 dBm = ใกล้มาก, -90 = ไกล
             for bar in 0..4 {
                 let h = 5 + bar * 4;
                 let on = d.rssi as i32 >= -88 + bar * 11;
-                c.fill_rect(Rect::new(b.right() - 30 + bar * 6, top + 22 - h, 4, h), if on { GOOD } else { LINE });
+                c.fill_rect(Rect::new(b.right() - 30 + bar * 6, top + 22 - h, 4, h), if on { GOOD.now() } else { LINE.now() });
             }
         }
-        c.draw_text(b.x, b.bottom() - 14, "Connecting to devices is still being built", DIM);
+        c.draw_text(b.x, b.bottom() - 14, "Connecting to devices is still being built", DIM.now());
     }
 
     fn click_sound(&mut self, x: i32, y: i32) {
@@ -370,37 +376,37 @@ impl Settings {
         let at = |r: Rect| Rect::new(r.x + x, r.y + y, r.w, r.h);
         let s = &self.sound;
         let card = if s.card.is_empty() { "No sound card found (beep uses the PC speaker)" } else { &s.card };
-        c.draw_text(b.x, b.y + 40, card, DIM);
+        c.draw_text(b.x, b.y + 40, card, DIM.now());
         let v = at(self.volume_rect());
         crate::desktop::draw_slider(c, v, s.volume, s.muted);
-        c.draw_text(v.right() + 14, v.y - 4, &if s.muted { String::from("Muted") } else { format!("{}%", s.volume) }, TEXT);
+        c.draw_text(v.right() + 14, v.y - 4, &if s.muted { String::from("Muted") } else { format!("{}%", s.volume) }, TEXT.now());
         for (i, label) in [if s.muted { "Unmute" } else { "Mute" }, "Test speakers"].into_iter().enumerate() {
             let r = at(self.sound_button(i));
-            c.blend_round(r, 6, BUTTON, 255);
-            c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 7, label, TEXT);
+            c.blend_round(r, 6, BUTTON.now(), 255);
+            c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 7, label, TEXT.now());
         }
-        c.draw_text(b.x, b.y + 144, "Play through", TEXT);
+        c.draw_text(b.x, b.y + 144, "Play through", TEXT.now());
         for i in 0..=s.outputs.len().min(4) {
             let r = at(self.output_rect(i));
-            c.fill_circle(r.x + 8, r.y + 12, 6, LINE);
-            c.fill_circle(r.x + 8, r.y + 12, 4, if s.choice as usize == i { ACCENT } else { PAGE });
+            c.fill_circle(r.x + 8, r.y + 12, 6, LINE.now());
+            c.fill_circle(r.x + 8, r.y + 12, 4, if s.choice as usize == i { ACCENT } else { PAGE.now() });
             let text = match i.checked_sub(1).map(|i| &s.outputs[i]) {
                 None => String::from("Automatic (headphones first)"),
                 Some((name, plugged, on)) => format!("{}{}{}", name, match plugged { Some(true) => " - plugged in", Some(false) => " - nothing plugged in", None => "" }, if *on { "  (in use)" } else { "" }),
             };
-            c.draw_text(r.x + 24, r.y + 4, &text, TEXT);
+            c.draw_text(r.x + 24, r.y + 4, &text, TEXT.now());
         }
         let top = at(self.stream_rect(0)).y - 26;
-        c.draw_text(b.x, top, "Programs playing now", TEXT);
+        c.draw_text(b.x, top, "Programs playing now", TEXT.now());
         if s.streams.is_empty() {
-            c.draw_text(b.x, top + 22, "None", DIM);
+            c.draw_text(b.x, top + 22, "None", DIM.now());
         }
         for (i, (_, name, volume, level)) in s.streams.iter().take(4).enumerate() {
             let r = at(self.stream_rect(i));
-            c.draw_text(b.x, r.y - 4, &crate::desktop::fit_text(name, 140), TEXT);
+            c.draw_text(b.x, r.y - 4, &crate::desktop::fit_text(name, 140), TEXT.now());
             crate::desktop::draw_slider(c, r, *volume, false);
-            c.fill_rect(Rect::new(r.right() + 16, r.y, 80, r.h), BUTTON);
-            c.fill_rect(Rect::new(r.right() + 16, r.y, 80 * *level as i32 / 100, r.h), GOOD);
+            c.fill_rect(Rect::new(r.right() + 16, r.y, 80, r.h), BUTTON.now());
+            c.fill_rect(Rect::new(r.right() + 16, r.y, 80 * *level as i32 / 100, r.h), GOOD.now());
         }
     }
 
@@ -460,9 +466,13 @@ impl Settings {
                     self.wallpaper = i;
                     return Some(Action::Wallpaper(i));
                 }
+                if let Some(i) = (0..2).find(|&i| self.theme_rect(i).contains(x, y)) {
+                    crate::theme_choice::choose(i == 1);
+                    return Some(Action::LookChanged);
+                }
                 if let Some(i) = (0..2).find(|&i| self.text_rect(i).contains(x, y)) {
                     crate::letters::choose(i == 0);
-                    return Some(Action::TextChanged);
+                    return Some(Action::LookChanged);
                 }
             }
             Page::Language => {
@@ -619,19 +629,19 @@ impl Settings {
     // ---------- วาด ----------
 
     pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
-        c.fill_rect(Rect::new(x, y, self.width, self.height), PAGE);
+        c.fill_rect(Rect::new(x, y, self.width, self.height), PAGE.now());
         if self.page == Page::Home {
             self.draw_home(c, x, y);
             return;
         }
-        c.fill_rect(Rect::new(x, y, SIDE_W - 14, self.height), SIDE);
+        c.fill_rect(Rect::new(x, y, SIDE_W - 14, self.height), SIDE.now());
         let back = self.back_button();
         let back = Rect::new(back.x + x, back.y + y, back.w, back.h);
-        c.blend_round(Rect::new(back.x - 7, back.y, back.w, back.h), 8, if self.hot == Some(BACK) { crate::theme::CARD_HOVER } else { crate::theme::CARD }, 255);
+        c.blend_round(Rect::new(back.x - 7, back.y, back.w, back.h), 8, if self.hot == Some(BACK) { crate::theme::CARD_HOVER.now() } else { crate::theme::CARD.now() }, 255);
         for i in 0..7 {
             // ลูกศรย้อนกลับ
-            c.fill_rect(Rect::new(back.x + 8 + i, back.y + 16 - i, 2, 2), TEXT);
-            c.fill_rect(Rect::new(back.x + 8 + i, back.y + 16 + i, 2, 2), TEXT);
+            c.fill_rect(Rect::new(back.x + 8 + i, back.y + 16 - i, 2, 2), TEXT.now());
+            c.fill_rect(Rect::new(back.x + 8 + i, back.y + 16 + i, 2, 2), TEXT.now());
         }
         if self.page == Page::Network {
             self.network.draw(c, x + SIDE_W, y);
@@ -640,7 +650,7 @@ impl Settings {
         let b = self.body();
         let b = Rect::new(b.x + x, b.y + y, b.w, b.h);
         let title = PAGES.iter().find(|p| p.0 == self.page).map_or("", |p| p.1);
-        c.draw_text_scaled(b.x, b.y, title, TEXT, 2);
+        c.draw_text_scaled(b.x, b.y, title, TEXT.now(), 2);
         match self.page {
             Page::Sound => self.draw_sound(c, x, y, b),
             Page::Bluetooth => self.draw_bluetooth(c, x, y, b),
@@ -659,34 +669,34 @@ impl Settings {
     fn draw_home(&self, c: &mut Canvas, x: i32, y: i32) {
         let s = self.search_box();
         let s = Rect::new(s.x + x, s.y + y, s.w, s.h);
-        c.blend_round(s, 8, crate::theme::BUTTON, 255);
+        c.blend_round(s, 8, crate::theme::BUTTON.now(), 255);
         if self.search.is_empty() {
             let left = s.x + (s.w - text_width("Search") - 24) / 2;
-            crate::desktop::draw_magnifier(c, left, s.y + 8, crate::theme::BUTTON);
-            c.draw_text(left + 24, s.y + 7, "Search", DIM);
+            crate::desktop::draw_magnifier(c, left, s.y + 8, crate::theme::BUTTON.now());
+            c.draw_text(left + 24, s.y + 7, "Search", DIM.now());
         } else {
-            let n = c.draw_text(s.x + 14, s.y + 7, &crate::desktop::fit_text(&self.search, s.w - 30), TEXT);
-            c.fill_rect(Rect::new(s.x + 15 + n, s.y + 7, 1, 16), TEXT);
+            let n = c.draw_text(s.x + 14, s.y + 7, &crate::desktop::fit_text(&self.search, s.w - 30), TEXT.now());
+            c.fill_rect(Rect::new(s.x + 15 + n, s.y + 7, 1, 16), TEXT.now());
         }
         let found = self.found();
         for (i, &page) in found.iter().enumerate() {
             let r = self.tile(i);
             let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
             let picked = self.hot.map_or(self.picked == i && (self.picked > 0 || !self.search.is_empty()), |h| h == i);
-            c.blend_round(r, 10, if picked { crate::theme::CARD_HOVER } else { crate::theme::CARD }, 255);
+            c.blend_round(r, 10, if picked { crate::theme::CARD_HOVER.now() } else { crate::theme::CARD.now() }, 255);
             let (_, name, icon, _) = PAGES[page];
             icon.draw(c, r.x + (r.w - 56) / 2, r.y + 32, 56);
             let name = crate::desktop::fit_text(name, r.w - 10);
-            c.draw_text(r.x + (r.w - text_width(&name)) / 2, r.bottom() - 28, &name, TEXT);
+            c.draw_text(r.x + (r.w - text_width(&name)) / 2, r.bottom() - 28, &name, TEXT.now());
         }
         if found.is_empty() {
             let text = "Nothing found";
-            c.draw_text(x + (self.width - text_width(text)) / 2, y + 120, text, DIM);
+            c.draw_text(x + (self.width - text_width(text)) / 2, y + 120, text, DIM.now());
         }
     }
 
     fn draw_papers(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
-        c.draw_text(b.x, b.y + 42, "Wallpaper (each user has their own)", DIM);
+        c.draw_text(b.x, b.y + 42, "Wallpaper (each user has their own)", DIM.now());
         for (i, w) in WALLPAPERS.iter().enumerate() {
             let r = self.paper_rect(i);
             let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
@@ -695,26 +705,31 @@ impl Settings {
                 c.stroke_rect(Rect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6), ACCENT);
                 c.stroke_rect(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), ACCENT);
             }
-            c.draw_text(r.x + 2, r.bottom() + 6, w.name, if i == self.wallpaper { ACCENT } else { TEXT });
+            c.draw_text(r.x + 2, r.bottom() + 6, w.name, if i == self.wallpaper { ACCENT } else { TEXT.now() });
         }
     }
 
     fn draw_text_choice(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
-        c.draw_text(b.x, b.y + 340, "Text (Terminal and Editor always use pixels)", DIM);
+        c.draw_text(b.x, b.y + 340, "Text (Terminal and Editor always use pixels)", DIM.now());
         for (i, name) in ["Smooth", "Pixel"].iter().enumerate() {
             let r = self.text_rect(i);
             radio(c, Rect::new(r.x + x, r.y + y, r.w, r.h), name, crate::smooth::on() == (i == 0));
         }
+        c.draw_text(b.x, b.y + 412, "Theme (Terminal is always dark)", DIM.now());
+        for (i, name) in ["Dark", "Light"].iter().enumerate() {
+            let r = self.theme_rect(i);
+            radio(c, Rect::new(r.x + x, r.y + y, r.w, r.h), name, crate::theme::light() == (i == 1));
+        }
     }
 
     fn draw_language(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
-        c.draw_text(b.x, b.y + 42, "The ` key (left of 1) switches any time", DIM);
+        c.draw_text(b.x, b.y + 42, "The ` key (left of 1) switches any time", DIM.now());
         for (i, name) in ["English (US)", "Thai (Kedmanee)"].iter().enumerate() {
             let r = self.language_rect(i);
             let on = keyboard::thai_mode() == (i == 1);
             radio(c, Rect::new(r.x + x, r.y + y, r.w, r.h), name, on);
         }
-        c.draw_text(b.x, b.y + 166, "Try it here", DIM);
+        c.draw_text(b.x, b.y + 166, "Try it here", DIM.now());
         let r = self.sample_rect();
         field(c, Rect::new(r.x + x, r.y + y, r.w, r.h), &self.sample, true);
     }
@@ -723,37 +738,37 @@ impl Settings {
         let mut y = b.y + 48;
         match crate::storage::info() {
             Some(d) => {
-                c.draw_text(b.x, y, &format!("Your files - {}", d.place), TEXT);
+                c.draw_text(b.x, y, &format!("Your files - {}", d.place), TEXT.now());
                 let bar = Rect::new(b.x, y + 24, b.w, 16);
-                c.fill_rect(bar, BUTTON);
+                c.fill_rect(bar, BUTTON.now());
                 let w = (bar.w as u64 * d.used as u64 / d.capacity.max(1) as u64) as i32;
                 c.fill_rect(Rect::new(bar.x, bar.y, w.clamp(2, bar.w), bar.h), ACCENT);
                 let text = format!("{} used of {}  ({}%)", size(d.used), size(d.capacity), d.used * 100 / d.capacity.max(1));
-                c.draw_text(b.x, y + 46, &text, DIM);
-                c.draw_text(b.x, y + 66, "A second copy is kept in case the power fails", DIM);
+                c.draw_text(b.x, y + 46, &text, DIM.now());
+                c.draw_text(b.x, y + 66, "A second copy is kept in case the power fails", DIM.now());
             }
             None if crate::storage::foreign_disk() => {
-                c.draw_text(b.x, y, "The disk belongs to another system and is left alone", TEXT);
-                c.draw_text(b.x, y + 20, "Files are in RAM only and are lost on restart", BAD);
+                c.draw_text(b.x, y, "The disk belongs to another system and is left alone", TEXT.now());
+                c.draw_text(b.x, y + 20, "Files are in RAM only and are lost on restart", BAD.now());
             }
             None => {
-                c.draw_text(b.x, y, "No disk found", TEXT);
-                c.draw_text(b.x, y + 20, "Files are in RAM only and are lost on restart", BAD);
+                c.draw_text(b.x, y, "No disk found", TEXT.now());
+                c.draw_text(b.x, y + 20, "Files are in RAM only and are lost on restart", BAD.now());
             }
         }
         y += 108;
-        c.draw_text(b.x, y, "USB sticks and other FAT disks", TEXT);
+        c.draw_text(b.x, y, "USB sticks and other FAT disks", TEXT.now());
         let volumes = crate::fat::summary();
         if volumes.is_empty() {
-            c.draw_text(b.x, y + 24, "None found (plug in before starting the computer)", DIM);
+            c.draw_text(b.x, y + 24, "None found (plug in before starting the computer)", DIM.now());
         }
         for (i, (name, detail)) in volumes.iter().take(5).enumerate() {
             let row = y + 26 + i as i32 * 40;
-            c.draw_text(b.x, row, name, TEXT);
-            c.draw_text(b.x, row + 17, &crate::desktop::fit_text(detail, b.w), DIM);
+            c.draw_text(b.x, row, name, TEXT.now());
+            c.draw_text(b.x, row + 17, &crate::desktop::fit_text(detail, b.w), DIM.now());
         }
         if !volumes.is_empty() {
-            c.draw_text(b.x, b.bottom() - 16, "To allow writing: sudo mount -w NAME in Terminal", DIM);
+            c.draw_text(b.x, b.bottom() - 16, "To allow writing: sudo mount -w NAME in Terminal", DIM.now());
         }
     }
 
@@ -761,22 +776,22 @@ impl Settings {
         let at = |r: Rect| Rect::new(r.x + x, r.y + y, r.w, r.h);
         let busy = self.waiting.is_some();
         if let Some(form) = &self.form {
-            c.draw_text(b.x, b.y + 38, if form.add { "Add an account" } else { "Change your password" }, DIM);
+            c.draw_text(b.x, b.y + 38, if form.add { "Add an account" } else { "Change your password" }, DIM.now());
             for (i, (label, secret, text)) in form.fields.iter().enumerate() {
                 let r = at(self.field_rect(i));
-                c.draw_text(r.x, r.y - 18, label, DIM);
+                c.draw_text(r.x, r.y - 18, label, DIM.now());
                 let shown = if *secret { "*".repeat(text.chars().count().min(34)) } else { text.clone() };
                 field(c, r, &shown, form.focus == i && !busy);
             }
             if form.add {
                 let r = at(self.admin_rect());
                 let square = Rect::new(r.x, r.y + 3, 16, 16);
-                c.fill_rect(square, if form.admin { ACCENT } else { crate::theme::FIELD });
+                c.fill_rect(square, if form.admin { ACCENT } else { crate::theme::FIELD.now() });
                 c.stroke_rect(square, ACCENT);
                 if form.admin {
                     c.draw_char(square.x + 4, square.y, b'x', WHITE, None);
                 }
-                c.draw_text(r.x + 24, r.y + 3, "Administrator (can use sudo)", TEXT);
+                c.draw_text(r.x + 24, r.y + 3, "Administrator (can use sudo)", TEXT.now());
             }
             button(c, at(self.form_button(0)), if busy { "Working..." } else { "Save" }, !busy);
             button(c, at(self.form_button(1)), "Cancel", false);
@@ -786,8 +801,8 @@ impl Settings {
                 c.fill_circle(b.x + 14, row + 14, 13, Rgb(222, 99, 52));
                 c.draw_char(b.x + 10, row + 6, u.name.as_bytes().first().copied().unwrap_or(b'?').to_ascii_uppercase(), WHITE, None);
                 let you = self.user.as_ref().map_or(false, |me| me.uid == u.uid);
-                c.draw_text(b.x + 38, row, &format!("{}{}", u.name, if you { "  (you)" } else { "" }), TEXT);
-                c.draw_text(b.x + 38, row + 16, if *admin { "Administrator" } else { "Standard user" }, DIM);
+                c.draw_text(b.x + 38, row, &format!("{}{}", u.name, if you { "  (you)" } else { "" }), TEXT.now());
+                c.draw_text(b.x + 38, row + 16, if *admin { "Administrator" } else { "Standard user" }, DIM.now());
             }
             button(c, at(self.account_button(0)), "Change password", false);
             if self.is_admin {
@@ -795,15 +810,15 @@ impl Settings {
             }
         }
         if let Some((ok, text)) = &self.message {
-            c.draw_text(b.x, b.bottom() - 16, &crate::desktop::fit_text(text, b.w), if *ok { GOOD } else { BAD });
+            c.draw_text(b.x, b.bottom() - 16, &crate::desktop::fit_text(text, b.w), if *ok { GOOD.now() } else { BAD.now() });
         }
     }
 
     fn draw_about(&self, c: &mut Canvas, b: Rect) {
         c.fill_circle(b.x + 28, b.y + 76, 26, Rgb(222, 99, 52));
         c.draw_text_scaled(b.x + 20, b.y + 60, "R", WHITE, 2);
-        c.draw_text(b.x + 72, b.y + 58, "My Rust OS 0.1", TEXT);
-        c.draw_text(b.x + 72, b.y + 78, "A Unix-like hobby OS written in Rust", DIM);
+        c.draw_text(b.x + 72, b.y + 58, "My Rust OS 0.1", TEXT.now());
+        c.draw_text(b.x + 72, b.y + 78, "A Unix-like hobby OS written in Rust", DIM.now());
         let heap = crate::heap::stats();
         let up = self.up;
         let (sw, sh) = crate::framebuffer::screen_size();
@@ -818,8 +833,8 @@ impl Settings {
         ];
         for (i, (label, text)) in lines.iter().enumerate() {
             let y = b.y + 128 + i as i32 * 26;
-            c.draw_text(b.x, y, label, DIM);
-            c.draw_text(b.x + 110, y, text, TEXT);
+            c.draw_text(b.x, y, label, DIM.now());
+            c.draw_text(b.x + 110, y, text, TEXT.now());
         }
     }
 }
@@ -829,13 +844,13 @@ fn size(bytes: usize) -> String {
 }
 
 fn button(c: &mut Canvas, r: Rect, label: &str, primary: bool) {
-    c.blend_round(r, 6, if primary { ACCENT } else { BUTTON }, 255);
-    c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + (r.h - 16) / 2, label, if primary { WHITE } else { TEXT });
+    c.blend_round(r, 6, if primary { ACCENT } else { BUTTON.now() }, 255);
+    c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + (r.h - 16) / 2, label, if primary { WHITE } else { TEXT.now() });
 }
 
 fn field(c: &mut Canvas, r: Rect, text: &str, focused: bool) {
-    c.fill_rect(r, crate::theme::FIELD);
-    c.stroke_rect(r, if focused { ACCENT } else { LINE });
+    c.fill_rect(r, crate::theme::FIELD.now());
+    c.stroke_rect(r, if focused { ACCENT } else { LINE.now() });
     // ยาวเกินช่อง = แสดงแค่ท้าย ๆ
     let mut shown = text;
     while text_width(shown) > r.w - 18 {
@@ -843,20 +858,20 @@ fn field(c: &mut Canvas, r: Rect, text: &str, focused: bool) {
         chars.next();
         shown = chars.as_str();
     }
-    c.draw_text(r.x + 8, r.y + (r.h - 16) / 2, shown, TEXT);
+    c.draw_text(r.x + 8, r.y + (r.h - 16) / 2, shown, TEXT.now());
     if focused {
-        c.fill_rect(Rect::new(r.x + 9 + text_width(shown), r.y + 5, 1, r.h - 10), TEXT);
+        c.fill_rect(Rect::new(r.x + 9 + text_width(shown), r.y + 5, 1, r.h - 10), TEXT.now());
     }
 }
 
 fn radio(c: &mut Canvas, r: Rect, label: &str, on: bool) {
     if on {
-        c.fill_rect(r, SELECT);
+        c.fill_rect(r, SELECT.now());
     }
     let (cx, cy) = (r.x + 16, r.y + r.h / 2);
-    c.fill_circle(cx, cy, 8, if on { ACCENT } else { DIM });
-    c.fill_circle(cx, cy, if on { 3 } else { 6 }, if on { WHITE } else { PAGE });
-    c.draw_text(r.x + 34, r.y + (r.h - 16) / 2, label, TEXT);
+    c.fill_circle(cx, cy, 8, if on { ACCENT } else { DIM.now() });
+    c.fill_circle(cx, cy, if on { 3 } else { 6 }, if on { WHITE } else { PAGE.now() });
+    c.draw_text(r.x + 34, r.y + (r.h - 16) / 2, label, TEXT.now());
 }
 
 // ---------- งานเบื้องหลัง ----------

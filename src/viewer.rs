@@ -7,6 +7,7 @@
 use crate::font::GLYPH_HEIGHT;
 use crate::fs::{self, FS};
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
+use crate::theme::Tone;
 use crate::image::{self, Image};
 use crate::keyboard::Key;
 use crate::spin::SpinLock;
@@ -19,11 +20,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub const PIXEL_WIDTH: i32 = 640;
 pub const PIXEL_HEIGHT: i32 = 480;
 const BAR: i32 = 26;
-const BACKGROUND: Rgb = Rgb(26, 26, 29);
-const BAR_BG: Rgb = crate::theme::BAR;
-const TEXT: Rgb = crate::theme::TEXT;
-const DIM: Rgb = crate::theme::DIM;
-const ERROR: Rgb = Rgb(240, 110, 100);
+const BACKGROUND: Tone = Tone(Rgb(26, 26, 29), Rgb(236, 236, 240));
+const BAR_BG: Tone = crate::theme::BAR;
+const TEXT: Tone = crate::theme::TEXT;
+const DIM: Tone = crate::theme::DIM;
+const ERROR: Tone = Tone(Rgb(240, 110, 100), Rgb(200, 40, 30));
 
 enum State {
     Loading { task: u32, ticket: u32 },
@@ -175,17 +176,17 @@ impl Viewer {
 
     pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
         let area = Rect::new(x, y, self.width, self.height - BAR);
-        c.fill_rect(area, BACKGROUND);
+        c.fill_rect(area, BACKGROUND.now());
         let center = |c: &mut Canvas, text: &str, color: Rgb| {
             c.draw_text(x + (self.width - text_width(text)) / 2, y + (area.h - GLYPH_HEIGHT as i32) / 2, text, color);
         };
         let mut info = String::new();
         match &self.state {
             State::Loading { .. } => {
-                center(c, "Loading...", DIM);
+                center(c, "Loading...", DIM.now());
                 info = alloc::format!("{} KB", (self.bytes + 1023) / 1024);
             }
-            State::Failed(message) => center(c, message, ERROR),
+            State::Failed(message) => center(c, message, ERROR.now()),
             State::Ready { image, original } => {
                 let (iw, ih) = (image.width as i32, image.height as i32);
                 // พอดีกรอบ: เล็กกว่ากรอบ = ขยายเป็นจำนวนเท่าเต็ม (คม), ใหญ่กว่า = ย่อตามสัดส่วน
@@ -205,14 +206,14 @@ impl Viewer {
         }
         // แถบล่าง: ชื่อไฟล์ ขนาด ลำดับในโฟลเดอร์
         let bar = Rect::new(x, y + self.height - BAR, self.width, BAR);
-        c.fill_rect(bar, BAR_BG);
+        c.fill_rect(bar, BAR_BG.now());
         let text_y = bar.y + (BAR - GLYPH_HEIGHT as i32) / 2;
-        let after = bar.x + 10 + c.draw_text(bar.x + 10, text_y, fs::base_name(&self.path), TEXT); // draw_text คืนความกว้าง
-        c.draw_text(after + 16, text_y, &info, DIM);
+        let after = bar.x + 10 + c.draw_text(bar.x + 10, text_y, fs::base_name(&self.path), TEXT.now()); // draw_text คืนความกว้าง
+        c.draw_text(after + 16, text_y, &info, DIM.now());
         if self.pictures.len() > 1 {
             let at = self.pictures.iter().position(|p| *p == self.path).map_or(0, |i| i + 1);
             let nav = alloc::format!("< {} / {} >", at, self.pictures.len());
-            c.draw_text(bar.right() - 10 - text_width(&nav), text_y, &nav, DIM);
+            c.draw_text(bar.right() - 10 - text_width(&nav), text_y, &nav, DIM.now());
         }
     }
 }

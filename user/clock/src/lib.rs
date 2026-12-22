@@ -162,10 +162,10 @@ impl Clock {
     }
 
     pub fn draw(&self, c: &mut Canvas) {
-        c.fill_rect(Rect::new(0, 0, PIXEL_WIDTH, PIXEL_HEIGHT), PAGE);
+        c.fill_rect(Rect::new(0, 0, PIXEL_WIDTH, PIXEL_HEIGHT), PAGE.now());
 
         // หน้าปัด: ขีดนาที (ขีดชั่วโมงหนาและยาวกว่า) + ตัวเลข
-        disc(c, CENTER_X, CENTER_Y, RADIUS + 5, LINE);
+        disc(c, CENTER_X, CENTER_Y, RADIUS + 5, LINE.now());
         disc(c, CENTER_X, CENTER_Y, RADIUS, FACE);
         for i in 0..60 {
             let (long, width) = if i % 5 == 0 { (9, 2.6) } else { (4, 1.2) };
@@ -191,23 +191,23 @@ impl Clock {
         // เวลาแบบตัวเลข + วันที่
         let middle = |w: i32| (PIXEL_WIDTH - w) / 2;
         let digital = format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
-        c.draw_text_scaled(middle(text_width_big(&digital)), 262, &digital, TEXT, 2);
+        c.draw_text_scaled(middle(text_width_big(&digital)), 262, &digital, TEXT.now(), 2);
         let date = format!("{} {} {} {}", t.weekday_name(), t.day, t.month_name(), t.year);
-        c.draw_text(middle(text_width(&date)), 294, &date, DIM);
+        c.draw_text(middle(text_width(&date)), 294, &date, DIM.now());
 
         // stopwatch
-        c.fill_rect(Rect::new(16, 322, PIXEL_WIDTH - 32, 1), LINE);
-        c.draw_text(20, 331, "Stopwatch", DIM);
+        c.fill_rect(Rect::new(16, 322, PIXEL_WIDTH - 32, 1), LINE.now());
+        c.draw_text(20, 331, "Stopwatch", DIM.now());
         let e = self.elapsed();
         let (total_seconds, hundredths) = (e / 100, e % 100);
         let watch = format!("{:02}:{:02}.{:02}", total_seconds / 60 % 100, total_seconds % 60, hundredths);
-        c.draw_text_scaled(middle(text_width_big(&watch)), 348, &watch, TEXT, 2);
+        c.draw_text_scaled(middle(text_width_big(&watch)), 348, &watch, TEXT.now(), 2);
 
         let (label, color) = if self.running { ("Stop", SECOND_HAND) } else { ("Start", GREEN) };
-        for (r, label, color, ink) in [(START_BUTTON, label, color, WHITE), (RESET_BUTTON, "Reset", BUTTON, TEXT)] {
+        for (r, label, color, ink) in [(START_BUTTON, label, color, WHITE), (RESET_BUTTON, "Reset", BUTTON.now(), TEXT.now())] {
             let hot = self.hot == Some(r);
-            c.blend_round(r, 8, if hot && color == BUTTON { CARD_HOVER } else { color }, 255);
-            if hot && color != BUTTON {
+            c.blend_round(r, 8, if hot && color == BUTTON.now() { CARD_HOVER.now() } else { color }, 255);
+            if hot && color != BUTTON.now() {
                 c.blend_round(r, 8, WHITE, 28);
             }
             c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 8, label, ink);

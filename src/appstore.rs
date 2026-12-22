@@ -7,6 +7,7 @@
 
 use crate::apps::{self, AppInfo};
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
+use crate::theme::Tone;
 use crate::keyboard::Key;
 use crate::netsettings::size;
 use crate::spin::SpinLock;
@@ -28,14 +29,14 @@ const CARD_MIN: i32 = 286;
 const CARD_H: i32 = 158;
 const ROW_H: i32 = 68; // แบบรายการ
 
-const PAGE: Rgb = Rgb(13, 14, 18);
-const CARD: Rgb = Rgb(19, 21, 26);
-const PANEL: Rgb = Rgb(30, 33, 42);
-const EDGE: Rgb = Rgb(48, 52, 64);
-const TEXT: Rgb = Rgb(240, 241, 246);
-const DIM: Rgb = Rgb(150, 154, 168);
+const PAGE: Tone = Tone(Rgb(13, 14, 18), Rgb(245, 245, 248));
+const CARD: Tone = Tone(Rgb(19, 21, 26), Rgb(255, 255, 255));
+const PANEL: Tone = Tone(Rgb(30, 33, 42), Rgb(230, 231, 238));
+const EDGE: Tone = Tone(Rgb(48, 52, 64), Rgb(206, 208, 218));
+const TEXT: Tone = Tone(Rgb(240, 241, 246), Rgb(26, 27, 34));
+const DIM: Tone = Tone(Rgb(150, 154, 168), Rgb(98, 102, 116));
 const ACCENT: Rgb = Rgb(104, 108, 250);
-const BAD: Rgb = Rgb(255, 130, 120);
+const BAD: Tone = Tone(Rgb(255, 130, 120), Rgb(200, 40, 30));
 
 pub enum Action {
     Open(String),
@@ -373,7 +374,7 @@ impl Store {
 
     pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
         let at = |r: Rect| Rect::new(r.x + x, r.y + y, r.w, r.h);
-        c.fill_rect(Rect::new(x, y, self.width, self.height), PAGE);
+        c.fill_rect(Rect::new(x, y, self.width, self.height), PAGE.now());
         let shown = self.shown();
         let buttons = self.buttons();
 
@@ -402,15 +403,15 @@ impl Store {
                     button(c, r, &label, true, busy);
                 }
                 Button::More(_) => {
-                    c.stroke_rect(r, EDGE);
+                    c.stroke_rect(r, EDGE.now());
                     for k in 0..3 {
-                        c.fill_rect(Rect::new(r.x + r.w / 2 - 6 + k * 5, r.y + r.h / 2 - 1, 2, 2), DIM);
+                        c.fill_rect(Rect::new(r.x + r.w / 2 - 6 + k * 5, r.y + r.h / 2 - 1, 2, 2), DIM.now());
                     }
                 }
                 Button::Remove(_) => {
-                    c.fill_rect(r, PANEL);
-                    c.stroke_rect(r, EDGE);
-                    c.draw_text(r.x + 14, r.y + 8, "Uninstall", BAD);
+                    c.fill_rect(r, PANEL.now());
+                    c.stroke_rect(r, EDGE.now());
+                    c.draw_text(r.x + 14, r.y + 8, "Uninstall", BAD.now());
                 }
                 _ => {}
             }
@@ -423,30 +424,30 @@ impl Store {
                 _ if !self.search.is_empty() => "No app has that name",
                 _ => "The store is not available",
             };
-            c.draw_text(x + (self.width - text_width(text)) / 2, y + self.view().y + 90, text, DIM);
+            c.draw_text(x + (self.width - text_width(text)) / 2, y + self.view().y + 90, text, DIM.now());
         }
         let rows = (shown.len() as i32 + self.columns() - 1) / self.columns() * self.step();
         let view = at(self.view());
         if rows > view.h {
             let h = (view.h * view.h / rows).max(24);
-            c.fill_rect(Rect::new(view.right() - 6, view.y + (view.h - h) * self.scroll / (rows - view.h), 3, h), EDGE);
+            c.fill_rect(Rect::new(view.right() - 6, view.y + (view.h - h) * self.scroll / (rows - view.h), 3, h), EDGE.now());
         }
         c.set_clip(saved);
 
         // แถบบน: ชื่อ + ช่องค้นหา
         let a = c.draw_text_scaled(x + MARGIN, y + 10, "A", ACCENT, 2);
-        c.draw_text_scaled(x + MARGIN + a, y + 10, "PP STORE", TEXT, 2);
-        c.fill_rect(Rect::new(x, y + TOP_H - 1, self.width, 1), EDGE);
+        c.draw_text_scaled(x + MARGIN + a, y + 10, "PP STORE", TEXT.now(), 2);
+        c.fill_rect(Rect::new(x, y + TOP_H - 1, self.width, 1), EDGE.now());
         let s = at(self.search_rect());
-        c.fill_rect(s, PANEL);
-        c.stroke_rect(s, EDGE);
-        c.stroke_rect(Rect::new(s.x + 10, s.y + 8, 9, 9), DIM); // แว่นขยายแบบพิกเซล
-        c.fill_rect(Rect::new(s.x + 18, s.y + 17, 3, 3), DIM);
+        c.fill_rect(s, PANEL.now());
+        c.stroke_rect(s, EDGE.now());
+        c.stroke_rect(Rect::new(s.x + 10, s.y + 8, 9, 9), DIM.now()); // แว่นขยายแบบพิกเซล
+        c.fill_rect(Rect::new(s.x + 18, s.y + 17, 3, 3), DIM.now());
         if self.search.is_empty() {
-            c.draw_text(s.x + 30, s.y + 6, "Type to search apps", DIM);
+            c.draw_text(s.x + 30, s.y + 6, "Type to search apps", DIM.now());
         } else {
-            let n = c.draw_text(s.x + 30, s.y + 6, &crate::desktop::fit_text(&self.search, s.w - 44), TEXT);
-            c.fill_rect(Rect::new(s.x + 31 + n, s.y + 6, 1, 16), TEXT);
+            let n = c.draw_text(s.x + 30, s.y + 6, &crate::desktop::fit_text(&self.search, s.w - 44), TEXT.now());
+            c.fill_rect(Rect::new(s.x + 31 + n, s.y + 6, 1, 16), TEXT.now());
         }
 
         // แถบเครื่องมือ
@@ -455,33 +456,33 @@ impl Store {
             match b {
                 Button::Tab(tab) => {
                     let on = tab == self.tab;
-                    c.fill_rect(r, if on { PANEL } else { CARD });
-                    c.stroke_rect(r, EDGE);
+                    c.fill_rect(r, if on { PANEL.now() } else { CARD.now() });
+                    c.stroke_rect(r, EDGE.now());
                     if on {
                         c.fill_rect(Rect::new(r.x, r.bottom() - 2, r.w, 2), ACCENT);
                     }
                     let name = TABS.iter().find(|t| t.0 == tab).map_or("", |t| t.1);
-                    c.draw_text(r.x + 14, r.y + 7, name, if on { TEXT } else { DIM });
+                    c.draw_text(r.x + 14, r.y + 7, name, if on { TEXT.now() } else { DIM.now() });
                 }
                 Button::UpdateAll => button(c, r, "Update all", true, false),
                 Button::Refresh => {
-                    c.fill_rect(r, PANEL);
-                    c.stroke_rect(r, EDGE);
+                    c.fill_rect(r, PANEL.now());
+                    c.stroke_rect(r, EDGE.now());
                     // ลูกศรวน: กรอบเว้นมุม + หัวลูกศร
                     let (cx, cy) = (r.x + 10, r.y + 9);
-                    let color = if self.loading.is_some() { ACCENT } else { DIM };
+                    let color = if self.loading.is_some() { ACCENT } else { DIM.now() };
                     c.stroke_rect(Rect::new(cx, cy, 12, 12), color);
-                    c.fill_rect(Rect::new(cx + 8, cy - 1, 5, 5), PANEL);
+                    c.fill_rect(Rect::new(cx + 8, cy - 1, 5, 5), PANEL.now());
                     c.fill_rect(Rect::new(cx + 7, cy - 2, 2, 5), color);
                 }
                 Button::Layout => {
-                    c.fill_rect(r, PANEL);
-                    c.stroke_rect(r, EDGE);
+                    c.fill_rect(r, PANEL.now());
+                    c.stroke_rect(r, EDGE.now());
                     for k in 0..4 {
                         if self.list {
-                            c.stroke_rect(Rect::new(r.x + 9 + k % 2 * 8, r.y + 8 + k / 2 * 8, 6, 6), DIM);
+                            c.stroke_rect(Rect::new(r.x + 9 + k % 2 * 8, r.y + 8 + k / 2 * 8, 6, 6), DIM.now());
                         } else if k < 3 {
-                            c.fill_rect(Rect::new(r.x + 9, r.y + 9 + k * 5, 14, 2), DIM);
+                            c.fill_rect(Rect::new(r.x + 9, r.y + 9 + k * 5, 14, 2), DIM.now());
                         }
                     }
                 }
@@ -491,17 +492,17 @@ impl Store {
 
         // แถบล่าง
         let foot = y + self.height - FOOT_H;
-        c.fill_rect(Rect::new(x, foot, self.width, 1), EDGE);
+        c.fill_rect(Rect::new(x, foot, self.width, 1), EDGE.now());
         let (text, color) = match &self.status {
-            Ok(t) => (t, DIM),
-            Err(t) => (t, BAD),
+            Ok(t) => (t, DIM.now()),
+            Err(t) => (t, BAD.now()),
         };
         c.draw_text(x + MARGIN, foot + 5, &crate::desktop::fit_text(text, self.width - 2 * MARGIN), color);
     }
 
     fn draw_card(&self, c: &mut Canvas, r: Rect, app: &AppInfo) {
-        c.fill_rect(r, CARD);
-        c.stroke_rect(r, EDGE);
+        c.fill_rect(r, CARD.now());
+        c.stroke_rect(r, EDGE.now());
         let icon = if self.list { 48 } else { 64 };
         let (ix, iy) = (r.x + 14, r.y + if self.list { 10 } else { 16 });
         round_rect(c, Rect::new(ix, iy, icon, icon), app.color);
@@ -514,29 +515,29 @@ impl Store {
         let room = r.right() - tx - 48;
         let name = crate::desktop::fit_text(&app.name, room);
         // ตัวหนา = วาดซ้ำเลื่อนหนึ่งจุด
-        c.draw_text(tx, iy, &name, TEXT);
-        c.draw_text(tx + 1, iy, &name, TEXT);
+        c.draw_text(tx, iy, &name, TEXT.now());
+        c.draw_text(tx + 1, iy, &name, TEXT.now());
         let version = self.installed_version(&app.id).unwrap_or(&app.version);
         let bright = Rgb(app.color.0.saturating_add(70), app.color.1.saturating_add(70), app.color.2.saturating_add(70));
         if self.list {
-            c.draw_text(tx, iy + 18, &app.about, DIM);
-            let n = c.draw_text(tx, iy + 34, &format!("By {}   ", app.by), DIM);
+            c.draw_text(tx, iy + 18, &app.about, DIM.now());
+            let n = c.draw_text(tx, iy + 34, &format!("By {}   ", app.by), DIM.now());
             c.draw_text(tx + n, iy + 34, version, bright);
         } else {
-            c.draw_text(tx, iy + 22, &crate::desktop::fit_text(&app.about, r.right() - tx - 10), DIM);
-            let n = c.draw_text(tx, iy + 46, "By ", DIM);
+            c.draw_text(tx, iy + 22, &crate::desktop::fit_text(&app.about, r.right() - tx - 10), DIM.now());
+            let n = c.draw_text(tx, iy + 46, "By ", DIM.now());
             let room = r.right() - 14 - text_width(version) - 8 - (tx + n);
-            c.draw_text(tx + n, iy + 46, &crate::desktop::fit_text(&app.by, room), TEXT);
+            c.draw_text(tx + n, iy + 46, &crate::desktop::fit_text(&app.by, room), TEXT.now());
             c.draw_text(r.right() - 14 - text_width(version), iy + 46, version, bright);
         }
     }
 }
 
 fn button(c: &mut Canvas, r: Rect, label: &str, filled: bool, busy: bool) {
-    c.fill_rect(r, if busy { EDGE } else if filled { PANEL } else { PAGE });
-    c.stroke_rect(r, if busy { ACCENT } else { EDGE });
+    c.fill_rect(r, if busy { EDGE.now() } else if filled { PANEL.now() } else { PAGE.now() });
+    c.stroke_rect(r, if busy { ACCENT } else { EDGE.now() });
     let label = crate::desktop::fit_text(label, r.w - 8);
-    c.draw_text(r.x + (r.w - text_width(&label)) / 2, r.y + (r.h - 16) / 2, &label, if busy { DIM } else { TEXT });
+    c.draw_text(r.x + (r.w - text_width(&label)) / 2, r.y + (r.h - 16) / 2, &label, if busy { DIM.now() } else { TEXT.now() });
 }
 
 // สี่เหลี่ยมมุมมนแบบพิกเซล: มุมบนล่างหดเข้าเป็นขั้น ๆ

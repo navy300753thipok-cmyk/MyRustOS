@@ -12,6 +12,7 @@
 
 use crate::font::GLYPH_HEIGHT;
 use crate::gfx::{self, text_width, Canvas, Rect, Rgb};
+use crate::theme::Tone;
 use crate::image::{self, Image};
 use crate::keyboard::Key;
 use crate::spin::SpinLock;
@@ -25,12 +26,12 @@ pub const PIXEL_WIDTH: i32 = 920;
 pub const PIXEL_HEIGHT: i32 = 560;
 const BAR: i32 = 32; // แถบปุ่ม + ช่องที่อยู่ด้านบน
 const DEFAULT_HOST: &str = "10.0.2.2:8765"; // QEMU: 10.0.2.2 = เครื่อง Windows ที่รัน QEMU
-const BAR_BG: Rgb = crate::theme::BAR;
-const FIELD_BG: Rgb = crate::theme::FIELD;
-const FIELD_LINE: Rgb = crate::theme::LINE;
+const BAR_BG: Tone = crate::theme::BAR;
+const FIELD_BG: Tone = crate::theme::FIELD;
+const FIELD_LINE: Tone = crate::theme::LINE;
 const FOCUS_LINE: Rgb = crate::theme::ACCENT;
-const TEXT: Rgb = crate::theme::TEXT;
-const DIM: Rgb = crate::theme::DIM;
+const TEXT: Tone = crate::theme::TEXT;
+const DIM: Tone = crate::theme::DIM;
 
 // คำสั่งที่รอส่ง (เก็บเป็นโครงสร้าง ไม่ใช่ข้อความ: จะได้รวมคำสั่งที่ต่อกันได้ เช่น ตัวอักษรหลายตัว → ส่งครั้งเดียว)
 enum Command {
@@ -311,24 +312,24 @@ impl WebView {
 
     pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
         // แถบบน: ปุ่ม < > ⟳ + ช่องที่อยู่
-        c.fill_rect(Rect::new(x, y, self.width, BAR), BAR_BG);
-        c.fill_rect(Rect::new(x, y + BAR - 1, self.width, 1), FIELD_LINE);
+        c.fill_rect(Rect::new(x, y, self.width, BAR), BAR_BG.now());
+        c.fill_rect(Rect::new(x, y + BAR - 1, self.width, 1), FIELD_LINE.now());
         for (i, label) in ["<", ">", "R"].iter().enumerate() {
             let b = WebView::button(i as i32);
             let b = Rect::new(x + b.x, y + b.y, b.w, b.h);
-            c.fill_rect(b, crate::theme::BUTTON);
-            c.draw_text(b.x + (b.w - 8) / 2, b.y + 4, label, TEXT);
+            c.fill_rect(b, crate::theme::BUTTON.now());
+            c.draw_text(b.x + (b.w - 8) / 2, b.y + 4, label, TEXT.now());
         }
         let f = self.field();
         let f = Rect::new(x + f.x, y + f.y, f.w, f.h);
-        c.fill_rect(f, FIELD_BG);
-        c.stroke_rect(f, if self.editing.is_some() { FOCUS_LINE } else { FIELD_LINE });
+        c.fill_rect(f, FIELD_BG.now());
+        c.stroke_rect(f, if self.editing.is_some() { FOCUS_LINE } else { FIELD_LINE.now() });
         let shown = match &self.editing {
             Some(text) => format!("{}_", text),
             None if self.url.is_empty() => String::from("Type an address or search words, then Enter"),
             None => crate::http::display_url(&self.url),
         };
-        let color = if self.editing.is_none() && self.url.is_empty() { DIM } else { TEXT };
+        let color = if self.editing.is_none() && self.url.is_empty() { DIM.now() } else { TEXT.now() };
         let shown = if self.fresh && self.editing.is_some() { String::from(shown.trim_end_matches('_')) } else { shown };
         // ยาวเกินช่อง = แสดงท้ายข้อความ (ตอนพิมพ์ต้องเห็นตัวที่พิมพ์ล่าสุด)
         let room = f.w - 12;
@@ -344,7 +345,7 @@ impl WebView {
             // ทั้งข้อความถูกเลือก: พื้นสีฟ้า ตัวอักษรขาว
             let w = gfx::text_width(&visible).min(f.w - 8);
             c.fill_rect(Rect::new(f.x + 5, f.y + 3, w + 2, 18), FOCUS_LINE);
-            c.draw_text(f.x + 6, f.y + 4, &visible, Rgb(255, 255, 255));
+            c.draw_text(f.x + 6, f.y + 4, &visible, TEXT.now());
         } else {
             c.draw_text(f.x + 6, f.y + 4, &visible, color);
         }
@@ -355,7 +356,7 @@ impl WebView {
             // ปกติภาพขนาดเท่าหน้าต่างพอดี (1:1) ถ้าเพิ่งปรับหน้าต่าง draw_image ยืด/หดให้เต็มชั่วคราวจนภาพใหม่มา
             Some(img) => c.draw_image(page, img.width, img.height, &img.pixels),
             None => {
-                c.fill_rect(page, crate::theme::PAGE);
+                c.fill_rect(page, crate::theme::PAGE.now());
                 let lines = [
                     format!("Web: pages are drawn by Edge on a helper PC ({})", self.shared.host),
                     String::new(),
@@ -366,7 +367,7 @@ impl WebView {
                     String::from("(for example 192.168.1.20:8765) in the file webhost.cfg"),
                 ];
                 for (i, line) in lines.iter().enumerate() {
-                    c.draw_text(page.x + 24, page.y + 24 + i as i32 * (GLYPH_HEIGHT as i32 + 4), line, if i == 0 { TEXT } else { DIM });
+                    c.draw_text(page.x + 24, page.y + 24 + i as i32 * (GLYPH_HEIGHT as i32 + 4), line, if i == 0 { TEXT.now() } else { DIM.now() });
                 }
             }
         }
@@ -375,7 +376,7 @@ impl WebView {
             let w = text_width(&self.status) + 16;
             let r = Rect::new(page.x, page.bottom() - 22, w.min(page.w), 22);
             c.fill_rect(r, Rgb(255, 244, 206));
-            c.draw_text(r.x + 8, r.y + 3, &self.status, TEXT);
+            c.draw_text(r.x + 8, r.y + 3, &self.status, TEXT.now());
         }
     }
 }

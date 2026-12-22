@@ -4,6 +4,7 @@
 use alloc::vec::Vec;
 
 const FONT: u64 = 49;
+const THEME: u64 = 50;
 static mut DATA: &[u8] = &[];
 
 pub fn data() -> &'static [u8] {
@@ -22,7 +23,10 @@ pub fn update() -> bool {
         }
     }
     let on = size > 0 && !data().is_empty();
-    let changed = on != crate::smooth::on();
+    // ธีม: OS รุ่นเก่าไม่รู้จักเลขนี้ (คืน -1) = มืดเหมือนเดิม
+    let light = rt::syscall(THEME, 0, 0, 0, 0) == 1;
+    let changed = on != crate::smooth::on() || light != crate::theme::light();
+    crate::theme::set(light);
     crate::smooth::set(on);
     changed
 }

@@ -131,14 +131,14 @@ impl ui::App for Calendar {
     }
 
     fn draw(&self, c: &mut Canvas) {
-        c.fill_rect(Rect::new(0, 0, PIXEL_WIDTH, PIXEL_HEIGHT), PAGE);
-        c.draw_text_scaled(MARGIN, 14, &format!("{} {}", MONTHS[self.month as usize - 1], self.year), TEXT, 2);
+        c.fill_rect(Rect::new(0, 0, PIXEL_WIDTH, PIXEL_HEIGHT), PAGE.now());
+        c.draw_text_scaled(MARGIN, 14, &format!("{} {}", MONTHS[self.month as usize - 1], self.year), TEXT.now(), 2);
         for (r, sign) in [(PREVIOUS, "<"), (NEXT, ">")] {
-            c.blend_round(r, 8, if self.hot == Some(r) { CARD_HOVER } else { BUTTON }, 255);
-            center(c, r, sign, TEXT);
+            c.blend_round(r, 8, if self.hot == Some(r) { CARD_HOVER.now() } else { BUTTON.now() }, 255);
+            center(c, r, sign, TEXT.now());
         }
         for (i, name) in DAY_HEADERS.iter().enumerate() {
-            center(c, Rect::new(MARGIN + i as i32 * CELL_W, GRID_Y - 26, CELL_W, 20), name, DIM);
+            center(c, Rect::new(MARGIN + i as i32 * CELL_W, GRID_Y - 26, CELL_W, 20), name, DIM.now());
         }
 
         let t = self.today;
@@ -146,25 +146,25 @@ impl ui::App for Calendar {
         for i in 0..42 {
             let (r, day, side) = self.cell(i);
             if self.hot == Some(r) {
-                c.blend_round(Rect::new(r.x + 4, r.y + 2, r.w - 8, r.h - 4), 8, CARD, 255);
+                c.blend_round(Rect::new(r.x + 4, r.y + 2, r.w - 8, r.h - 4), 8, CARD.now(), 255);
             }
             let color = if side != 0 {
-                FAINT
+                FAINT.now()
             } else if this_month && day == t.day as i32 {
                 c.fill_circle(r.x + r.w / 2 - 1, r.y + r.h / 2 - 1, 16, ACCENT);
                 WHITE
             } else if i % 7 == 0 || i % 7 == 6 {
-                BAD
+                BAD.now()
             } else {
-                TEXT
+                TEXT.now()
             };
             center(c, r, &format!("{}", day), color);
         }
 
-        c.blend_round(TODAY, 8, if self.hot == Some(TODAY) { CARD_HOVER } else { CARD }, 255);
-        c.draw_text(TODAY.x + 14, TODAY.y + 9, "Today", DIM);
+        c.blend_round(TODAY, 8, if self.hot == Some(TODAY) { CARD_HOVER.now() } else { CARD.now() }, 255);
+        c.draw_text(TODAY.x + 14, TODAY.y + 9, "Today", DIM.now());
         let date = format!("{} {} {} {}", t.weekday_name(), t.day, MONTHS[t.month as usize - 1], t.year);
-        c.draw_text(TODAY.x + TODAY.w - 14 - text_width(&date), TODAY.y + 9, &date, TEXT);
+        c.draw_text(TODAY.x + TODAY.w - 14 - text_width(&date), TODAY.y + 9, &date, TEXT.now());
     }
 }
 

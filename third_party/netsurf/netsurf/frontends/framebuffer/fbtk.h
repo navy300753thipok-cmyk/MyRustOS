@@ -21,11 +21,16 @@
 
 #include "netsurf/types.h"
 
-/* myos: the dark theme of the OS (src/theme.rs); colours are 0xAABBGGRR */
-#define FB_SCROLL_COLOUR 0xFF706664
-#define FB_FRAME_COLOUR 0xFF312D2D
-#define FB_FIELD_COLOUR 0xFF1D1A1A
-#define FB_TEXT_COLOUR 0xFFEEE8E8
+/* myos: the two themes of the OS (src/theme.rs); colours are 0xAABBGGRR.
+ * myos_light is set once, before the window is made (main_myos.c) */
+extern int myos_light;
+#define FB_SCROLL_COLOUR (myos_light ? 0xFFACA2A0 : 0xFF706664)
+#define FB_FRAME_COLOUR (myos_light ? 0xFFF0ECEC : 0xFF312D2D)
+#define FB_FIELD_COLOUR (myos_light ? 0xFFFFFFFF : 0xFF1D1A1A)
+#define FB_TEXT_COLOUR (myos_light ? 0xFF201C1C : 0xFFEEE8E8)
+#define FB_OUTLINE_COLOUR (myos_light ? 0xFFCAC4C2 : 0xFF56504E)
+#define FB_SELECT_COLOUR (myos_light ? 0xFFFFD6B8 : 0xFF8A5028)
+#define FB_CARET_COLOUR (myos_light ? 0xFFDC6414 : 0xFFFFB478)
 #define FB_COLOUR_BLACK 0xFF000000
 #define FB_COLOUR_WHITE 0xFFFFFFFF
 

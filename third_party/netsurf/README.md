@@ -69,6 +69,9 @@ Thai (2026-12-22), all marked `myos` in the source:
 Smooth text (2026-12-22): `font_internal.c`, `framebuffer.c`, `fbtk/text.c` in `netsurf/frontends/framebuffer/` call `myos/font_myos.c`;
 `myos/font_web.bin` is made from Inter and Noto Sans Thai (OFL 1.1, see `third_party/fonts/`).
 
+Light theme (2026-12-22): the colours in `netsurf/frontends/framebuffer/fbtk.h` and `fbtk/text.c` depend on `myos_light`,
+set from system call 50 in `myos/main_myos.c`, which also turns the toolbar pictures dark and recolours the start page.
+
 Dark theme (2026-12-22): `fbtk.h` (colours), `gui.c`, `fbtk/scroll.c`, `fbtk/text.c`, `fbtk/osk.c` in `netsurf/frontends/framebuffer/`.
 
 JavaScript (2026-12-22), all marked `myos` in the source:

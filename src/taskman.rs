@@ -8,6 +8,7 @@
 // - แอปนี้ปิดหน้าต่างอื่นเองไม่ได้ (อยู่ข้างใน desktop) จึงคืน Action ให้ desktop ทำแทน
 
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
+use crate::theme::Tone;
 use crate::keyboard::Key;
 use crate::netsettings::size;
 use crate::tasks::{self, State, TaskInfo};
@@ -28,18 +29,19 @@ const FOOT_H: i32 = 46;
 const CARD_W: i32 = 180;
 const CARD_H: i32 = 62;
 
-const PAGE: Rgb = crate::theme::PAGE;
-const BAR: Rgb = crate::theme::BAR;
-const LINE: Rgb = crate::theme::LINE;
-const TEXT: Rgb = crate::theme::TEXT;
-const DIM: Rgb = crate::theme::DIM;
-const SELECT: Rgb = crate::theme::SELECT;
+const PAGE: Tone = crate::theme::PAGE;
+const BAR: Tone = crate::theme::BAR;
+const LINE: Tone = crate::theme::LINE;
+const TEXT: Tone = crate::theme::TEXT;
+const DIM: Tone = crate::theme::DIM;
+const SELECT: Tone = crate::theme::SELECT;
 const ACCENT: Rgb = crate::theme::ACCENT;
 const WHITE: Rgb = crate::theme::WHITE;
-const BLUE: Rgb = Rgb(64, 156, 255);
-const PURPLE: Rgb = Rgb(196, 120, 255);
-const GREEN: Rgb = Rgb(108, 210, 96);
-const ORANGE: Rgb = Rgb(255, 160, 72);
+const GRID: Tone = Tone(Rgb(44, 46, 52), Rgb(230, 231, 236)); // เส้นตารางในกราฟ
+const BLUE: Tone = Tone(Rgb(64, 156, 255), Rgb(20, 110, 230));
+const PURPLE: Tone = Tone(Rgb(196, 120, 255), Rgb(150, 70, 220));
+const GREEN: Tone = Tone(Rgb(108, 210, 96), Rgb(50, 150, 40));
+const ORANGE: Tone = Tone(Rgb(255, 160, 72), Rgb(214, 110, 20));
 
 const TABS: [&str; 3] = ["Processes", "Performance", "Details"];
 
@@ -382,17 +384,17 @@ impl TaskManager {
     // ---------- วาด ----------
 
     pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
-        c.fill_rect(Rect::new(x, y, self.width, self.height), PAGE);
-        c.fill_rect(Rect::new(x, y, self.width, TABS_H), BAR);
+        c.fill_rect(Rect::new(x, y, self.width, self.height), PAGE.now());
+        c.fill_rect(Rect::new(x, y, self.width, TABS_H), BAR.now());
         for (i, name) in TABS.iter().enumerate() {
             let r = self.tab_rect(i);
             let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
             let on = i == self.tab as usize;
             if on {
-                c.fill_rect(r, PAGE);
+                c.fill_rect(r, PAGE.now());
                 c.fill_rect(Rect::new(r.x, r.y, r.w, 2), ACCENT);
             }
-            c.draw_text(r.x + (r.w - text_width(name)) / 2, r.y + 10, name, if on { TEXT } else { DIM });
+            c.draw_text(r.x + (r.w - text_width(name)) / 2, r.y + 10, name, if on { TEXT.now() } else { DIM.now() });
         }
         if self.tab == Tab::Performance {
             self.draw_performance(c, x, y);
@@ -418,9 +420,9 @@ impl TaskManager {
             if sort == Some(self.sort) {
                 label.push_str(if self.descending { " v" } else { " ^" });
             }
-            c.draw_text(x + cx, head + 5, &label, if sort == Some(self.sort) { ACCENT } else { DIM });
+            c.draw_text(x + cx, head + 5, &label, if sort == Some(self.sort) { ACCENT } else { DIM.now() });
         }
-        c.fill_rect(Rect::new(x, head + HEAD_H - 1, self.width, 1), LINE);
+        c.fill_rect(Rect::new(x, head + HEAD_H - 1, self.width, 1), LINE.now());
 
         let table = self.table();
         let rows = self.rows();
@@ -431,7 +433,7 @@ impl TaskManager {
                 continue;
             };
             if self.selected == Some(id) {
-                c.fill_rect(Rect::new(x, ry, self.width, ROW_H), SELECT);
+                c.fill_rect(Rect::new(x, ry, self.width, ROW_H), SELECT.now());
             }
             let cpu = row.cpu.map_or(String::from("-"), |p| format!("{}%", p));
             let memory = row.memory.map_or(String::from("-"), |m| size(m as u64));
@@ -448,16 +450,16 @@ impl TaskManager {
                     crate::desktop::draw_icon(c, x + 19, ry + 2, 18, icon);
                 }
                 let room = columns[1].2 - 60;
-                c.draw_text(x + 44, ry + 3, &crate::desktop::fit_text(&row.name, room), TEXT);
-                c.draw_text(x + columns[1].2, ry + 3, &row.state, DIM);
-                c.draw_text(x + columns[2].2, ry + 3, &cpu, TEXT);
-                c.draw_text(x + columns[3].2, ry + 3, &memory, TEXT);
+                c.draw_text(x + 44, ry + 3, &crate::desktop::fit_text(&row.name, room), TEXT.now());
+                c.draw_text(x + columns[1].2, ry + 3, &row.state, DIM.now());
+                c.draw_text(x + columns[2].2, ry + 3, &cpu, TEXT.now());
+                c.draw_text(x + columns[3].2, ry + 3, &memory, TEXT.now());
             } else if let Some(t) = self.tasks.iter().find(|t| id == Id::Task(t.id)) {
                 let seconds = t.cpu_seconds;
                 let time = format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
                 let cells = [format!("{}", t.id), row.name.clone(), users::name_of(t.uid), row.state.clone(), format!("{}", t.threads), cpu, time, memory];
                 for (cell, col) in cells.iter().zip(&columns) {
-                    c.draw_text(x + col.2, ry + 3, cell, TEXT);
+                    c.draw_text(x + col.2, ry + 3, cell, TEXT.now());
                 }
             }
         }
@@ -465,30 +467,30 @@ impl TaskManager {
         if total > self.visible_rows() {
             let h = (table.h * self.visible_rows() as i32 / total as i32).max(16);
             let top = (table.h - h) * self.scroll as i32 / (total - self.visible_rows()).max(1) as i32;
-            c.fill_rect(Rect::new(x + self.width - 5, y + table.y + top, 3, h), crate::theme::FAINT);
+            c.fill_rect(Rect::new(x + self.width - 5, y + table.y + top, 3, h), crate::theme::FAINT.now());
         }
 
         // แถบล่าง
         let foot = y + self.height - FOOT_H;
-        c.fill_rect(Rect::new(x, foot, self.width, 1), LINE);
+        c.fill_rect(Rect::new(x, foot, self.width, 1), LINE.now());
         let threads: u32 = self.tasks.iter().filter(|t| t.name.as_str() != "idle").map(|t| t.threads).sum();
-        c.draw_text(x + 12, foot + 15, &format!("{} tasks, {} threads", self.tasks.len(), threads), DIM);
+        c.draw_text(x + 12, foot + 15, &format!("{} tasks, {} threads", self.tasks.len(), threads), DIM.now());
         let b = self.end_button();
         let b = Rect::new(b.x + x, b.y + y, b.w, b.h);
         let on = self.can_end();
-        c.blend_round(b, 6, if on { ACCENT } else { BAR }, 255);
-        c.draw_text(b.x + (b.w - text_width("End task")) / 2, b.y + 6, "End task", if on { WHITE } else { crate::theme::FAINT });
+        c.blend_round(b, 6, if on { ACCENT } else { BAR.now() }, 255);
+        c.draw_text(b.x + (b.w - text_width("End task")) / 2, b.y + 6, "End task", if on { WHITE } else { crate::theme::FAINT.now() });
     }
 
     // กราฟเส้นทึบ: values = 0..=1000 (พันส่วนของความสูง)
     fn plot(&self, c: &mut Canvas, g: Rect, color: Rgb, values: impl Iterator<Item = u32>, detail: bool) {
-        c.fill_rect(g, crate::theme::FIELD);
+        c.fill_rect(g, crate::theme::FIELD.now());
         if detail {
             for i in 1..10 {
-                c.fill_rect(Rect::new(g.x + g.w * i / 10, g.y, 1, g.h), Rgb(44, 46, 52));
+                c.fill_rect(Rect::new(g.x + g.w * i / 10, g.y, 1, g.h), GRID.now());
             }
             for i in 1..4 {
-                c.fill_rect(Rect::new(g.x, g.y + g.h * i / 4, g.w, 1), Rgb(44, 46, 52));
+                c.fill_rect(Rect::new(g.x, g.y + g.h * i / 4, g.w, 1), GRID.now());
             }
         }
         let n = self.history.len() as i32;
@@ -519,47 +521,47 @@ impl TaskManager {
         };
         let memory = self.memory;
         let cards = [
-            ("CPU", BLUE, format!("{}%", last.cpu)),
-            ("Memory", PURPLE, format!("{} ({}%)", size(memory.used as u64), last.memory)),
-            ("Disk", GREEN, format!("{}/s", size(last.disk.0 + last.disk.1))),
-            ("Network", ORANGE, format!("{}/s", size(last.net.0 + last.net.1))),
+            ("CPU", BLUE.now(), format!("{}%", last.cpu)),
+            ("Memory", PURPLE.now(), format!("{} ({}%)", size(memory.used as u64), last.memory)),
+            ("Disk", GREEN.now(), format!("{}/s", size(last.disk.0 + last.disk.1))),
+            ("Network", ORANGE.now(), format!("{}/s", size(last.net.0 + last.net.1))),
         ];
         for (i, (name, color, now)) in cards.iter().enumerate() {
             let r = self.card_rect(i);
             let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
             if i == self.graph {
-                c.fill_rect(r, SELECT);
+                c.fill_rect(r, SELECT.now());
             }
             self.plot(c, Rect::new(r.x + 6, r.y + 10, 58, 42), *color, self.history.iter().map(|s| value(s, i)), false);
-            c.draw_text(r.x + 72, r.y + 12, name, TEXT);
-            c.draw_text(r.x + 72, r.y + 32, now, DIM);
+            c.draw_text(r.x + 72, r.y + 12, name, TEXT.now());
+            c.draw_text(r.x + 72, r.y + 32, now, DIM.now());
         }
 
         let left = x + CARD_W + 28;
         let w = self.width - CARD_W - 28 - 16;
         let (name, color, _) = &cards[self.graph];
-        c.draw_text_scaled(left, y + TABS_H + 10, name, TEXT, 2);
+        c.draw_text_scaled(left, y + TABS_H + 10, name, TEXT.now(), 2);
         let top = match self.graph {
             0 | 1 => String::from("100%"),
             2 => format!("{}/s", size(disk_peak)),
             _ => format!("{}/s", size(net_peak)),
         };
-        c.draw_text(left + w - text_width(&top), y + TABS_H + 26, &top, DIM);
+        c.draw_text(left + w - text_width(&top), y + TABS_H + 26, &top, DIM.now());
         let cores_h = if self.graph == 0 && self.cores.len() > 1 { 44 } else { 0 };
         let g = Rect::new(left, y + TABS_H + 46, w, (self.height - TABS_H - 46 - 132 - cores_h).max(60));
         self.plot(c, g, *color, self.history.iter().map(|s| value(s, self.graph)), true);
-        c.draw_text(g.x, g.bottom() + 4, "60 seconds", DIM);
-        c.draw_text(g.right() - 8, g.bottom() + 4, "0", DIM);
+        c.draw_text(g.x, g.bottom() + 4, "60 seconds", DIM.now());
+        c.draw_text(g.right() - 8, g.bottom() + 4, "0", DIM.now());
         let mut fy = g.bottom() + 26;
         if cores_h > 0 {
             // แท่งของแต่ละคอร์
             let n = self.cores.len() as i32;
             for (i, &load) in self.cores.iter().enumerate() {
                 let r = Rect::new(left + w * i as i32 / n, fy, w / n - 8, 12);
-                c.fill_rect(r, BAR);
-                c.fill_rect(Rect::new(r.x, r.y, r.w * load.min(100) as i32 / 100, r.h), BLUE);
+                c.fill_rect(r, BAR.now());
+                c.fill_rect(Rect::new(r.x, r.y, r.w * load.min(100) as i32 / 100, r.h), BLUE.now());
                 if n <= 8 {
-                    c.draw_text(r.x, r.y + 15, &format!("Core {} {}%", i, load), DIM);
+                    c.draw_text(r.x, r.y + 15, &format!("Core {} {}%", i, load), DIM.now());
                 }
             }
             fy += cores_h;
@@ -608,8 +610,8 @@ impl TaskManager {
         for (i, (label, text)) in facts.iter().enumerate() {
             let (col, row) = (i as i32 % 3, i as i32 / 3);
             let fx = left + col * (w / 3);
-            c.draw_text(fx, fy + row * 40, label, DIM);
-            c.draw_text(fx, fy + row * 40 + 17, &crate::desktop::fit_text(text, w / 3 - 8), TEXT);
+            c.draw_text(fx, fy + row * 40, label, DIM.now());
+            c.draw_text(fx, fy + row * 40 + 17, &crate::desktop::fit_text(text, w / 3 - 8), TEXT.now());
         }
     }
 }

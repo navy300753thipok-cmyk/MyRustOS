@@ -13,7 +13,7 @@ enum {
     SYS_GETTID = 37, SYS_THREAD_COUNT = 38, SYS_YIELD = 39, SYS_CORES = 40,
     SYS_GETUID = 41, SYS_CHMOD = 42, SYS_CHOWN = 43, SYS_STAT_FULL = 44, SYS_USER = 45,
     SYS_AUDIO_OPEN = 46, SYS_AUDIO_WRITE = 47, SYS_AUDIO_CONTROL = 48,
-    SYS_FONT = 49
+    SYS_FONT = 49, SYS_THEME = 50, /* 0 = dark, 1 = light */
 };
 
 static inline long __syscall(long n, long a, long b, long c, long d) {

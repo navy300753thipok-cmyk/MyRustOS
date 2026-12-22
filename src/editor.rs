@@ -8,6 +8,7 @@
 
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::gfx::{byte_at_cell, next_cluster, prev_char, prev_cluster, str_cells, Canvas, Rect, Rgb};
+use crate::theme::Tone;
 use crate::keyboard::Key;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -22,16 +23,16 @@ const MAX_FILE: usize = 1 << 20; // ไม่ให้บันทึกไฟ�
 pub const PIXEL_WIDTH: i32 = ((GUTTER + VIEW_COLS) * GLYPH_WIDTH) as i32 + 2 * PADDING;
 pub const PIXEL_HEIGHT: i32 = (VIEW_ROWS * GLYPH_HEIGHT) as i32 + 2 * PADDING + STATUS_HEIGHT;
 
-const PAGE: Rgb = Rgb(30, 30, 33);
-const TEXT: Rgb = crate::theme::TEXT;
-const GUTTER_BG: Rgb = crate::theme::PAGE;
-const GUTTER_TEXT: Rgb = Rgb(110, 112, 124);
-const CURRENT_LINE: Rgb = Rgb(42, 44, 52);
-const CURSOR: Rgb = Rgb(120, 180, 255);
-const STATUS_BG: Rgb = crate::theme::BAR;
-const STATUS_TEXT: Rgb = Rgb(235, 235, 240);
-const STATUS_DIM: Rgb = Rgb(160, 160, 170);
-const SELECTION: Rgb = crate::theme::SELECT;
+const PAGE: Tone = Tone(Rgb(30, 30, 33), Rgb(255, 255, 255));
+const TEXT: Tone = crate::theme::TEXT;
+const GUTTER_BG: Tone = crate::theme::PAGE;
+const GUTTER_TEXT: Tone = Tone(Rgb(110, 112, 124), Rgb(150, 152, 162));
+const CURRENT_LINE: Tone = Tone(Rgb(42, 44, 52), Rgb(238, 242, 250));
+const CURSOR: Tone = Tone(Rgb(120, 180, 255), Rgb(20, 100, 220));
+const STATUS_BG: Tone = crate::theme::BAR;
+const STATUS_TEXT: Tone = Tone(Rgb(235, 235, 240), Rgb(36, 36, 40));
+const STATUS_DIM: Tone = Tone(Rgb(160, 160, 170), Rgb(100, 102, 112));
+const SELECTION: Tone = crate::theme::SELECT;
 
 type Pos = (usize, usize); // (บรรทัด, ไบต์ในบรรทัด)
 
@@ -496,8 +497,8 @@ impl Editor {
         let gh = GLYPH_HEIGHT as i32;
         let text_height = self.height - STATUS_HEIGHT;
         let gutter_width = GUTTER as i32 * gw + PADDING;
-        c.fill_rect(Rect::new(x, y, self.width, text_height), PAGE);
-        c.fill_rect(Rect::new(x, y, gutter_width, text_height), GUTTER_BG);
+        c.fill_rect(Rect::new(x, y, self.width, text_height), PAGE.now());
+        c.fill_rect(Rect::new(x, y, gutter_width, text_height), GUTTER_BG.now());
 
         let text_x = x + PADDING + GUTTER as i32 * gw;
         for screen_row in 0..self.view_rows {
@@ -507,7 +508,7 @@ impl Editor {
             }
             let py = y + PADDING + screen_row as i32 * gh;
             if index == self.row && focused {
-                c.fill_rect(Rect::new(gutter_width + x, py, self.width - gutter_width, gh), CURRENT_LINE);
+                c.fill_rect(Rect::new(gutter_width + x, py, self.width - gutter_width, gh), CURRENT_LINE.now());
             }
             // พื้นสีฟ้าใต้ส่วนที่เลือก (บรรทัดกลาง ๆ เลือกทั้งบรรทัด + ช่องท้ายแทนตัวขึ้นบรรทัด)
             if let Some(((r1, c1), (r2, c2))) = self.selection() {
@@ -519,19 +520,19 @@ impl Editor {
                     let to = to.min(self.left + self.view_cols) as i32 - self.left as i32;
                     if to > from {
                         let sx = x + PADDING + GUTTER as i32 * gw + from * gw;
-                        c.fill_rect(Rect::new(sx, py, (to - from) * gw, gh), SELECTION);
+                        c.fill_rect(Rect::new(sx, py, (to - from) * gw, gh), SELECTION.now());
                     }
                 }
             }
             // เลขบรรทัด ชิดขวาในช่อง 4 ตัว
             let number = alloc::format!("{:4}", index + 1);
-            c.draw_text_mono(x + PADDING, py, &number, GUTTER_TEXT);
+            c.draw_text_mono(x + PADDING, py, &number, GUTTER_TEXT.now());
             // เฉพาะส่วนที่อยู่ในหน้าต่างมอง (เลื่อนแนวนอนแล้ว)
             let line = &self.lines[index];
             let start = byte_at_cell(line, self.left);
             if start < line.len() {
                 let end = byte_at_cell(line, self.left + self.view_cols);
-                c.draw_text_mono(text_x, py, &line[start..end], TEXT);
+                c.draw_text_mono(text_x, py, &line[start..end], TEXT.now());
             }
         }
         if focused {
@@ -539,13 +540,13 @@ impl Editor {
             if self.row >= self.top && self.row < self.top + self.view_rows {
                 let cx = text_x + (self.cursor_cell() - self.left) as i32 * gw;
                 let cy = y + PADDING + (self.row - self.top) as i32 * gh;
-                c.fill_rect(Rect::new(cx, cy, 2, gh), CURSOR);
+                c.fill_rect(Rect::new(cx, cy, 2, gh), CURSOR.now());
             }
         }
 
         // แถบสถานะล่าง: ชื่อไฟล์ [+] = ยังไม่บันทึก, ตำแหน่งเคอร์เซอร์, ข้อความ
         let sy = y + text_height;
-        c.fill_rect(Rect::new(x, sy, self.width, STATUS_HEIGHT), STATUS_BG);
+        c.fill_rect(Rect::new(x, sy, self.width, STATUS_HEIGHT), STATUS_BG.now());
         let left = alloc::format!(
             "{}{}   Ln {}, Col {}",
             self.name,
@@ -553,8 +554,8 @@ impl Editor {
             self.row + 1,
             self.cursor_cell() + 1
         );
-        c.draw_text(x + 8, sy + 4, &left, STATUS_TEXT);
+        c.draw_text(x + 8, sy + 4, &left, STATUS_TEXT.now());
         let message_x = x + self.width - 8 - crate::gfx::text_width(&self.message);
-        c.draw_text(message_x.max(x + 8 + crate::gfx::text_width(&left) + 16), sy + 4, &self.message, STATUS_DIM);
+        c.draw_text(message_x.max(x + 8 + crate::gfx::text_width(&left) + 16), sy + 4, &self.message, STATUS_DIM.now());
     }
 }

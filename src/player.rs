@@ -8,6 +8,7 @@ use crate::audio;
 use crate::desktop::fit_text;
 use crate::fs::{self, FS};
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
+use crate::theme::Tone;
 use crate::keyboard::Key;
 use crate::music::{self, Song};
 use crate::spin::SpinLock;
@@ -23,12 +24,12 @@ pub const PIXEL_HEIGHT: i32 = 250;
 const BARS: usize = 53;
 const LATENCY: u64 = 120; // ms ที่ค้างในบัฟเฟอร์ของการ์ด
 
-const BACK: Rgb = crate::theme::PAGE;
-const PANEL: Rgb = crate::theme::CARD;
-const TEXT: Rgb = crate::theme::TEXT;
-const DIM: Rgb = crate::theme::DIM;
+const BACK: Tone = crate::theme::PAGE;
+const PANEL: Tone = crate::theme::CARD;
+const TEXT: Tone = crate::theme::TEXT;
+const DIM: Tone = crate::theme::DIM;
 const ACCENT: Rgb = Rgb(236, 92, 134);
-const ERROR: Rgb = Rgb(240, 110, 100);
+const ERROR: Tone = Tone(Rgb(240, 110, 100), Rgb(200, 40, 30));
 
 #[derive(Default)]
 struct Shared {
@@ -246,26 +247,26 @@ impl Player {
     }
 
     pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
-        c.fill_rect(Rect::new(x, y, self.width, self.height), BACK);
+        c.fill_rect(Rect::new(x, y, self.width, self.height), BACK.now());
         // ปกเพลง: โน้ตตัวใหญ่
         c.fill_rect(Rect::new(x + 18, y + 18, 72, 72), ACCENT);
-        c.draw_text_scaled(x + 38, y + 22, "♪", TEXT, 4);
+        c.draw_text_scaled(x + 38, y + 22, "♪", crate::theme::WHITE, 4);
         let (tx, tw) = (x + 104, self.width - 122);
         let name = fs::base_name(&self.path);
         match &self.about {
             None => {
-                c.draw_text_scaled(tx, y + 18, &fit_text(name, tw / 2), TEXT, 2);
-                c.draw_text(tx, y + 56, "Loading...", DIM);
+                c.draw_text_scaled(tx, y + 18, &fit_text(name, tw / 2), TEXT.now(), 2);
+                c.draw_text(tx, y + 56, "Loading...", DIM.now());
             }
             Some(Err(why)) => {
-                c.draw_text_scaled(tx, y + 18, &fit_text(name, tw / 2), TEXT, 2);
-                c.draw_text(tx, y + 56, &fit_text(why, tw), ERROR);
+                c.draw_text_scaled(tx, y + 18, &fit_text(name, tw / 2), TEXT.now(), 2);
+                c.draw_text(tx, y + 56, &fit_text(why, tw), ERROR.now());
             }
             Some(Ok(a)) => {
                 let title = if a.title.is_empty() { name } else { &a.title };
-                c.draw_text_scaled(tx, y + 18, &fit_text(title, tw / 2), TEXT, 2);
-                c.draw_text(tx, y + 54, &fit_text(if a.artist.is_empty() { "Unknown artist" } else { &a.artist }, tw), DIM);
-                c.draw_text(tx, y + 72, &fit_text(&a.format, tw), DIM);
+                c.draw_text_scaled(tx, y + 18, &fit_text(title, tw / 2), TEXT.now(), 2);
+                c.draw_text(tx, y + 54, &fit_text(if a.artist.is_empty() { "Unknown artist" } else { &a.artist }, tw), DIM.now());
+                c.draw_text(tx, y + 72, &fit_text(&a.format, tw), DIM.now());
             }
         }
         // แถบความแรงของเสียง ไหลจากขวาไปซ้าย
@@ -274,42 +275,42 @@ impl Player {
         if room > 8 {
             for (i, &level) in self.bars.iter().enumerate() {
                 let h = (room * level as i32 / 100).max(2);
-                c.fill_rect(Rect::new(x + 18 + i as i32 * line.w / BARS as i32, top + room - h, line.w / BARS as i32 - 2, h), Rgb(110, 60, 92));
+                c.fill_rect(Rect::new(x + 18 + i as i32 * line.w / BARS as i32, top + room - h, line.w / BARS as i32 - 2, h), Tone(Rgb(110, 60, 92), Rgb(240, 186, 210)).now());
             }
         }
         let length = self.length();
         let line = Rect::new(line.x + x, line.y + y, line.w, line.h);
-        c.fill_rect(line, PANEL);
+        c.fill_rect(line, PANEL.now());
         let done = if length > 0 { (line.w as u64 * self.position.min(length) / length) as i32 } else { 0 };
         c.fill_rect(Rect::new(line.x, line.y, done, line.h), ACCENT);
-        c.fill_rect(Rect::new(line.x + done - 3, line.y - 4, 6, line.h + 8), TEXT);
-        c.draw_text(line.x, line.y + 14, &clock(self.position), DIM);
+        c.fill_rect(Rect::new(line.x + done - 3, line.y - 4, 6, line.h + 8), TEXT.now());
+        c.draw_text(line.x, line.y + 14, &clock(self.position), DIM.now());
         let total = clock(length);
-        c.draw_text(line.right() - text_width(&total), line.y + 14, &total, DIM);
+        c.draw_text(line.right() - text_width(&total), line.y + 14, &total, DIM.now());
         for i in 0..3 {
             let r = self.button(i);
             let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
-            c.fill_rect(r, if i == 1 { ACCENT } else { PANEL });
+            c.fill_rect(r, if i == 1 { ACCENT } else { PANEL.now() });
             let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
             match i {
                 1 if self.paused || self.ended => triangle(c, cx - 5, cy, 9, 1),
                 1 => {
-                    c.fill_rect(Rect::new(cx - 7, cy - 8, 5, 16), TEXT);
-                    c.fill_rect(Rect::new(cx + 2, cy - 8, 5, 16), TEXT);
+                    c.fill_rect(Rect::new(cx - 7, cy - 8, 5, 16), TEXT.now());
+                    c.fill_rect(Rect::new(cx + 2, cy - 8, 5, 16), TEXT.now());
                 }
                 0 => {
-                    c.fill_rect(Rect::new(cx - 8, cy - 7, 3, 14), TEXT);
+                    c.fill_rect(Rect::new(cx - 8, cy - 7, 3, 14), TEXT.now());
                     triangle(c, cx + 6, cy, 7, -1);
                 }
                 _ => {
-                    c.fill_rect(Rect::new(cx + 5, cy - 7, 3, 14), TEXT);
+                    c.fill_rect(Rect::new(cx + 5, cy - 7, 3, 14), TEXT.now());
                     triangle(c, cx - 6, cy, 7, 1);
                 }
             }
         }
         if self.songs.len() > 1 {
             let at = self.songs.iter().position(|s| *s == self.path).map_or(0, |i| i + 1);
-            c.draw_text(x + 18, y + self.height - 40, &format!("{} / {}", at, self.songs.len()), DIM);
+            c.draw_text(x + 18, y + self.height - 40, &format!("{} / {}", at, self.songs.len()), DIM.now());
         }
     }
 }
@@ -324,7 +325,7 @@ impl Drop for Player {
 fn triangle(c: &mut Canvas, x: i32, y: i32, size: i32, direction: i32) {
     for i in 0..size {
         let h = size - i;
-        c.fill_rect(Rect::new(x + i * direction * 3 / 2, y - h, 2, h * 2), TEXT);
+        c.fill_rect(Rect::new(x + i * direction * 3 / 2, y - h, 2, h * 2), TEXT.now());
     }
 }
 

@@ -5,6 +5,7 @@
 // เพราะ DNS + ping + HTTPS อาจใช้เวลาหลายวินาที ถ้าทำตรงนี้ทั้งจอจะค้าง
 
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
+use crate::theme::Tone;
 use crate::net::{self, Ip, Status};
 use crate::tasks::{self, Outcome};
 use alloc::collections::VecDeque;
@@ -17,16 +18,16 @@ pub const PIXEL_HEIGHT: i32 = 420;
 const SAMPLES: usize = 60;
 const GRAPH: Rect = Rect::new(12, 230, 456, 64);
 
-const BACKGROUND: Rgb = crate::theme::PAGE;
-const PANEL: Rgb = crate::theme::FIELD;
-const GRID: Rgb = crate::theme::LINE;
-const TEXT: Rgb = crate::theme::TEXT;
-const DIM: Rgb = crate::theme::DIM;
-const HEADER: Rgb = Rgb(110, 176, 255);
-const GREEN: Rgb = crate::theme::GOOD;
-const ORANGE: Rgb = Rgb(255, 166, 77);
-const RED: Rgb = crate::theme::BAD;
-const BUTTON: Rgb = crate::theme::BUTTON;
+const BACKGROUND: Tone = crate::theme::PAGE;
+const PANEL: Tone = crate::theme::FIELD;
+const GRID: Tone = crate::theme::LINE;
+const TEXT: Tone = crate::theme::TEXT;
+const DIM: Tone = crate::theme::DIM;
+const HEADER: Tone = Tone(Rgb(110, 176, 255), Rgb(10, 90, 200));
+const GREEN: Tone = crate::theme::GOOD;
+const ORANGE: Tone = Tone(Rgb(255, 166, 77), Rgb(180, 90, 0));
+const RED: Tone = crate::theme::BAD;
+const BUTTON: Tone = crate::theme::BUTTON;
 const BUTTON_ON: Rgb = crate::theme::ACCENT;
 
 // ปุ่มทั้งหมด (ตำแหน่งนับจากมุมแอป) ใช้ทั้งวาดและตรวจคลิก ต้องตรงกัน
@@ -168,22 +169,22 @@ impl NetSettings {
     }
 
     pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
-        c.fill_rect(Rect::new(x, y, PIXEL_WIDTH, PIXEL_HEIGHT), BACKGROUND);
+        c.fill_rect(Rect::new(x, y, PIXEL_WIDTH, PIXEL_HEIGHT), BACKGROUND.now());
 
         // ---------- สถานะ ----------
         let (color, word) = status_look(self.status);
         c.fill_circle(x + 22, y + 22, 7, color);
-        c.draw_text_scaled(x + 38, y + 8, word, TEXT, 2);
+        c.draw_text_scaled(x + 38, y + 8, word, TEXT.now(), 2);
 
         let row = |c: &mut Canvas, n: i32, label: &str, value: &str| {
-            c.draw_text(x + 12, y + 50 + n * 20, label, DIM);
-            c.draw_text(x + 130, y + 50 + n * 20, value, TEXT);
+            c.draw_text(x + 12, y + 50 + n * 20, label, DIM.now());
+            c.draw_text(x + 130, y + 50 + n * 20, value, TEXT.now());
         };
         match &self.info {
             None => {
                 row(c, 0, "Card", "none found");
-                c.draw_text(x + 12, y + 80, "Supported: Realtek RTL8139, RTL8111/8168, Intel e1000", DIM);
-                c.draw_text(x + 12, y + 100, "(Wi-Fi is not supported - use a network cable)", DIM);
+                c.draw_text(x + 12, y + 80, "Supported: Realtek RTL8139, RTL8111/8168, Intel e1000", DIM.now());
+                c.draw_text(x + 12, y + 100, "(Wi-Fi is not supported - use a network cable)", DIM.now());
             }
             Some(i) => {
                 row(c, 0, "Card", i.card);
@@ -203,13 +204,13 @@ impl NetSettings {
 
         // ---------- กราฟความเร็ว ----------
         let (rx_now, tx_now) = self.history.back().copied().unwrap_or((0, 0));
-        c.draw_text(x + 12, y + GRAPH.y - 20, "Speed", HEADER);
+        c.draw_text(x + 12, y + GRAPH.y - 20, "Speed", HEADER.now());
         let label = format!("in {}/s   out {}/s", size(rx_now), size(tx_now));
-        c.draw_text(x + PIXEL_WIDTH - 12 - text_width(&label), y + GRAPH.y - 20, &label, TEXT);
+        c.draw_text(x + PIXEL_WIDTH - 12 - text_width(&label), y + GRAPH.y - 20, &label, TEXT.now());
         let g = Rect::new(x + GRAPH.x, y + GRAPH.y, GRAPH.w, GRAPH.h);
-        c.fill_rect(g, PANEL);
+        c.fill_rect(g, PANEL.now());
         for quarter in 1..4 {
-            c.fill_rect(Rect::new(g.x, g.y + g.h * quarter / 4, g.w, 1), GRID);
+            c.fill_rect(Rect::new(g.x, g.y + g.h * quarter / 4, g.w, 1), GRID.now());
         }
         // สเกลแกนตั้งตามค่าสูงสุดในกราฟ (อย่างน้อย 1 KB/s)
         let peak = self.history.iter().map(|&(r, t)| r.max(t)).max().unwrap_or(0).max(1024);
@@ -221,19 +222,19 @@ impl NetSettings {
             let h_tx = ((g.h - 2) as u64 * tx / peak) as i32;
             let half = (bar_w - 1) / 2;
             if h_rx > 0 {
-                c.fill_rect(Rect::new(bx, g.bottom() - 1 - h_rx, half.max(1), h_rx), GREEN);
+                c.fill_rect(Rect::new(bx, g.bottom() - 1 - h_rx, half.max(1), h_rx), GREEN.now());
             }
             if h_tx > 0 {
-                c.fill_rect(Rect::new(bx + half, g.bottom() - 1 - h_tx, half.max(1), h_tx), ORANGE);
+                c.fill_rect(Rect::new(bx + half, g.bottom() - 1 - h_tx, half.max(1), h_tx), ORANGE.now());
             }
         }
-        c.stroke_rect(g, GRID);
-        c.draw_text(x + 12, y + GRAPH.bottom() + 2, "green = in, orange = out", DIM);
-        c.draw_text(x + PIXEL_WIDTH - 12 - text_width(&size(peak)), y + GRAPH.y + 2, &size(peak), DIM);
+        c.stroke_rect(g, GRID.now());
+        c.draw_text(x + 12, y + GRAPH.bottom() + 2, "green = in, orange = out", DIM.now());
+        c.draw_text(x + PIXEL_WIDTH - 12 - text_width(&size(peak)), y + GRAPH.y + 2, &size(peak), DIM.now());
 
         // ---------- ปุ่ม ----------
         let custom = self.info.as_ref().filter(|i| i.custom_dns).map(|i| i.dns);
-        c.draw_text(x + 12, y + 358, "DNS server", DIM);
+        c.draw_text(x + 12, y + 358, "DNS server", DIM.now());
         for &(button, r) in BUTTONS.iter() {
             let label = match button {
                 Button::Toggle if net::enabled() => "Disconnect",
@@ -253,8 +254,8 @@ impl NetSettings {
             };
             let lit = selected || self.pressed.map(|(b, _)| b) == Some(button);
             let r = Rect::new(x + r.x, y + r.y, r.w, r.h);
-            c.blend_round(r, 6, if lit { BUTTON_ON } else { BUTTON }, 255);
-            c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + (r.h - 16) / 2, label, TEXT);
+            c.blend_round(r, 6, if lit { BUTTON_ON } else { BUTTON.now() }, 255);
+            c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + (r.h - 16) / 2, label, if lit { crate::theme::WHITE } else { TEXT.now() });
         }
 
         // ---------- ผลทดสอบ ----------
@@ -263,7 +264,7 @@ impl NetSettings {
             (Some(r), None) => r.clone(),
             (None, None) => String::from("Press \"Test connection\" (or T) to check the internet"),
         };
-        let color = if result.starts_with("OK") { GREEN } else if result.starts_with("FAIL") { RED } else { DIM };
+        let color = if result.starts_with("OK") { GREEN.now() } else if result.starts_with("FAIL") { RED.now() } else { DIM.now() };
         let shown: String = result.chars().take(58).collect();
         c.draw_text(x + 12, y + 392, &shown, color);
     }
@@ -271,11 +272,11 @@ impl NetSettings {
 
 fn status_look(s: Status) -> (Rgb, &'static str) {
     match s {
-        Status::Ready => (GREEN, "Connected"),
-        Status::NoAddress | Status::Starting => (ORANGE, "Connecting..."),
-        Status::Disabled => (DIM, "Disconnected"),
-        Status::NoCable => (RED, "Cable unplugged"),
-        Status::NoCard => (RED, "No network card"),
+        Status::Ready => (GREEN.now(), "Connected"),
+        Status::NoAddress | Status::Starting => (ORANGE.now(), "Connecting..."),
+        Status::Disabled => (DIM.now(), "Disconnected"),
+        Status::NoCable => (RED.now(), "Cable unplugged"),
+        Status::NoCard => (RED.now(), "No network card"),
     }
 }
 
