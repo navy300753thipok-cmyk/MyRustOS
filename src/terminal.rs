@@ -102,6 +102,7 @@ const HELP: &str = "Commands:
 Background jobs (run while you keep working):
   primes N, sleep N, spin, crashjob, panicjob
   cores             how busy each CPU core is     gfxbench  drawing speed
+  gpu               the graphics card
   licenses          the licences of the fonts
   id, users, su NAME, sudo COMMAND, passwd [NAME], adduser, userdel, groupadd
   chmod MODE FILE, chown USER[:GROUP] FILE   who may use a file (ls -l shows it)
@@ -121,7 +122,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf",
 ];
@@ -1790,6 +1791,15 @@ impl Terminal {
                     let bar = "#".repeat(load as usize / 5);
                     let _ = writeln!(self, "core {:2}  {:3}%  {}", i, load, bar);
                 }
+            }
+            "gpu" => {
+                for card in crate::gpu::cards() {
+                    let _ = writeln!(self, "{}", card.name());
+                    for (label, value) in card.details() {
+                        let _ = writeln!(self, "  {:<12} {}", label, value);
+                    }
+                }
+                let _ = writeln!(self, "The CPU draws the screen; the card only shows it (no acceleration yet).");
             }
             "whoami" => {
                 let name = users::name_of(tasks::cred().uid);

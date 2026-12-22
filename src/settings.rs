@@ -826,6 +826,7 @@ impl Settings {
             ("Processor", format!("{} core{}, x86_64", tasks::cores(), if tasks::cores() == 1 { "" } else { "s" })),
             ("Memory", format!("{} for the system and programs", size(heap.size))),
             ("Screen", format!("{} x {}, 32-bit color", sw, sh)),
+            ("Graphics", crate::gpu::cards().first().map_or(String::from("unknown"), |c| c.summary())),
             ("Network", String::from(crate::net::status().text())),
             ("Files", String::from(if crate::fs::on_disk() { "saved on disk" } else { "in RAM only" })),
             ("Up time", format!("{}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60)),

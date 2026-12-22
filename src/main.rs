@@ -56,6 +56,7 @@ mod smooth;
 mod syntax;
 mod theme;
 mod theme_choice;
+mod gpu;
 mod heap;
 mod image;
 mod http;
@@ -132,6 +133,10 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     heap::add_high_memory();
     if heap::size() > memory.size {
         serial_println!("heap: {} MB more above 4 GB", (heap::size() - memory.size) >> 20);
+    }
+    gpu::init();
+    if !gpu::self_test() {
+        serial_println!("gpu: self-test FAILED");
     }
     art::init();
     programs::init(multiboot_info); // ชุดโปรแกรมที่ GRUB โหลดมาให้ (programs.pak)
