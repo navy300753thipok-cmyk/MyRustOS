@@ -106,6 +106,7 @@ pub fn prepare_cpu(cpu: usize) {
 // คอร์ใหม่โหลด GDT ร่วม + TSS ของตัวเอง
 pub fn load_cpu(cpu: usize) {
     load_table(EXTRA_TSS + 16 * (cpu as u16 - 1));
+    enable_syscall(cpu);
 }
 
 // รูปแบบที่คำสั่ง lgdt/lidt ต้องการ: ขนาดตาราง - 1 แล้วตามด้วย address
@@ -134,6 +135,13 @@ pub fn init() {
         }
     }
     load_table(TSS_SELECTOR);
+    enable_syscall(0);
+}
+
+// คำสั่ง syscall ใช้ stack เดียวกับ interrupt (ปิด interrupt อยู่ จึงไม่มีใครซ้อน)
+fn enable_syscall(cpu: usize) {
+    let top = unsafe { (*(&raw const TSS[cpu])).ist[IST_INTERRUPTS as usize - 1] };
+    crate::interrupts::enable_syscall(cpu, top);
 }
 
 // ให้คอร์ที่เรียกใช้ GDT ของเรา และ TSS ช่อง tss_selector

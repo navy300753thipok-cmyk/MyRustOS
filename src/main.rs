@@ -57,6 +57,7 @@ mod image;
 mod http;
 mod interrupts;
 mod keyboard;
+mod linux;
 mod mem;
 mod mouse;
 mod net;

@@ -40,6 +40,14 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
 - **Bluetooth ส่วนที่ 1 (2026-12-22)**: `usb.rs` `Kind::Bluetooth` (event/ACL ขาเข้า `Listener` วาง buffer ไว้ 16 ใบ ใบละ packet) + `src/bluetooth.rs` ชั้น HCI + ค้นหา LE และ Classic, หน้า Settings > Bluetooth, คำสั่ง `bluetooth [search]` | ยังเชื่อมต่อ/จับคู่ไม่ได้ (ถัดไป: L2CAP, SMP, GATT/HID)
   - ทดสอบใน QEMU ด้วยอะแดปเตอร์จำลอง `tools/btsim.py PORT [--bad|--mute]` ผ่าน usb-redir (วิธีใช้อยู่ต้นไฟล์)
 - `src/pci.rs` config space ใช้พอร์ตร่วมกันสองพอร์ต: ทุกการอ่าน/เขียนถือกุญแจ `PORTS`
+- **โปรแกรม Linux ขั้นที่ 1 (2026-12-22)**: `src/linux.rs` = ล่าม system call ของ Linux x86-64 (119 เลข) รันไฟล์ ELF ของ Linux โดยไม่แก้
+  - ทางเข้า: คำสั่ง `syscall` → `linux_syscall_entry` (interrupts.rs, swapgs + `PER_CPU`, ทุกคอร์เรียก `enable_syscall`) สร้างเฟรมเหมือน interrupt เวกเตอร์ 0x81 → `process::trap` เส้นเดียวกับ int 0x80; `syscall_entry` แยกภาษาด้วยเวกเตอร์
+  - `is_linux` (ET_DYN หรือ entry ต่ำกว่า USER_BASE) → `prepare`: วางโปรแกรม + interpreter (PT_INTERP เช่น /lib/ld-musl-x86_64.so.1), stack 1 MiB, argv/envp/auxv | ต้องเป็น PIE (4 GiB แรกเป็นของเคอร์เนล)
+  - `State` ต่อ pid: cwd, brk, `maps`, fd (`Object` ใน Arc แยกจากตาราง fd ของ process.rs) | mmap ให้ RAM ทันที, PROT_NONE = จองที่อยู่เฉย ๆ | `AddressSpace::unmap` ใช้ได้กับโปรแกรม thread เดียวเท่านั้น (ยังไม่มี TLB shootdown)
+  - เลขที่ไม่รู้จัก = -ENOSYS + ขึ้น serial "linux: system call N is not supported yet"
+  - **ห้ามเขียน `match (FS.lock().x(), ...)`**: กุญแจถูกถือจนจบ match (เคยค้างทั้งเครื่องใน unlink) ให้เก็บค่าใส่ตัวแปรก่อน
+  - ทดสอบ: `linuxtest` (36 ข้อ, `linuxtest crash|spin|hang`) จาก `user/linuxtest/linuxtest.c` เป็นไฟล์ Linux แท้ (syscall ดิบ ไม่มี libc)
+  - ยังไม่มี: fork/exec/wait, signal, thread (clone), socket, mremap, MAP_SHARED แบบเขียน, terminal โหมด raw และสี (ตัดรหัส ESC ทิ้ง)
 - `src/jobs.rs` — งานตัวอย่าง: primes (หารทดลอง + progress), sleep, spin, crashjob (page fault), panicjob (overflow) ทุกตัวเช็ก should_stop
 - `src/heap.rs` — heap ของเราเอง: free list เรียงตาม address, first fit, รวมช่องติดกันตอนคืน, หน่วย 16 ไบต์, `#[global_allocator]` ผ่าน SpinLock; `init` เลือกช่วง RAM usable ที่ใหญ่สุดเหนือ `__kernel_end` (จาก linker.ld) และข้อมูลบูต ไม่เกิน 4 GiB; เก็บสำเนาแผนที่หน่วยความจำไว้ให้คำสั่ง `mem`; `self_test()` ตอนบูต กฎ: interrupt handler ห้าม alloc
 - `src/mem.rs` — `memcpy`/`memmove`/`memset`/`memcmp`/`bcmp` (ด้วย `rep movsb`/`rep stosb`) ต้องมีเพราะไม่มี libc ห้ามเขียนเป็นลูป Rust ธรรมดา (LLVM จะแปลงกลับเป็น memcpy)
@@ -122,7 +130,7 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
 - `iso/boot/grub/grub.cfg` — เมนู GRUB (`insmod vbe` ไม่มี `gfxpayload=text` แล้ว)
 - `build.ps1` + `tools/patch_iso.py` — build บน Windows (ดูด้านล่าง) สร้าง `disk.img` 8 MB ถ้ายังไม่มี (ไม่เขียนทับของเดิม เพราะไฟล์ผู้ใช้อยู่ในนั้น)
 - `run.ps1` — รัน QEMU พร้อมดิสก์และการ์ดแลน ใช้ `-accel whpx -accel tcg` (CPU จริงผ่าน WHPX เร็วกว่าราว 3 เท่า ไม่มีก็ถอยไป TCG): `-cdrom os.iso -drive file=disk.img,format=raw,index=0,media=disk -m 512M -nic user,model=rtl8139`
-- `Cargo.toml` — มี crate ภายนอกแล้ว (sha2, getrandom, rustls, rustls-rustcrypto, webpki-roots) ต้องมีเน็ตตอน build ครั้งแรก, release ใช้ `lto = true`, `codegen-units = 1` และ crate ภายนอก `opt-level = "s"` เพื่อให้เคอร์เนลเล็ก (ตอนนี้ ~2.1 MB) เพราะ patch_iso ยัดเคอร์เนลลงที่ของ unicode.pf2 ได้ไม่เกิน 2,411,806 ไบต์ (patch_iso พิมพ์ขนาดให้ดูทุกครั้ง), ลิงก์ด้วย `--strip-all`
+- `Cargo.toml` — มี crate ภายนอกแล้ว (sha2, getrandom, rustls, rustls-rustcrypto, webpki-roots) ต้องมีเน็ตตอน build ครั้งแรก, release ใช้ `lto = true`, `codegen-units = 1` และ crate ภายนอก `opt-level = "s"` เพื่อให้เคอร์เนลเล็ก (ตอนนี้ ~2.4 MB; ตั้งแต่ 2026-12-22 patch_iso ต่อเคอร์เนลไว้ท้าย ISO แบบเดียวกับ programs.pak จึงไม่มีเพดาน 2,411,806 ไบต์แล้ว), ลิงก์ด้วย `--strip-all`
 - `docs/real-hardware.md` — คู่มือผู้ใช้ลองบนเครื่องจริงจาก USB (Rufus DD mode, BIOS Legacy/CSM, Secure Boot, F12, วิธีกลับ Windows) ISO เป็น hybrid MBR ทดสอบบูตจาก usb-storage ใน QEMU แล้ว
 - `docs/superpowers/specs/2026-12-20-rust-unix-like-os-design.md` — เอกสารออกแบบ (ยังรอผู้ใช้อนุมัติ)
 
@@ -151,7 +159,7 @@ QEMU: `sendkey alt-tab 4000` แล้ว screendump ระหว่างกด
 - ทดสอบอัตโนมัติด้วย `drive.py <iso|img> <script> <outdir>` ใน scratchpad (ไฟล์ .img = บูต UEFI บน q35 + OVMF, env DRIVE_NONET/DRIVE_NIC/DRIVE_EXTRA/DRIVE_USBBOOT/DRIVE_MEM (ค่าเริ่ม 128M, NetSurf ใช้ 512M), `DRIVE_EXTRA="-accel whpx"` = เร็วขึ้นมาก (WHPX ใช้ได้บนเครื่องนี้), คำสั่ง script `wheel -3` = เลื่อนลง) build ต้องรันผ่าน PowerShell (`.\build.ps1`) ใน Git Bash ไม่ผ่าน, build.ps1 สร้างโปรแกรม user ก่อนเคอร์เนลด้วย
 - คอมไพล์: `cargo build --release --target x86_64-unknown-linux-gnu` (ใส่ RUSTFLAGS ชุดเดียวกับ build.sh) ไฟล์ออกที่ `target/x86_64-unknown-linux-gnu/release/libkernel.a`
 - ลิงก์: `rust-lld -flavor gnu` ใช้ argument ชุดเดียวกับ build.sh
-- ISO: เอา `C:\myos\my-rust-os.iso` (ที่สร้างด้วย GRUB) มาแทน `boot/kernel.bin` ข้างใน โดยเขียนลงพื้นที่ของ `boot/grub/fonts/unicode.pf2` (ต่อท้าย ISO ไม่ได้ GRUB จะอ่านไม่เจอ) และเขียนทับ `boot/grub/grub.cfg` ในที่เดิม (ไม่เกิน 2048 ไบต์)
+- ISO: เอา `C:\myos\my-rust-os.iso` (ที่สร้างด้วย GRUB) มาแทน `boot/kernel.bin` ข้างใน โดยต่อท้าย ISO แล้วแก้รายการไฟล์ + ขนาดแผ่น (volume size) ให้ครอบคลุม และเขียนทับ `boot/grub/grub.cfg` ในที่เดิม (ไม่เกิน 2048 ไบต์)
 
 ## สถานะ
 - ✅ ขั้น 1: บูตได้และแสดงข้อความ (เป็นตัวทดลอง ผ่านทั้งบน QEMU และบนเครื่องผู้ใช้)
@@ -197,6 +205,7 @@ QEMU: `sendkey alt-tab 4000` แล้ว screendump ระหว่างกด
 - ✅ App Store (2026-12-22, ข้อ 6 ใน docs/todo.md): Calculator, Calendar, Clock ย้ายจากเคอร์เนลเป็นแอป ring 3 (41-68 KB) ทดสอบบน QEMU กับคลังจำลอง: ติดตั้ง/เปิด/อัปเดต/Update all/ลบ (รวมลบขณะเปิดอยู่)/ค้นหา/แบบรายการ, รายการถูกแก้, ไฟล์แอปถูกแก้ 1 บิต, รายการเก่า → ปฏิเสธทั้งหมด, ไม่มีเน็ตยังเปิดแอปเดิมได้, แต่ละผู้ใช้มีแอปของตัวเอง, ปิดแอปแล้วหน่วยความจำคืน, อยู่ข้ามรีบูต, บูต USB แบบ UEFI | push แล้ว 2026-12-22: ติดตั้งทั้ง 3 แอปจาก GitHub จริงบน QEMU ผ่าน
 - ✅ ระบบเสียง (2026-12-22): ทดสอบบน QEMU โดยอัดเสียงเป็น wav แล้ววัด: โทน 8/44.1/48/96 kHz ความถี่ตรง SNR 83-87 dB, ซ้าย/ขวาถูกข้าง, FLAC จาก libFLAC ตรง MD5 ทุกบิต + เลื่อน 200 จุด + ไฟล์เสียหาย 300 แบบไม่พัง, สองคอร์และคอร์เดียวกับ spin 4 ตัว = สะดุด 0 ครั้ง (ก่อนทำ realtime: 2 และ 6), UEFI + ich9, ไม่มีการ์ด, `threads` ผ่าน | เล่น noise 20 วินาทีเทียบต้นฉบับทีละจุด: ตรงทุกจุด ยกเว้นช่วงที่หายครั้งละ 2048 เฟรมพอดี = บัฟเฟอร์ของ hda-output ใน QEMU (LATE = 0, เราไม่มีหน่วย 2048) เกิด 13-42 ครั้ง/20 วินาที เหลือ 4 ด้วย `-audiodev ...,timer-period=1000`; โทนไซน์ใช้หาเสียงหายไม่ได้ ต้องใช้ noise | ยังไม่ได้ลองเครื่องจริง (Realtek ALC662) | ยังไม่มี: ไมค์, HDMI, MP3, เสียงจากเว็บ
 - ✅ Bluetooth ส่วนที่ 1 ค้นหาอุปกรณ์ (2026-12-22): ทดสอบกับ btsim: LE + Classic, ชื่อไทย, ถามชื่อทีหลัง, packet เสีย, อะแดปเตอร์ไม่ตอบ, คีย์บอร์ด/เมาส์/แฟลชไดรฟ์ USB ยังใช้ได้ | ยังไม่ได้ลองอะแดปเตอร์จริง (8087:0AA7)
+- ✅ รันโปรแกรม Linux ขั้นที่ 1 (2026-12-22): `linuxtest` ผ่าน 36 ข้อบน WHPX 4 คอร์, TCG 2 คอร์, os-uefi.img; วนซ้ำแล้วหน่วยความจำคืน, crash/Ctrl+C, ไฟล์เสียหาย 8 แบบไม่ทำให้ OS ล้ม, `threads` + NetSurf ผ่าน, ISO แบบใหม่บูตจาก CD และ USB | ยังไม่ได้ลองโปรแกรม Linux ที่คนอื่นคอมไพล์ (busybox ฯลฯ ต้องขออนุญาตดาวน์โหลดก่อน)
 - รายการงานที่ผู้ใช้สั่งไว้ตามลำดับ: `docs/todo.md` (อัปเดตทุกครั้งที่เสร็จ/เพิ่ม)
 - ⏭ แผนต่อจากนี้ (ผู้ใช้ขอ "support ทุกอย่าง แทน Windows"): QuickJS (MIT, ต้องการ libc เพิ่มนิดหน่อย) → syscall เครือข่าย (socket) + หน้าต่าง/framebuffer ให้โปรแกรม user → NetSurf (GPL ต้องตรวจก่อน) ให้ Browser เดิมเก่งขึ้นโดยไม่ต้องมีเครื่องช่วย, MicroPython, TinyCC (คอมไพล์ C บน OS เอง)
 - ⏭ ถัดไป (ทางเลือก): ลองเครื่องจริงด้วย os-uefi.img แล้วแก้ตามผล (RTL8168, xHCI, เสียง), NVMe, ฟอร์มในเว็บ, CSS ขนาด/กล่อง, syscall เพิ่ม (เปิดหน้าต่างจาก user program, fork/exec), เสียงผ่านการ์ดเสียง (HDA)

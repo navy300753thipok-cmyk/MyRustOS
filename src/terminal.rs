@@ -101,7 +101,8 @@ Disks: mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writin
 Sound: play FILE.wav/.flac, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
 Bluetooth: bluetooth (list devices nearby), bluetooth search
 User programs (ring 3, own memory, talk to the kernel by system calls):
-  hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  run FILE [ARGS]  (Ctrl+C stops)
+  hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  ./FILE [ARGS]  (Ctrl+C stops)
+Linux programs (64-bit, PIE): ./FILE works too, linuxtest checks the support
 Apps: store (App Store), cal [M Y], wallpaper [NAME]
 Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], browser [URL], web [URL]
 Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears
@@ -111,7 +112,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "bluetooth", "mount",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "bluetooth", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
@@ -1405,6 +1406,7 @@ impl Terminal {
             }
             // ชื่อโปรแกรมที่มากับ OS พิมพ์ตรง ๆ ได้ (แบบ /bin ของ Unix)
             _ if crate::programs::find(command).is_some() => self.start_program(command, line),
+            _ if command.contains('/') => self.start_program(command, line), // ./ไฟล์ หรือ /ที่/อยู่ แบบ Unix
             _ if crate::apps::installed().iter().any(|a| a.id == command) => self.request = Some(Request::App(String::from(command))),
             _ => {
                 self.color = Color::Red;

@@ -2,8 +2,7 @@
 
 usage: python patch_iso.py <in.iso> <new kernel.bin> <out.iso> [new grub.cfg] [programs.pak]
 
-Writes the new kernel into the extent of boot/grub/fonts/unicode.pf2 (unused by a
-text-mode menu) and repoints the kernel.bin directory records to it.
+Appends the new kernel to the image and repoints the kernel.bin directory records to it.
 """
 import struct
 import sys
@@ -77,22 +76,22 @@ def main():
             sys.exit(path + " not found in ISO")
         return hits
 
-    # GRUB will not read past the original end of the image, so the kernel goes
-    # into the space of the GRUB font file, which our text-mode menu never loads.
-    kernel_hits = lookup("boot/kernel.bin")
-    donor_hits = lookup("boot/grub/fonts/unicode.pf2")
-    _, donor_lba, donor_size = donor_hits[0]
-    if len(kernel) > donor_size:
-        sys.exit(f"kernel {len(kernel)} bytes does not fit in {donor_size} bytes")
-    print(f"kernel {len(kernel)} bytes (room for {donor_size})")
-    new_lba = donor_lba
-    img[new_lba * SECTOR: new_lba * SECTOR + donor_size] = kernel + b"\x00" * (donor_size - len(kernel))
-    for rec_off, _, _ in donor_hits:
-        img[rec_off + 10: rec_off + 18] = both32(0)
-    for rec_off, _, _ in kernel_hits:
-        img[rec_off + 2: rec_off + 10] = both32(new_lba)
-        img[rec_off + 10: rec_off + 18] = both32(len(kernel))
-    hits = kernel_hits
+    # The kernel is appended after the last sector (like programs.pak below) and its directory records are
+    # repointed to it, so it can be any size. GRUB only reads inside the volume, whose size is updated at the end.
+    def append(data):
+        lba = (len(img) + SECTOR - 1) // SECTOR
+        img.extend(b"\x00" * (lba * SECTOR - len(img)))
+        img.extend(data + b"\x00" * (-len(data) % SECTOR))
+        return lba
+
+    def repoint(hits, lba, size):
+        for rec_off, _, _ in hits:
+            img[rec_off + 2: rec_off + 10] = both32(lba)
+            img[rec_off + 10: rec_off + 18] = both32(size)
+
+    hits = lookup("boot/kernel.bin")
+    new_lba = append(kernel)
+    repoint(hits, new_lba, len(kernel))
 
     # grub.cfg: overwrite in place; it may grow up to the end of its last sector.
     if cfg_path:
@@ -107,33 +106,27 @@ def main():
             img[rec_off + 10: rec_off + 18] = both32(len(cfg))
         print(f"grub.cfg replaced ({len(cfg)} bytes)")
 
-    # programs.pak: appended after the last sector of the image. The directory records of
-    # boot/grub/i386-pc/efiemu64.o (never used: efiemu is only for loading EFI programs on BIOS)
-    # are repointed to it, then the volume size (PVD + Joliet) and the hybrid MBR partition grow
-    # to cover it, so GRUB (CD or USB) can read it as /boot/grub/i386-pc/efiemu64.o.
+    # programs.pak: appended too. It takes the name boot/grub/i386-pc/efiemu64.o
+    # (never used: efiemu is only for loading EFI programs on BIOS), GRUB reads it under that name.
     if pak_path:
         pak = open(pak_path, "rb").read()
-        pak_hits = lookup("boot/grub/i386-pc/efiemu64.o")
-        end_lba = (len(img) + SECTOR - 1) // SECTOR
-        img += b"\x00" * (end_lba * SECTOR - len(img))
-        img += pak + b"\x00" * (-len(pak) % SECTOR)
-        # 1 MiB of zeros after it: GRUB under BIOS returned stale data for the last ~28 KB of the
-        # disk when the pak ended right at the end of the image (seen in QEMU), so keep it away from the end
-        img += b"\x00" * (1 << 20)
-        for rec_off, _, _ in pak_hits:
-            img[rec_off + 2: rec_off + 10] = both32(end_lba)
-            img[rec_off + 10: rec_off + 18] = both32(len(pak))
-        total = len(img) // SECTOR
-        sector = 16
-        while img[sector * SECTOR] != 255:
-            if img[sector * SECTOR + 1: sector * SECTOR + 6] == b"CD001":
-                img[sector * SECTOR + 80: sector * SECTOR + 88] = both32(total)
-            sector += 1
-        # MBR partition 1 (isohybrid) counts 512-byte sectors
-        if img[510:512] == b"\x55\xaa":
-            start = struct.unpack_from("<I", img, 446 + 8)[0]
-            struct.pack_into("<I", img, 446 + 12, total * 4 - start)
-        print(f"programs.pak {len(pak)} bytes at LBA {end_lba}")
+        pak_lba = append(pak)
+        repoint(lookup("boot/grub/i386-pc/efiemu64.o"), pak_lba, len(pak))
+        print(f"programs.pak {len(pak)} bytes at LBA {pak_lba}")
+
+    # 1 MiB of zeros after it: GRUB under BIOS returned stale data for the last ~28 KB of the
+    # disk when the pak ended right at the end of the image (seen in QEMU), so keep it away from the end
+    img.extend(b"\x00" * (1 << 20))
+    # the volume size (PVD + Joliet) and the hybrid MBR partition (used when booting from USB) cover it all
+    total = len(img) // SECTOR
+    sector = 16
+    while img[sector * SECTOR] != 255:
+        if img[sector * SECTOR + 1: sector * SECTOR + 6] == b"CD001":
+            img[sector * SECTOR + 80: sector * SECTOR + 88] = both32(total)
+        sector += 1
+    if img[510:512] == b"\x55\xaa":
+        start = struct.unpack_from("<I", img, 446 + 8)[0]  # counts 512-byte sectors
+        struct.pack_into("<I", img, 446 + 12, total * 4 - start)
 
     open(dst, "wb").write(img)
     print(f"patched {len(hits)} record(s); kernel {len(kernel)} bytes at LBA {new_lba}")

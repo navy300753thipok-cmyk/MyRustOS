@@ -1,0 +1,163 @@
+/* linuxtest - a real Linux program (raw Linux system calls, no library) that checks src/linux.rs
+   It is linked as a static PIE for Linux, so the same file also runs on a real Linux PC. */
+typedef unsigned long u64;
+typedef unsigned int u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+
+static long sys(long n, long a, long b, long c, long d, long e, long f) {
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    return ret;
+}
+#define S0(n) sys(n, 0, 0, 0, 0, 0, 0)
+#define S1(n, a) sys(n, (long)(a), 0, 0, 0, 0, 0)
+#define S2(n, a, b) sys(n, (long)(a), (long)(b), 0, 0, 0, 0)
+#define S3(n, a, b, c) sys(n, (long)(a), (long)(b), (long)(c), 0, 0, 0)
+#define S4(n, a, b, c, d) sys(n, (long)(a), (long)(b), (long)(c), (long)(d), 0, 0)
+#define S6(n, a, b, c, d, e, f) sys(n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f))
+
+void *memset(void *p, int v, u64 n) { u8 *b = p; while (n--) *b++ = (u8)v; return p; }
+void *memcpy(void *d, const void *s, u64 n) { u8 *a = d; const u8 *b = s; while (n--) *a++ = *b++; return d; }
+static u64 len(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
+static int same(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return *a == *b; }
+static void say(const char *s) { S3(1, 1, s, len(s)); }
+static void number(long v) {
+    char b[24]; int i = 23, neg = v < 0; u64 u = neg ? -v : v;
+    b[i] = 0;
+    do b[--i] = '0' + u % 10, u /= 10; while (u);
+    if (neg) b[--i] = '-';
+    say(b + i);
+}
+__attribute__((noinline)) static const char *here(const char *p) { __asm__ volatile("" : "+r"(p)); return p; }
+static int failed;
+static void check(const char *name, int ok, long got) {
+    say(ok ? "PASS  " : "FAIL  "); say(name);
+    if (!ok) { say("  got "); number(got); failed++; }
+    say("\n");
+}
+
+__attribute__((used)) static void start(u64 *sp) {
+    long argc = sp[0];
+    char **argv = (char **)(sp + 1), **envp = argv + argc + 1;
+    u64 *aux = (u64 *)envp;
+    char *home = 0;
+    while (*aux) { char *e = (char *)*aux++; if (e[0] == 'H' && e[1] == 'O' && e[4] == '=') home = e + 5; }
+    aux++;
+    u64 page = 0, random = 0, phdr = 0;
+    for (; aux[0]; aux += 2) { if (aux[0] == 6) page = aux[1]; if (aux[0] == 25) random = aux[1]; if (aux[0] == 3) phdr = aux[1]; }
+    check("stack is 16-byte aligned", ((u64)sp & 15) == 0, (long)sp);
+    check("argv and environment", argc >= 1 && argv[0][0] && !argv[argc] && home && home[0] == '/', argc);
+    check("auxiliary vector", page == 4096 && random && phdr && *(u32 *)phdr <= 7, page);
+    if (argc > 1 && same(argv[1], "crash")) *(volatile int *)here((char *)64) = 1;
+    if (argc > 1 && same(argv[1], "spin")) for (;;) ;
+    if (argc > 1 && same(argv[1], "hang")) { char b[8]; S3(0, 0, b, 8); }
+    if (argc > 1) { say("      arguments:"); for (int i = 1; i < argc; i++) { say(" ["); say(argv[i]); say("]"); } say("\n"); }
+
+    char name[390];
+    check("uname", S1(63, name) == 0 && same(name, "Linux"), 0);
+    register u64 keep __asm__("r12") = 0x1234567890abcdef;
+    __asm__ volatile("" : "+r"(keep));
+    S0(39);
+    __asm__ volatile("" : "+r"(keep));
+    check("registers survive a system call", keep == 0x1234567890abcdef, keep);
+
+    /* memory */
+    u8 *m = (u8 *)S6(9, 0, 1 << 20, 3, 0x22, -1, 0);
+    int zero = (long)m > 0;
+    for (int i = 0; zero && i < 1 << 20; i += 511) zero = m[i] == 0;
+    check("mmap gives zeroed memory", zero, (long)m);
+    memset(m, 0xAA, 1 << 20);
+    check("munmap the middle", S2(11, m + 0x40000, 0x40000) == 0 && m[0] == 0xAA && m[0x80000] == 0xAA, 0);
+    u8 *hole = (u8 *)S6(9, m + 0x40000, 0x40000, 3, 0x32, -1, 0);
+    check("mmap fixed into the hole is zeroed", hole == m + 0x40000 && hole[0] == 0 && hole[0x3FFFF] == 0 && m[0x3FFFF] == 0xAA, (long)hole);
+    u8 *reserve = (u8 *)S6(9, 0, 512 << 20, 0, 0x22, -1, 0);
+    check("reserve 512 MB without using RAM", (long)reserve > 0 && S3(10, reserve + (256 << 20), 8192, 3) == 0 && reserve[(256 << 20) + 8191] == 0, (long)reserve);
+    S2(11, reserve, 512 << 20);
+    S2(11, m, 1 << 20);
+    long rounds = 0;
+    for (; rounds < 300; rounds++) { u8 *p = (u8 *)S6(9, 0, 4 << 20, 3, 0x22, -1, 0); if ((long)p < 0) break; p[5] = 1; S2(11, p, 4 << 20); }
+    check("munmap gives memory back (300 x 4 MB)", rounds == 300, rounds);
+    u64 b0 = S1(12, 0);
+    int grown = S1(12, b0 + 100000) == (long)(b0 + 100000);
+    if (grown) memset((void *)b0, 7, 100000);
+    S1(12, b0);
+    S1(12, b0 + 100000);
+    check("brk grows, shrinks and is zeroed again", grown && *(u8 *)(b0 + 50000) == 0, b0);
+    check("bad pointer gives EFAULT", S3(1, 1, 0x1000, 5) == -14 && S3(1, 1, -1, 5) == -14, S3(1, 1, 0x1000, 5));
+
+    /* files */
+    S2(263, -100, "lt.txt");
+    long fd = S4(257, -100, "lt.txt", 0x42 | 0x80, 0640);
+    check("create a file", fd == 3, fd);
+    check("O_EXCL refuses an existing file", S4(257, -100, "lt.txt", 0xC2, 0640) == -17, 0);
+    struct { const char *p; u64 n; } parts[2];
+    parts[0].p = here("hello "), parts[0].n = 6; /* a table with ready-made pointers would need a libc to relocate it */
+    parts[1].p = here("linux"), parts[1].n = 5;
+    check("writev", S3(20, fd, parts, 2) == 11, 0);
+    char buffer[4096];
+    long copy = S1(32, fd);
+    S3(8, copy, 6, 0);
+    check("dup shares the position", S3(0, fd, buffer, 100) == 5 && buffer[0] == 'l', 0);
+    check("pread does not move", S4(17, fd, buffer, 5, 0) == 5 && buffer[0] == 'h' && S3(8, fd, 0, 1) == 11, 0);
+    struct { u64 dev, ino, nlink; u32 mode, uid, gid, pad; u64 rdev; long size; long rest[12]; } st;
+    check("fstat", S2(5, fd, &st) == 0 && st.size == 11 && (st.mode & 0170777) == 0100640, st.mode);
+    u64 inode = st.ino;
+    S1(3, copy);
+    S1(3, fd);
+    check("newfstatat", S4(262, -100, "lt.txt", &st, 0) == 0 && st.size == 11 && st.ino == inode, st.size);
+    u8 *view = (u8 *)S6(9, 0, 4096, 1, 2, S3(2, "lt.txt", 0, 0), 0);
+    check("mmap a file", (long)view > 0 && view[6] == 'l' && view[11] == 0, (long)view);
+    check("rename over a file", S3(2, "lt2.txt", 0x41, 0644) > 0 && S2(82, "lt.txt", "lt2.txt") == 0 && S2(21, "lt.txt", 0) == -2 && S2(4, "lt2.txt", &st) == 0 && st.size == 11, st.size);
+    S2(83, "ltdir", 0755);
+    check("chdir and getcwd", S1(80, "ltdir") == 0 && S2(79, buffer, 4096) > 6 && same(buffer + len(buffer) - 6, "/ltdir"), 0);
+    S3(2, "a", 0x41, 0644);
+    long dir = S3(2, ".", 0x10000, 0), got = S3(217, dir, buffer, 4096), names = 0, found = 0;
+    for (long at = 0; at < got; at += *(u16 *)(buffer + at + 16)) { names++; found |= same(buffer + at + 19, "a") && buffer[at + 18] == 8; }
+    check("getdents64", names == 3 && found && S3(217, dir, buffer, 4096) == 0, names);
+    check("unlink a folder with files is refused", S3(263, -100, "../ltdir", 0x200) == -39, 0);
+    S1(87, "a"); S1(80, ".."); 
+    check("rmdir", S1(84, "ltdir") == 0, 0);
+    check("missing file gives ENOENT", S3(2, "nothing-here", 0, 0) == -2, 0);
+    S1(87, "lt2.txt");
+    if (S0(102) != 0) check("other people's secrets stay closed", S3(2, "/etc/shadow", 0, 0) == -13, S3(2, "/etc/shadow", 0, 0));
+
+    /* pipes, devices, time */
+    int ends[2];
+    S1(22, ends);
+    S3(1, ends[1], "pipe", 4);
+    check("pipe", S3(0, ends[0], buffer, 100) == 4 && buffer[3] == 'e', 0);
+    S1(3, ends[1]);
+    check("closed pipe reads as the end", S3(0, ends[0], buffer, 100) == 0, 0);
+    long null = S3(2, "/dev/null", 2, 0);
+    check("/dev/null", S3(1, null, "x", 1) == 1 && S3(0, null, buffer, 9) == 0, 0);
+    u64 r1 = 0, r2 = 0, t1[2], t2[2], nap[2] = {0, 50000000};
+    check("getrandom", S3(318, &r1, 8, 0) == 8 && S3(318, &r2, 8, 0) == 8 && r1 != r2, 0);
+    S2(228, 1, t1); S2(35, nap, 0); S2(228, 1, t2);
+    long ms = (long)(t2[0] - t1[0]) * 1000 + ((long)t2[1] - (long)t1[1]) / 1000000;
+    check("nanosleep 50 ms", ms >= 50 && ms < 200, ms);
+    S2(228, 0, t1);
+    check("the date is sensible", t1[0] > 1700000000, t1[0]);
+    u64 tls[2] = {(u64)tls, 0x55};
+    S2(158, 0x1002, tls);
+    S0(24);
+    u64 v; __asm__ volatile("mov %%fs:8, %0" : "=r"(v));
+    check("thread pointer (fs)", v == 0x55, v);
+    double x = 1.5;
+    for (int i = 0; i < 200; i++) { x = x * 1.01 + 0.25; if (i % 50 == 0) S2(35, nap, 0); }
+    check("floating point survives sleeping", x > 168.8 && x < 169.0, (long)x);
+    check("unknown system call gives ENOSYS", S0(999) == -38, 0);
+    S2(228, 1, t1);
+    for (int i = 0; i < 100000; i++) S0(102);
+    S2(228, 1, t2);
+    say("      one system call takes about ");
+    number(((long)(t2[0] - t1[0]) * 1000000000 + (long)t2[1] - (long)t1[1]) / 100000);
+    say(" ns\n");
+    say(failed ? "SOME TESTS FAILED\n" : "all Linux tests passed\n");
+    S1(231, failed ? 1 : 0);
+}
+
+__asm__(".globl _start\n_start:\n xor %ebp, %ebp\n mov %rsp, %rdi\n and $-16, %rsp\n call start\n hlt\n");

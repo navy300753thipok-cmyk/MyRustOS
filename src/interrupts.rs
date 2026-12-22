@@ -145,6 +145,25 @@ isr_common:
     add rsp, 16             // ทิ้งหมายเลข interrupt และ error code
     iretq                   // กลับไปทำงานต่อจุดเดิม (CPU คืน RIP, CS, RFLAGS, RSP, SS ให้)
 
+// คำสั่ง syscall (โปรแกรม Linux): เร็วกว่า interrupt แต่ CPU ช่วยน้อยกว่ามาก มันแค่กระโดดมาที่นี่
+// โดยเก็บ rip เดิมไว้ใน rcx และ rflags ใน r11 ยังไม่เปลี่ยน stack ให้ (rsp ยังเป็นของโปรแกรม ห้ามใช้)
+// swapgs = สลับ gs ไปชี้ข้อมูลประจำคอร์ของเคอร์เนล ซึ่งเก็บ stack ไว้ให้ แล้วเราสร้างเฟรมให้หน้าตา
+// เหมือน interrupt ทุกอย่าง เพื่อใช้เส้นทางเดียวกับ int 0x80 ต่อ (interrupt ปิดอยู่ตั้งแต่เข้ามา)
+.global linux_syscall_entry
+linux_syscall_entry:
+    swapgs
+    mov gs:[8], rsp
+    mov rsp, gs:[0]
+    push 0x23               // ss ของโปรแกรม
+    push gs:[8]             // rsp ของโปรแกรม
+    push r11                // rflags
+    push 0x2B               // cs ของโปรแกรม
+    push rcx                // rip
+    swapgs
+    push 0
+    push 0x81
+    jmp isr_common
+
 // ตาราง address ของ stub ทั้ง 64 ตัว ให้โค้ด Rust ใช้ใส่ IDT
 .section .rodata
 .global isr_table
@@ -163,9 +182,28 @@ const STUB_COUNT: usize = 64; // 0-31 exception, 32-47 อุปกรณ์ผ�
 extern "C" {
     static isr_table: [u64; STUB_COUNT];
     fn isr_stub_128();
+    fn linux_syscall_entry();
 }
 
 pub const SYSCALL_VECTOR: u64 = 0x80;
+pub const LINUX_VECTOR: u64 = 0x81; // ไม่ใช่ interrupt จริง: เลขที่ linux_syscall_entry ใส่ให้
+
+// ข้อมูลประจำคอร์ที่ gs ชี้: [stack ของ interrupt, ที่พัก rsp ของโปรแกรม]
+static mut PER_CPU: [[u64; 2]; crate::gdt::MAX_CPUS] = [[0; 2]; crate::gdt::MAX_CPUS];
+
+// เปิดคำสั่ง syscall บนคอร์นี้ (ทุกคอร์ต้องทำเอง: MSR เป็นของใครของมัน)
+pub fn enable_syscall(cpu: usize, stack_top: u64) {
+    use crate::apic::{read_msr, write_msr};
+    unsafe {
+        PER_CPU[cpu][0] = stack_top;
+        write_msr(0xC000_0102, &raw const PER_CPU[cpu] as u64); // KERNEL_GS_BASE
+        write_msr(0xC000_0101, 0);
+    }
+    write_msr(0xC000_0081, (crate::gdt::CODE_SELECTOR as u64) << 32); // STAR: segment ตอนเข้าเคอร์เนล
+    write_msr(0xC000_0082, linux_syscall_entry as *const () as u64); // LSTAR: กระโดดไปไหน
+    write_msr(0xC000_0084, 0x4_7700); // SFMASK: ล้าง interrupt, trap, direction, nested, alignment check
+    write_msr(0xC000_0080, read_msr(0xC000_0080) | 1); // EFER.SCE
+}
 
 // ข้อมูลบน stack ตอนเข้า handler เรียงตามที่ isr_common ดันไว้ (ตัวที่ดันทีหลังอยู่ address ต่ำกว่า)
 #[repr(C)]
@@ -339,7 +377,7 @@ extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame, fx: *mut u8) {
             unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
         },
         tasks::YIELD_VECTOR => tasks::on_interrupt(frame, fx, Event::Yield),
-        SYSCALL_VECTOR => crate::process::trap(frame, fx),
+        SYSCALL_VECTOR | LINUX_VECTOR => crate::process::trap(frame, fx),
         _ => {}
     }
 }

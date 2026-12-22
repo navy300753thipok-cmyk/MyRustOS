@@ -64,6 +64,20 @@ def main():
             print(r.stderr)
             sys.exit(f"linking {name} failed")
         print(f"{name}.elf {os.path.getsize(elf)} bytes")
+    linux_test()
+
+
+def linux_test():
+    """user/linuxtest: a program for real Linux (no libc, static PIE) that checks src/linux.rs."""
+    src, obj, elf = os.path.join(USER, "linuxtest", "linuxtest.c"), os.path.join(OBJ, "linuxtest.o"), os.path.join(USER, "out", "linuxtest.elf")
+    if os.path.exists(elf) and os.path.getmtime(elf) >= os.path.getmtime(src):
+        return
+    for cmd in ([CLANG, "--target=x86_64-unknown-linux-gnu", "-O2", "-fPIE", "-ffreestanding", "-fno-stack-protector", "-Wall", "-c", src, "-o", obj],
+                [LLD, "-pie", "--no-dynamic-linker", "-z", "noexecstack", "--strip-all", "-o", elf, obj]):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            print(r.stderr)
+            sys.exit("building linuxtest failed")
 
 
 if __name__ == "__main__":

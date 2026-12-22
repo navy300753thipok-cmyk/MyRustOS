@@ -26,8 +26,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub const USER_BASE: u64 = 0x4000_0000_0000; // ช่องที่ 128 ของ P4
-const USER_SIZE: u64 = 0x4000_0000; // โปรแกรมใช้ได้ 1 GiB (เช็ก pointer ด้วยช่วงนี้)
-const STACK_PAGES: u64 = 64; // stack ของโปรแกรม 256 KiB อยู่ท้ายช่วง (Lua เรียกฟังก์ชันซ้อนลึก)
+pub const USER_SIZE: u64 = 0x4000_0000; // โปรแกรมใช้ได้ 1 GiB (เช็ก pointer ด้วยช่วงนี้)
+pub const STACK_PAGES: u64 = 64; // stack ของโปรแกรม 256 KiB อยู่ท้ายช่วง (Lua เรียกฟังก์ชันซ้อนลึก)
 pub const KERNEL_RESERVE: usize = 24 << 20;
 const MAX_PAGES: usize = 65536; // โปรแกรมหนึ่งใช้ RAM ได้ไม่เกิน 256 MiB (เว็บเบราว์เซอร์กินเยอะ) ถ้าเครื่องมีพอ
 const STACK_GUARD: u64 = 16 * 4096; // heap (brk) ห้ามโตเข้าใกล้ stack เกินนี้
@@ -58,7 +58,7 @@ pub struct Space {
 }
 
 impl AddressSpace {
-    fn new() -> AddressSpace {
+    pub fn new() -> AddressSpace {
         let mut p4: Box<Page> = zeroed_box();
         // ก๊อปช่องของเคอร์เนลทั้งหมด (ช่อง 128 ว่างไว้ให้โปรแกรม)
         let kernel = tasks::kernel_cr3() as *const u64;
@@ -109,8 +109,32 @@ impl AddressSpace {
         Some(physical)
     }
 
+    pub fn has(&self, address: u64) -> bool {
+        self.frames.contains_key(&(address & !0xFFF))
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    // ถอดหน้าออก (munmap) แล้วคืน RAM เรียกได้เฉพาะโปรแกรมที่มี thread เดียว:
+    // ล้างความจำตารางหน้า (TLB) แค่คอร์นี้ คอร์อื่นที่กำลังรัน thread ของโปรแกรมเดียวกันจะยังจำของเก่า
+    pub fn unmap(&mut self, address: u64) {
+        let address = address & !0xFFF;
+        let Some(frame) = self.frames.remove(&address) else { return };
+        let mut table = self.p4.0.as_mut_ptr() as *mut u64;
+        unsafe {
+            for shift in [39, 30, 21] {
+                table = (*table.add((address >> shift & 0x1FF) as usize) & ADDRESS) as *mut u64;
+            }
+            table.add((address >> 12 & 0x1FF) as usize).write_volatile(0);
+            core::arch::asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
+        }
+        drop(frame); // คืน RAM หลังไม่มีใครเห็นหน้านี้แล้วเท่านั้น
+    }
+
     // ก๊อปข้อมูลลงหน่วยความจำของโปรแกรม (ข้ามหน้าได้)
-    fn copy_in(&mut self, mut address: u64, mut data: &[u8], mut zeros: usize) -> Option<()> {
+    pub fn copy_in(&mut self, mut address: u64, mut data: &[u8], mut zeros: usize) -> Option<()> {
         while !data.is_empty() || zeros > 0 {
             let page = self.page(address)?;
             let offset = (address & 0xFFF) as usize;
@@ -200,7 +224,32 @@ pub fn send_input(pid: u32, text: &str) {
     }
 }
 
+// ข้อความจากโปรแกรม Linux (linux.rs) ขึ้น terminal ของมัน ช้าไปเมื่อ terminal ยังไม่ทันอ่าน ไม่ทิ้งข้อความ
+pub fn print(pid: u32, bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes);
+    loop {
+        if let Some(p) = PIPES.lock().iter_mut().find(|p| p.pid == pid) {
+            if p.output.len() < 64 * 1024 {
+                p.output.push_str(&text);
+                return;
+            }
+        } else {
+            return;
+        }
+        if tasks::should_stop() {
+            return;
+        }
+        tasks::sleep(1);
+    }
+}
+
+// มีคนพิมพ์ครบบรรทัดรอให้อ่านไหม
+pub fn has_line(pid: u32) -> bool {
+    PIPES.lock().iter().any(|p| p.pid == pid && p.input.iter().any(|&b| b == b'\n' || b == b'\r'))
+}
+
 pub fn forget(pid: u32) {
+    crate::linux::forget(pid);
     crate::audio::forget(pid);
     crate::usergfx::forget(pid);
     // โปรแกรมจบ = เลิกทุกงานโหลดของมัน (หยุดงานเบื้องหลังด้วย ไม่ให้โหลดต่อเปล่า ๆ)
@@ -262,7 +311,7 @@ const EAGAIN: i64 = 11;
 const EINTR: i64 = 4;
 const ETIMEDOUT: i64 = 110;
 
-fn errno(e: crate::fs::FsError) -> i64 {
+pub fn errno(e: crate::fs::FsError) -> i64 {
     use crate::fs::FsError::*;
     -match e {
         NotFound | NoFolder => ENOENT,
@@ -316,6 +365,15 @@ fn flush_all(pid: u32) {
 pub fn run(elf: Vec<u8>, cwd: String, args: String) -> String {
     let pid = tasks::current_id();
     PIPES.lock().push(Pipe { pid, output: String::new(), input: VecDeque::new() });
+    if crate::linux::is_linux(&elf) {
+        return match crate::linux::prepare(&elf, &cwd, &args) {
+            Ok((space, entry, rsp)) => {
+                drop((elf, cwd, args));
+                enter(space, entry, rsp)
+            }
+            Err(message) => message,
+        };
+    }
     let (entry, space, heap_start) = match load(&elf) {
         Ok(x) => x,
         Err(message) => return String::from(message),
@@ -324,11 +382,15 @@ pub fn run(elf: Vec<u8>, cwd: String, args: String) -> String {
     let mut files = Vec::new();
     files.resize_with(3, || None); // fd 0 1 2 ไม่ใช่ไฟล์
     PROCS.lock().push(Proc { pid, cwd, args, heap_start, brk: heap_start, files });
+    // ABI ของ x86-64: ตอนเข้าฟังก์ชัน rsp ต้อง = 8 (mod 16) (เหมือนเพิ่งถูก call) ไม่งั้นคำสั่ง SSE แบบ movaps โดน fault
+    enter(space, entry, USER_BASE + USER_SIZE - 16 - 8)
+}
+
+// งานนี้กลายเป็นโปรแกรม ring 3 ตั้งแต่บรรทัดนี้ (ไม่กลับมาอีก)
+fn enter(space: AddressSpace, entry: u64, stack_top: u64) -> ! {
     let cr3 = space.cr3();
     let pages = space.frames.len().into();
     tasks::become_user(Arc::new(Space { cr3, memory: SpinLock::new(space), pages })); // จำ address space ไว้ที่งานนี้ (scheduler สลับ CR3 ให้ทุกครั้งที่สลับงาน)
-    // ABI ของ x86-64: ตอนเข้าฟังก์ชัน rsp ต้อง = 8 (mod 16) (เหมือนเพิ่งถูก call) ไม่งั้นคำสั่ง SSE แบบ movaps โดน fault
-    let stack_top = USER_BASE + USER_SIZE - 16 - 8;
     unsafe {
         core::arch::asm!(
             "cli",
@@ -389,7 +451,12 @@ pub fn trap(frame: &mut InterruptFrame, fx: *mut u8) {
 extern "C" fn syscall_entry() -> ! {
     let mut context = tasks::user_context();
     let f = &context.frame;
-    let result = handle(f.rax, f.rdi, f.rsi, f.rdx, f.r10);
+    // เข้ามาทางไหน = พูดภาษาไหน: int 0x80 = โปรแกรมของเรา, คำสั่ง syscall = โปรแกรม Linux
+    let result = if f.vector == crate::interrupts::LINUX_VECTOR {
+        crate::linux::handle(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9)
+    } else {
+        handle(f.rax, f.rdi, f.rsi, f.rdx, f.r10)
+    };
     context.frame.rax = result as u64;
     if tasks::should_stop() {
         tasks::end(Exit::Stopped, Some(String::from("stopped")));
@@ -398,7 +465,7 @@ extern "C" fn syscall_entry() -> ! {
 }
 
 // ช่วงที่โปรแกรมส่งมาต้องอยู่ในพื้นที่ของ user ทั้งหมด (ไม่งั้นโปรแกรมหลอกให้เคอร์เนลอ่าน/เขียนหน่วยความจำของเคอร์เนลได้)
-fn user_slice<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
+pub fn user_slice<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
     if length > 64 << 20 || address < USER_BASE || address.checked_add(length)? > USER_BASE + USER_SIZE {
         return None;
     }
@@ -413,7 +480,7 @@ fn user_slice<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
 }
 
 // ช่วงที่อยู่นี้อยู่ในพื้นที่ของโปรแกรมไหม (ไม่ได้เช็กว่ามีหน้าจริง)
-fn in_user(address: u64, length: u64) -> bool {
+pub fn in_user(address: u64, length: u64) -> bool {
     address >= USER_BASE && address.checked_add(length).map_or(false, |end| end <= USER_BASE + USER_SIZE)
 }
 
@@ -1075,7 +1142,7 @@ fn add_file(pid: u32, file: OpenFile) -> i64 {
 // อ่านแป้นพิมพ์ทีละบรรทัดแบบ terminal ของ Unix ("cooked mode"): พิมพ์อะไรขึ้นจอ (echo), Backspace ลบ,
 // ได้บรรทัดครบ (Enter) ค่อยส่งให้โปรแกรม ระหว่างรอหลับไปก่อน ไม่กิน CPU
 // (terminal ส่งแต่ละตัวอักษรมาทั้งตัว ไทย 3 ไบต์มาพร้อมกัน จึงแปลงเป็นข้อความได้ทันที)
-fn read_line(pid: u32, buffer: &mut [u8]) -> i64 {
+pub fn read_line(pid: u32, buffer: &mut [u8]) -> i64 {
     let mut line: Vec<u8> = Vec::new();
     loop {
         let mut done = false;
