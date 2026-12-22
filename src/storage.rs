@@ -40,6 +40,7 @@ pub struct Storage {
 }
 
 // ข้อมูลสรุปสำหรับคำสั่ง df
+#[derive(Clone)]
 pub struct Info {
     pub disk_bytes: u64,
     pub place: alloc::string::String,
@@ -55,6 +56,9 @@ static LIMIT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize:
 pub fn limit() -> Option<usize> {
     Some(LIMIT.load(core::sync::atomic::Ordering::Relaxed)).filter(|&n| n > 0)
 }
+
+// สำเนาของข้อมูลสรุป: desktop (df, Files, Settings) ถามได้ทันทีแม้กำลังเขียนดิสก์อยู่ ไม่งั้นจอค้างจนเขียนเสร็จ
+static INFO: SpinLock<Option<Info>> = SpinLock::new(None);
 
 pub static STORAGE: SpinLock<Option<Storage>> = SpinLock::new(None);
 
@@ -212,6 +216,7 @@ impl Storage {
     };
     serial_println!("disk: using {}", self.place);
     LIMIT.store(self.capacity(), core::sync::atomic::Ordering::Relaxed);
+    self.publish();
     *STORAGE.lock() = Some(self);
     Some(result)
     }
@@ -238,22 +243,25 @@ pub fn save(parts: &[crate::fs::Part]) -> Result<(), DiskError> {
     storage.active = target;
     storage.generation = generation;
     storage.copies = copies;
+    storage.publish();
     Ok(())
 }
 
 pub fn info() -> Option<Info> {
-    let guard = STORAGE.lock();
-    // as_ref().map(...) = ถ้ามีค่า ยืมมาแปลงเป็นอย่างอื่น ถ้าไม่มีก็ได้ None
-    guard.as_ref().map(|s| Info {
-        disk_bytes: s.sectors as u64 * SECTOR_SIZE as u64,
-        place: s.place.clone(),
-        capacity: s.capacity(),
-        used: s.copies[s.active as usize].0,
-        generation: s.generation,
-    })
+    INFO.lock().clone()
 }
 
 impl Storage {
+    fn publish(&self) {
+        *INFO.lock() = Some(Info {
+            disk_bytes: self.sectors as u64 * SECTOR_SIZE as u64,
+            place: self.place.clone(),
+            capacity: self.capacity(),
+            used: self.copies[self.active as usize].0,
+            generation: self.generation,
+        });
+    }
+
     fn capacity(&self) -> usize {
         self.region_sectors as usize * SECTOR_SIZE
     }

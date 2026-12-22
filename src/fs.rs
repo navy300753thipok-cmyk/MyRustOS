@@ -139,7 +139,11 @@ pub struct RamFs {
 pub static FS: SpinLock<RamFs> = SpinLock::new(RamFs { files: Vec::new(), dirs: Vec::new(), root: Meta::DIR, dirty: false, version: 0 });
 
 // บันทึกลงดิสก์ถ้ามีอะไรเปลี่ยน (main loop เรียกทุกรอบ ถ้าไม่มีอะไรเปลี่ยนก็จบทันที)
+// ทำทีละคน: ใครเรียกระหว่างที่อีกงานกำลังบันทึก จะได้กลับมาเมื่อของทั้งหมดลงดิสก์แล้วจริง ๆ (power.rs อาศัยข้อนี้)
+static SAVING: SpinLock<()> = SpinLock::new(());
+
 pub fn sync() {
+    let _saving = SAVING.lock();
     let data = {
         let mut fs = FS.lock();
         if !fs.dirty {

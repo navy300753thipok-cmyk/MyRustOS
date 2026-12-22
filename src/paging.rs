@@ -40,6 +40,26 @@ fn next_table(entry: &mut u64) -> *mut u64 {
     (*entry & ADDRESS) as *mut u64
 }
 
+// map RAM เหนือ 4 GiB (cache ตามปกติ) ให้ heap ใช้: คืนช่วงที่ใช้ได้จริง ปัดเข้าหาหน้าใหญ่ 2 MiB เต็ม ๆ
+// เรียกตอนบูตก่อนมีโปรแกรมหรือคอร์อื่น: ทุกโปรแกรมก๊อปช่อง P4 ของเคอร์เนลไป จึงเห็นตารางชุดเดียวกัน
+pub fn map_memory(start: u64, end: u64) -> (u64, u64) {
+    let (first, last) = ((start + 0x1F_FFFF) & !0x1F_FFFF, end & !0x1F_FFFF);
+    if first >= last {
+        return (first, first);
+    }
+    let _guard = LOCK.lock();
+    for page in (first..last).step_by(0x20_0000) {
+        unsafe {
+            let p4 = cr3() as *mut u64;
+            let p3 = next_table(&mut *p4.add((page >> 39) as usize & 0x1FF));
+            let p2 = next_table(&mut *p3.add((page >> 30) as usize & 0x1FF));
+            *p2.add((page >> 21) as usize & 0x1FF) = page | PRESENT | WRITABLE | HUGE;
+        }
+    }
+    unsafe { core::arch::asm!("mov rax, cr3", "mov cr3, rax", out("rax") _) };
+    (first, last)
+}
+
 // ทำให้ช่วง [address, address + size) ใช้ได้ (ที่อยู่ใต้ 4 GiB map อยู่แล้ว ไม่ต้องทำอะไร)
 pub fn map_device(address: u64, size: u64) {
     if address + size <= 1 << 32 {

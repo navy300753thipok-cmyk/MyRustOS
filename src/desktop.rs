@@ -29,7 +29,6 @@ use crate::settings::{self, Page, Settings};
 use crate::taskman::{self, TaskManager, WindowInfo};
 use crate::mouse::MouseEvent;
 use crate::net;
-use crate::port::{outb, outw};
 use crate::rtc::{self, DateTime};
 use crate::spin::SpinLock;
 use crate::strbuf::StrBuf;
@@ -1751,8 +1750,8 @@ impl Desktop {
                     self.log_out();
                     return;
                 }
-                Some(StartTarget::Restart) => restart(),
-                Some(StartTarget::ShutDown) => self.shut_down(),
+                Some(StartTarget::Restart) => crate::power::restart(),
+                Some(StartTarget::ShutDown) => crate::power::off(),
                 None => {}
             }
             if inside || on_start {
@@ -1903,11 +1902,6 @@ impl Desktop {
 
         // ไม่โดนหน้าต่างไหนเลย = คลิกพื้นหลัง (ไอคอน)
         self.click_desktop(x, y);
-    }
-
-    fn shut_down(&mut self) {
-        outw(0x604, 0x2000); // พอร์ตปิดเครื่องของ QEMU (เครื่องจริงต้องใช้ ACPI ซึ่งยังไม่มี)
-        self.show_toast(String::from("Shut down needs ACPI - not supported on this PC yet"));
     }
 
     // หัวข้อบนแถบเมนู: ชื่อแอปที่ใช้อยู่ก่อน แล้วตามด้วยเมนูที่แอปนั้นมี
@@ -2746,6 +2740,11 @@ impl Desktop {
             }
             if let Some(user) = user {
                 self.start_session(user);
+            }
+        }
+        if let Some(text) = crate::power::message() {
+            if self.toast.as_ref().is_none_or(|(shown, _)| shown != text) {
+                self.show_toast(String::from(text));
             }
         }
         if art::take_changed() {
@@ -4177,8 +4176,8 @@ impl Desktop {
                 crate::theme_choice::choose(!crate::theme::light());
                 self.mark_all();
             }
-            MenuCmd::Power(StartTarget::Restart) => restart(),
-            MenuCmd::Power(StartTarget::ShutDown) => self.shut_down(),
+            MenuCmd::Power(StartTarget::Restart) => crate::power::restart(),
+            MenuCmd::Power(StartTarget::ShutDown) => crate::power::off(),
             MenuCmd::Power(StartTarget::LogOut) => self.log_out(),
             MenuCmd::Power(_) => {}
             MenuCmd::About => self.open_settings(Page::About),
@@ -4387,10 +4386,6 @@ fn net_color(s: net::Status) -> Rgb {
 }
 
 // กรอบแผง + เงาที่ยื่นออกไป (ต้องวาดใหม่ทั้งหมดตอนแผงหาย ไม่งั้นเงาค้าง)
-fn restart() {
-    outb(0x64, 0xFE); // สั่งรีเซ็ตเครื่องผ่านชิปคีย์บอร์ด
-}
-
 fn shadowed(r: Rect) -> Rect {
     Rect::new(r.x - 4, r.y - 2, r.w + 8, r.h + 10)
 }

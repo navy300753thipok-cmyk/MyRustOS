@@ -29,7 +29,12 @@ pub const USER_BASE: u64 = 0x4000_0000_0000; // ช่องที่ 128 ขอ
 pub const USER_SIZE: u64 = 0x4000_0000; // โปรแกรมใช้ได้ 1 GiB (เช็ก pointer ด้วยช่วงนี้)
 pub const STACK_PAGES: u64 = 64; // stack ของโปรแกรม 256 KiB อยู่ท้ายช่วง (Lua เรียกฟังก์ชันซ้อนลึก)
 pub const KERNEL_RESERVE: usize = 24 << 20;
-const MAX_PAGES: usize = 65536; // โปรแกรมหนึ่งใช้ RAM ได้ไม่เกิน 256 MiB (เว็บเบราว์เซอร์กินเยอะ) ถ้าเครื่องมีพอ
+const MIN_LIMIT: usize = 65536; // โปรแกรมหนึ่งใช้ RAM ได้ 256 MiB (เว็บเบราว์เซอร์กินเยอะ) ถ้าเครื่องมีพอ
+
+// เครื่อง RAM เยอะให้ได้ถึงหนึ่งในสี่ของเครื่อง (RAM 4 GB = โปรแกรมละราว 1 GB เต็มช่วงที่อยู่ของโปรแกรมพอดี)
+fn max_pages() -> usize {
+    (crate::heap::size() / 4 / 4096).max(MIN_LIMIT)
+}
 const STACK_GUARD: u64 = 16 * 4096; // heap (brk) ห้ามโตเข้าใกล้ stack เกินนี้
 
 const PRESENT: u64 = 1 << 0;
@@ -96,7 +101,7 @@ impl AddressSpace {
             return Some(frame.0.as_mut_ptr());
         }
         // เก็บ heap ไว้ให้เคอร์เนลอย่างน้อย 24 MiB เสมอ (desktop, เน็ต, ไฟล์) โปรแกรมขอเกินกว่านั้น = malloc คืน NULL
-        if self.frames.len() >= MAX_PAGES || crate::heap::free_bytes() < KERNEL_RESERVE {
+        if self.frames.len() >= MIN_LIMIT && self.frames.len() >= max_pages() || crate::heap::free_bytes() < KERNEL_RESERVE {
             return None;
         }
         let mut frame: Box<Page> = zeroed_box();
@@ -588,12 +593,36 @@ pub fn trap(frame: &mut InterruptFrame, fx: *mut u8) {
     if frame.cs & 3 != 3 {
         return; // int 0x80 จากเคอร์เนลเอง: ไม่ใช่ system call
     }
-    let Some(stack_top) = tasks::begin_syscall(frame, fx) else { return };
-    frame.rip = syscall_entry as *const () as u64;
+    enter_kernel(frame, fx, syscall_entry);
+}
+
+// page fault เพราะ stack ต้องโต: จดรีจิสเตอร์ไว้ แล้วไปขอหน้าเพิ่มใน grow_entry (false = ไม่ใช่งานของโปรแกรม)
+pub fn trap_stack_growth(frame: &mut InterruptFrame, fx: *mut u8, address: u64) -> bool {
+    frame.error_code = address; // ช่องนี้ไม่มีใครใช้แล้ว ฝากที่อยู่ไปกับรีจิสเตอร์ที่จดไว้
+    enter_kernel(frame, fx, grow_entry)
+}
+
+extern "C" fn grow_entry() -> ! {
+    let context = tasks::user_context();
+    let address = context.frame.error_code;
+    if !crate::linux::grow_stack(address, 1) {
+        tasks::end(Exit::Crashed, Some(alloc::format!("Not enough memory for the stack at {:#x} (rip {:#x})", address, context.frame.rip)));
+    }
+    if tasks::should_stop() {
+        tasks::end(Exit::Stopped, Some(String::from("stopped")));
+    }
+    return_to_user(&context); // ทำคำสั่งเดิมซ้ำ คราวนี้มีหน้าแล้ว
+}
+
+// เปลี่ยนเฟรมให้ interrupt "กลับ" ไปที่ entry บน stack ของงานนี้เอง แทนที่จะกลับไปที่โปรแกรม
+fn enter_kernel(frame: &mut InterruptFrame, fx: *mut u8, entry: extern "C" fn() -> !) -> bool {
+    let Some(stack_top) = tasks::begin_syscall(frame, fx) else { return false };
+    frame.rip = entry as *const () as u64;
     frame.cs = crate::gdt::CODE_SELECTOR as u64;
     frame.ss = 0;
     frame.rsp = stack_top - 8; // ตอนเข้าฟังก์ชัน rsp ต้อง = 8 (mod 16) ตาม ABI
     frame.rflags = 0x202;
+    true
 }
 
 extern "C" fn syscall_entry() -> ! {

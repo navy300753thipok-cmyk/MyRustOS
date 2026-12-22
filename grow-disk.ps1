@@ -1,6 +1,6 @@
 # grow-disk.ps1 - make disk.img bigger, so big programs from the App Store (Python, curl) fit
 #   .\grow-disk.ps1              makes it 128 MB (your files stay; the old one is kept as disk-old.img)
-#   .\grow-disk.ps1 -SizeMB 256
+#   .\grow-disk.ps1 -SizeMB 4096   (4 GB, the most)
 # Close My Rust OS (QEMU) first.
 #
 # How the disk looks (src/storage.rs): sector 0 = header, then two halves A and B. Each save goes to the half
@@ -11,13 +11,14 @@ $ErrorActionPreference = "Stop"
 $old = [IO.Path]::GetFullPath($Disk)
 $backup = Join-Path (Split-Path $old) ([IO.Path]::GetFileNameWithoutExtension($old) + "-old.img")
 if (-not (Test-Path $old)) { throw "There is no $old yet: run.ps1 makes one that is big enough." }
-if (Test-Path $backup) { throw "$backup already exists. Move it away first (it may be your only copy of older files)." }
-if ($SizeMB -lt 16 -or $SizeMB -gt 1024) { throw "Choose a size from 16 to 1024 MB." }
+# never write over an older backup: it may be the only copy of older files
+for ($i = 2; Test-Path $backup; $i++) { $backup = Join-Path (Split-Path $old) ([IO.Path]::GetFileNameWithoutExtension($old) + "-old-$i.img") }
+if ($SizeMB -lt 16 -or $SizeMB -gt 4096) { throw "Choose a size from 16 to 4096 MB." }
 
 # None = nobody else may have the file open: fails while QEMU is running
 try { $in = [IO.File]::Open($old, "Open", "Read", "None") } catch { throw "disk.img is in use. Close My Rust OS (QEMU) first." }
 try {
-    if ($in.Length -ge $SizeMB * 1MB) { throw "The disk is already $([int]($in.Length / 1MB)) MB." }
+    if ($in.Length -ge [long]$SizeMB * 1MB) { throw "The disk is already $([int]($in.Length / 1MB)) MB." }
     $head = [byte[]]::new(512)
     [void]$in.Read($head, 0, 512)
     if ([Text.Encoding]::ASCII.GetString($head, 0, 8) -ne "MYRUSTFS" -or [BitConverter]::ToUInt32($head, 8) -ne 2) { throw "This is not a disk of My Rust OS (or a much older one)." }
@@ -42,7 +43,7 @@ $sum = $head[(24 + 8 * $active)..(27 + 8 * $active)]
 $new = "$old.new"
 $out = [IO.File]::Create($new)
 try {
-    $out.SetLength($SizeMB * 1MB)
+    $out.SetLength([long]$SizeMB * 1MB)
     $out.Write($head, 0, 512)
     $out.Write($data, 0, $length)
     $out.Flush($true)

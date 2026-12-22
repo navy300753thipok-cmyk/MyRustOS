@@ -72,6 +72,7 @@ mod rtl8168;
 mod net_jobs;
 mod paging;
 mod pci;
+mod power;
 mod process;
 mod random;
 mod rtl8139;
@@ -128,6 +129,10 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     let memory = heap::stats();
     serial_println!("heap: {} MB at {:#x}", memory.size >> 20, memory.start);
     serial_println!("heap: self-test {}", if heap::self_test() { "passed" } else { "FAILED" });
+    heap::add_high_memory();
+    if heap::size() > memory.size {
+        serial_println!("heap: {} MB more above 4 GB", (heap::size() - memory.size) >> 20);
+    }
     art::init();
     programs::init(multiboot_info); // ชุดโปรแกรมที่ GRUB โหลดมาให้ (programs.pak)
     serial_println!("programs: pak {} bytes", programs::pak_size());

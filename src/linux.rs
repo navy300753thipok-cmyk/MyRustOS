@@ -76,10 +76,15 @@ fn user_slice<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
     if process::mapped(address, length) || grow_stack(address, length) { process::user_slice(address, length) } else { None }
 }
 
+// ไม่ขอกุญแจอะไรเลย: เรียกจาก page fault handler ได้
+pub fn stack_can_grow(address: u64) -> bool {
+    (STACK_LIMIT..STACK_BOTTOM).contains(&address) && process::linux_here()
+}
+
 // ช่วงนี้อยู่ในส่วนที่ stack โตได้ไหม ถ้าใช่ขอหน้าให้ (ครั้งละอย่างน้อย 64 KiB จะได้ไม่ fault ทุกหน้า)
 pub fn grow_stack(address: u64, length: u64) -> bool {
     let Some(end) = address.checked_add(length) else { return false };
-    if address < STACK_LIMIT || address >= STACK_BOTTOM || end > USER_BASE + USER_SIZE || !process::linux_here() {
+    if !stack_can_grow(address) || end > USER_BASE + USER_SIZE {
         return false;
     }
     back(address & !0xFFFF, page_up(end).min(STACK_BOTTOM)) && process::mapped(address, length)

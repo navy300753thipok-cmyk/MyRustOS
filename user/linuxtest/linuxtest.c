@@ -20,6 +20,26 @@ static void handle(int n, void *what, long flags) {
 }
 static long status_of(long pid) { int st = -1; long r = S4(61, pid, &st, 0, 0); return r == pid ? st : -1000 - r; }
 
+/* the stack grows by itself up to 8 MB: touch it far below what the program was given, give it back, again.
+   Thousands of page faults a second, so a timer interrupt lands in the middle of handling one sooner or later. */
+static int stack_rounds(long ticks) {
+    volatile char here_now = 1;
+    char *top = (char *)(((u64)&here_now - 1200000) & ~65535ul), *low = top - 5 * 1024 * 1024;
+    long start[2], now[2];
+    int ok = 1;
+    volatile double keep = 6.5;
+    S4(228, 1, start, 0, 0);
+    do {
+        for (int n = 0; n < 8; n++) {
+            for (char *p = top; p > low; p -= 65536) *(volatile char *)p = (char)((u64)p >> 16);
+            for (char *p = top; p > low; p -= 65536) ok &= *(volatile char *)p == (char)((u64)p >> 16) && p[-1] == 0;
+            S4(11, low, top + 4096 - low, 0, 0);
+        }
+        S4(228, 1, now, 0, 0);
+    } while ((now[0] - start[0]) * 100 + (now[1] - start[1]) / 10000000 < ticks);
+    return ok && keep == 6.5 && here_now == 1;
+}
+
 /* threads */
 long clone_raw(long flags, u64 *stack, u32 *parent_id, u32 *child_id, void *tls);
 __asm__("clone_raw: mov %rcx, %r10\n mov $56, %eax\n syscall\n test %rax, %rax\n jnz 1f\n"
@@ -386,6 +406,14 @@ __attribute__((used)) static void start(u64 *sp) {
     for (; forks < 200; forks++) { pid = S0(57); if (pid == 0) S1(231, 0); if (pid < 0) { S2(35, nap, 0); forks--; } }
     check("200 forks", forks == 200, forks);
     handle(17, 0, 0);
+    {
+        long kids[3];
+        int good = 0;
+        for (int i = 0; i < 3; i++) if (!(kids[i] = S0(57))) S1(60, stack_rounds(150) ? 0 : 1);
+        good = stack_rounds(150);
+        for (int i = 0; i < 3; i++) good += status_of(kids[i]) == 0;
+        check("the stack grows and shrinks in four programs at once", good == 4, good);
+    }
     thread_tests();
     socket_tests();
     say(failed ? "SOME TESTS FAILED\n" : "all Linux tests passed\n");

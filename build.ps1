@@ -65,13 +65,13 @@ if ($code -ne 0) { throw "UEFI loader build failed" }
 python tools\mkuefi.py uefi\target\x86_64-unknown-uefi\release\bootx64.efi os-uefi.img
 if ($LASTEXITCODE -ne 0) { throw "making os-uefi.img failed" }
 
-# ฮาร์ดดิสก์จำลอง 128 MB สำหรับเก็บไฟล์ สร้างครั้งเดียว ถ้ามีอยู่แล้วไม่แตะ (ไฟล์ของผู้ใช้อยู่ในนั้น)
+# ฮาร์ดดิสก์จำลอง 4 GB สำหรับเก็บไฟล์ สร้างครั้งเดียว ถ้ามีอยู่แล้วไม่แตะ (ไฟล์ของผู้ใช้อยู่ในนั้น)
 $disk = Join-Path $PSScriptRoot "disk.img"
 if (-not (Test-Path $disk)) {
     $stream = [System.IO.File]::Create($disk)
-    $stream.SetLength(128MB)
+    $stream.SetLength(4GB)
     $stream.Close()
-    Write-Host "created disk.img (128 MB) for saved files"
+    Write-Host "created disk.img (4 GB) for saved files"
 }
 
 Write-Host "os.iso is ready. Run it with:  .\run.ps1"

@@ -21,7 +21,6 @@ use crate::gfx::{glyph_char, is_combining, next_cluster, prev_char, prev_cluster
 const BLANK: Glyph = b' ' as Glyph; // ช่องว่าง
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::keyboard::Key;
-use crate::port::{outb, outw};
 use crate::rtc;
 use crate::strbuf::StrBuf;
 use alloc::string::String;
@@ -1817,15 +1816,8 @@ impl Terminal {
                 self.cwd = self.user().home.clone();
             }
             "exit" => self.wants_close = true,
-            "reboot" => {
-                // สั่งชิปคีย์บอร์ดให้ส่งสัญญาณรีเซ็ต CPU (วิธีดั้งเดิมของเครื่อง PC)
-                outb(0x64, 0xFE);
-            }
-            "poweroff" | "shutdown" => {
-                // พอร์ตปิดเครื่องของ QEMU (เครื่องจริงต้องใช้ ACPI ซึ่งยังไม่มี)
-                outw(0x604, 0x2000);
-                self.error("poweroff: not supported on this machine yet, just turn it off :)");
-            }
+            "reboot" => crate::power::restart(), // รอบันทึกไฟล์ก่อน
+            "poweroff" | "shutdown" => crate::power::off(),
             "run" if !args.is_empty() => {
                 let name = args.split_whitespace().next().unwrap_or("");
                 self.start_program(name, args);

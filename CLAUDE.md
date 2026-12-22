@@ -267,6 +267,11 @@ QEMU: `sendkey alt-tab 4000` แล้ว screendump ระหว่างกด
   - **Terminal**: `past` เก็บ 5000 แถว, `view` = ดูย้อนขึ้นกี่แถว, `line_at(เลขแถวนับแต่เปิด)`; `select` เก็บเป็นเลขแถวแบบนี้ เลื่อนแล้วไม่หลุด | ล้อ, PageUp/PageDown, Shift+Home/End, ลากแถบขวา | โปรแกรมเต็มจอ (vi, less) ได้ลูกศรแทน | `clear` ลบของเก่าด้วย Ctrl+L ไม่ลบ
   - **สีโค้ด** `src/syntax.rs`: Python, Rust, C, JavaScript/JSON, shell, Lua (ดูจากนามสกุลหรือ `#!`), ไฟล์เกิน 256 KB ไม่ใส่สี | Enter เยื้องตามบรรทัดเดิม +4 หลัง `:` / `{`, Backspace ในช่องเยื้องถอยทีละ 4
   - ล้อเมาส์ในสคริปต์ทดสอบ: `wheel 3` = ขึ้น, `wheel -3` = ลง | ยังไม่ได้ลองเครื่องจริง
+- ✅ RAM 4 GB และดิสก์ 4 GB (2026-12-22, ผู้ใช้กำหนด): `run.ps1` ให้ RAM 4096 MB (หรือครึ่งหนึ่งของเครื่อง Windows ถ้าน้อยกว่า), disk.img ใหม่ = 4 GB, `grow-disk.ps1 -SizeMB 4096`
+  - RAM เหนือ 4 GiB: `heap::add_high_memory()` map ด้วย `paging::map_memory` แล้วยกให้ heap เดิม (ได้ 4067 MB) | buffer ของอุปกรณ์แบบ 32 บิตต้องจองตอนบูต (first fit = ที่อยู่ต่ำก่อน) | โปรแกรมหนึ่งใช้ได้ max(256 MB, RAM/4)
+  - ใช้เก็บไฟล์ได้ 2047 MB (อีกครึ่ง = สำเนา) แต่ไฟล์ทั้งหมดอยู่ใน RAM ด้วย และ **ทุกการบันทึกเขียนไฟล์ทั้งหมดใหม่**: รวม 100 MB = 0.7 วินาที, 1.1 GB = 4-6 วินาที | งานถัดไปที่ควรทำ: ระบบไฟล์ที่เขียนเฉพาะส่วนที่เปลี่ยน | ไฟล์เดียวไม่เกิน 64 MB
+  - `storage::info()` อ่านจากสำเนา ไม่รอดิสก์ (เดิม df/Files ทำจอค้างระหว่างบันทึก) | `src/power.rs`: Shut down/Restart/poweroff/reboot รอ `fs::sync()` ก่อนเสมอ
+  - **ห้ามเปิด interrupt หรือรอกุญแจใน `interrupt_dispatch`/`exception`**: ทุก interrupt ของคอร์ใช้ stack ชุดเดียว (IST1) ถูกแทรก = เขียนทับ = ทั้งเครื่องรีเซ็ต (เคยพลาดใน grow_stack รุ่น e4c4cd6) งานที่ต้องรอให้ส่งไปทำบน stack ของงานด้วย `process::enter_kernel` | `linuxtest` มีข้อ "the stack grows and shrinks" จับบั๊กนี้
 - รายการงานที่ผู้ใช้สั่งไว้ตามลำดับ: `docs/todo.md` (อัปเดตทุกครั้งที่เสร็จ/เพิ่ม)
 - ⏭ แผนต่อจากนี้ (ผู้ใช้ขอ "support ทุกอย่าง แทน Windows"): QuickJS (MIT, ต้องการ libc เพิ่มนิดหน่อย) → syscall เครือข่าย (socket) + หน้าต่าง/framebuffer ให้โปรแกรม user → NetSurf (GPL ต้องตรวจก่อน) ให้ Browser เดิมเก่งขึ้นโดยไม่ต้องมีเครื่องช่วย, MicroPython, TinyCC (คอมไพล์ C บน OS เอง)
 - ⏭ ถัดไป (ทางเลือก): ลองเครื่องจริงด้วย os-uefi.img แล้วแก้ตามผล (RTL8168, xHCI, เสียง), NVMe, ฟอร์มในเว็บ, CSS ขนาด/กล่อง, syscall เพิ่ม (เปิดหน้าต่างจาก user program, fork/exec), เสียงผ่านการ์ดเสียง (HDA)

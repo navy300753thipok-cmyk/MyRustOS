@@ -20,7 +20,7 @@ use core::ptr::null_mut;
 
 const UNIT: usize = 16; // หน่วยเล็กสุด = ขนาดหัวข้อมูลช่องว่าง (usize 8 + pointer 8)
 const MAX_REGIONS: usize = 32;
-const IDENTITY_MAPPED: u64 = 4 << 30; // boot.s map ไว้แค่ 4 GiB แรก เกินนี้ยังใช้ไม่ได้
+const IDENTITY_MAPPED: u64 = 4 << 30; // boot.s map ไว้แค่ 4 GiB แรก เกินนี้ add_high_memory map ให้ทีหลัง
 
 // หัวข้อมูลที่เขียนไว้ "ในตัว" ช่องว่างแต่ละช่อง
 // *mut FreeBlock = pointer ดิบ (ไม่มีการตรวจของ Rust) null = ไม่มีช่องถัดไปแล้ว
@@ -248,6 +248,27 @@ pub fn init(info_addr: usize) -> bool {
     heap.size = end - start;
     unsafe { heap.add_free(start, end - start) };
     true
+}
+
+// RAM ส่วนที่อยู่เหนือ 4 GiB (PC มีช่องว่างของอุปกรณ์อยู่ใต้ 4 GiB RAM 4 GB จึงล้นขึ้นไปราว 1 GB)
+// ต้องเรียกหลัง init: ตารางหน้าที่ใช้ map จองจาก heap ส่วนล่าง
+// first fit หาจากที่อยู่ต่ำก่อนเสมอ ของที่จองตอนบูต (buffer ของอุปกรณ์แบบ 32 บิต) จึงได้ที่ใต้ 4 GiB
+pub fn add_high_memory() {
+    let (regions, count) = *REGIONS.lock();
+    for region in regions[..count].iter().filter(|r| r.kind == 1 && r.base + r.length > IDENTITY_MAPPED) {
+        // ไม่เกิน 64 GiB: ตารางหน้ากินไม่มากและพอสำหรับทุกเครื่องที่น่าจะเจอ
+        let (start, end) = crate::paging::map_memory(region.base.max(IDENTITY_MAPPED), (region.base + region.length).min(64 << 30));
+        if start < end {
+            let mut heap = HEAP.lock();
+            heap.size += (end - start) as usize;
+            unsafe { heap.add_free(start as usize, (end - start) as usize) };
+        }
+    }
+}
+
+// RAM ทั้งหมดที่ heap ดูแล
+pub fn size() -> usize {
+    HEAP.lock().size
 }
 
 pub fn stats() -> Stats {
