@@ -39,6 +39,7 @@
 #include "framebuffer/fbtk.h"
 #include "framebuffer/framebuffer.h"
 #include "framebuffer/font.h"
+#include "myos/font_myos.h"
 #include "framebuffer/bitmap.h"
 
 /* netsurf framebuffer library handle */
@@ -491,6 +492,11 @@ framebuffer_plot_text(const struct redraw_context *ctx,
     int p = FB_FONT_PITCH * size;
     int w = FB_FONT_WIDTH * size;
     int h = FB_FONT_HEIGHT * size;
+
+    if (smooth_font(fstyle)) { /* myos */
+	smooth_plot(nsfb, fstyle, x, y, text, length);
+	return NSERROR_OK;
+    }
 
     y -= ((h * 3) / 4);
     /* the coord is the bottom-left of the pixels offset by 1 to make

@@ -8,5 +8,5 @@
 Unchanged files from https://github.com/google/fonts (`ofl/inter`, `ofl/notosansthai`, 2026-12-22), SIL Open Font License 1.1:
 `OFL-Inter.txt`, `OFL-NotoSansThai.txt`.
 
-`python tools/make_art.py fonts` draws the letters the OS needs into `src/font_smooth.bin` (made from both fonts, so that file
-is under the OFL as well).
+`python tools/make_art.py fonts` draws the letters the OS needs into `src/font_smooth.bin` and `third_party/netsurf/myos/font_web.bin`
+(made from both fonts, so those files are under the OFL as well).

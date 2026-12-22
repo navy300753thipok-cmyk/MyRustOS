@@ -66,11 +66,15 @@ Thai (2026-12-22), all marked `myos` in the source:
 - `libhubbub/src/charset/detect.c` — a page that names no charset but is valid UTF-8 is read as UTF-8 (was Windows-1252).
 - `libparserutils/src/charset/codecs/codec_ext8.c`, `build/Aliases` — Windows-874 / TIS-620.
 
+Smooth text (2026-12-22): `font_internal.c`, `framebuffer.c`, `fbtk/text.c` in `netsurf/frontends/framebuffer/` call `myos/font_myos.c`;
+`myos/font_web.bin` is made from Inter and Noto Sans Thai (OFL 1.1, see `third_party/fonts/`).
+
 Dark theme (2026-12-22): `fbtk.h` (colours), `gui.c`, `fbtk/scroll.c`, `fbtk/text.c`, `fbtk/osk.c` in `netsurf/frontends/framebuffer/`.
 
 JavaScript (2026-12-22), all marked `myos` in the source:
 
 - `nsgenbind/src/utils.c` — the buffer for a temporary file name was too short for a real process id (on Windows every output file was deleted).
+- `libdom/bindings/hubbub/parser.c` — text after text goes into the same node (`join_text`): Thai written as `&#3586;&#3656;` was one node per character.
 - `libdom/src/core/node.c` — listeners on the clicked element ran twice (at target, then again while bubbling).
 - `netsurf/content/handlers/html/` — hooks for the relayout: `html.c`, `private.h`, `html.h`, `dom_event.c`, `css.c`, `object.c`, `forms.c`, `form.c`, `form_internal.h`, `box_special.c`, `box_textarea.c`, `box_construct.c/.h`, `box_manipulate.c`; also `../css/select.c/.h` and `desktop/textarea.c/.h`.
 - `box.h`, `box_construct.c`, `interaction.c` — a click on text goes to the element the text is in (was the enclosing block, so `onclick` on links never ran); `preventDefault()` / `return false` stops links and form buttons.

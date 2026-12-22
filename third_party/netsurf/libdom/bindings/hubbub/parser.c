@@ -335,11 +335,45 @@ static hubbub_error unref_node(void *parser, void *node)
 	return HUBBUB_OK;
 }
 
+/* myos: the HTML standard puts text that follows text into the same node. Without this "&#3586;&#3656;" becomes two
+ * nodes, and a Thai mark does not know the letter it stands on. Returns the node that took the text, or NULL. */
+static struct dom_node *join_text(struct dom_node *parent, struct dom_node *child)
+{
+	dom_node_type kind;
+	struct dom_node *last = NULL;
+	dom_string *text = NULL;
+	dom_html_element_type tag;
+	bool joined = false;
+
+	if (dom_node_get_node_type(child, &kind) != DOM_NO_ERR || kind != DOM_TEXT_NODE)
+		return NULL;
+	if (dom_node_get_last_child(parent, &last) != DOM_NO_ERR || last == NULL)
+		return NULL;
+	if (dom_node_get_node_type(last, &kind) == DOM_NO_ERR && kind == DOM_TEXT_NODE &&
+			dom_node_get_node_type(parent, &kind) == DOM_NO_ERR && kind == DOM_ELEMENT_NODE &&
+			/* style sheets and scripts wait for new nodes */
+			dom_html_element_get_tag_type((dom_html_element *) parent, &tag) == DOM_NO_ERR &&
+			tag != DOM_HTML_ELEMENT_TYPE_STYLE && tag != DOM_HTML_ELEMENT_TYPE_SCRIPT &&
+			dom_characterdata_get_data((dom_characterdata *) child, &text) == DOM_NO_ERR && text != NULL) {
+		joined = dom_characterdata_append_data((dom_characterdata *) last, text) == DOM_NO_ERR;
+		dom_string_unref(text);
+	}
+	if (!joined) {
+		dom_node_unref(last);
+		return NULL;
+	}
+	return last; /* the caller unrefs it, like the result of dom_node_append_child */
+}
+
 static hubbub_error append_child(void *parser, void *parent, void *child,
 		void **result)
 {
 	dom_hubbub_parser *dom_parser = (dom_hubbub_parser *) parser;
 	dom_exception err;
+
+	*result = join_text((struct dom_node *) parent, (struct dom_node *) child); /* myos */
+	if (*result != NULL)
+		return HUBBUB_OK;
 
 	err = dom_node_append_child((struct dom_node *) parent,
 				    (struct dom_node *) child,

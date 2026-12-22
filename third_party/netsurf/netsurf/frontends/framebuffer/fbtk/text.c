@@ -35,6 +35,7 @@
 #include "framebuffer/gui.h"
 #include "framebuffer/fbtk.h"
 #include "framebuffer/font.h"
+#include "myos/font_myos.h"
 #include "framebuffer/framebuffer.h"
 #include "framebuffer/image_data.h"
 
@@ -73,6 +74,8 @@ fb_text_font_style(fbtk_widget_t *widget, int *font_height, int *padding,
 
 	font_style->family = PLOT_FONT_FAMILY_SANS_SERIF;
 	font_style->size = px_to_pt(*font_height * PLOT_STYLE_SCALE);
+	if (smooth_font(font_style)) /* myos: 13.5 pixels, the size of the rest of the OS */
+		font_style->size = px_to_pt(27 * PLOT_STYLE_SCALE / 2);
 	font_style->weight = 400;
 	font_style->flags = FONTF_NONE;
 	font_style->background = widget->bg;
@@ -136,6 +139,8 @@ fb_redraw_text(fbtk_widget_t *widget, fbtk_callback_info *cbi )
 	if (widget->u.text.text != NULL) {
 		int x = bbox.x0 + padding;
 		int y = bbox.y0 + ((fh * 3 + 2) / 4) + padding;
+		if (smooth_font(&font_style)) /* myos: in the middle of the box */
+			y++;
 
 #ifdef FB_USE_FREETYPE
 		/* Freetype renders text higher */

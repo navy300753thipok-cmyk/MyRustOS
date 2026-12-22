@@ -11,6 +11,7 @@ Generated files (normally made by perl/gperf/host C tools in the make build) are
   libcss property parsers      (host clang builds css_property_parser_gen.c)
 Objects go to user/obj/netsurf, the program to user/out/netsurf.elf.
 """
+import hashlib
 import concurrent.futures
 import os
 import re
@@ -348,6 +349,15 @@ def generate_netsurf():
     assert len(rows) == 128
     with open(os.path.join(GEN, "font-thai.inc"), "w") as f:
         f.write("static const uint8_t thai_font[128][16] = {\n" + "".join(f"\t{{{x}}},\n" for x in rows) + "};\n")
+    # where font_myos.c finds the smooth letters (the checksum makes it compile again when they change)
+    web = p("myos", "font_web.bin")
+    data = open(web, "rb").read()
+    text = (f'#define FONT_WEB_BIN "{web.replace(chr(92), "/")}"\n#define FONT_WEB_COUNT {int.from_bytes(data[:4], "little")}\n'
+            f"/* {hashlib.sha256(data).hexdigest()} */\n")
+    header = os.path.join(GEN, "font-path.h")
+    if not os.path.exists(header) or open(header).read() != text:
+        with open(header, "w") as f:
+            f.write(text)
     # resources.inc for main_myos.c
     inc = os.path.join(GEN, "resources.inc")
     with open(inc + ".tmp", "w") as f:
@@ -450,7 +460,7 @@ def netsurf_sources():
     src += [os.path.join(GEN, f"image-{name}.c") for name in FB_IMAGES]
     src += [os.path.join(GEN, "font-ns-sans.c")]
     src += [p("myos", f) for f in ("fetch_myos.c", "main_myos.c", "zlib_myos.c", "image_myos.c", "relayout_myos.c",
-                                       "thai_myos.c", "address_myos.c")]
+                                       "thai_myos.c", "address_myos.c", "font_myos.c")]
     return src
 
 

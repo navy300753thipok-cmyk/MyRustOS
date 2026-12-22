@@ -1,5 +1,6 @@
 <!doctype html><meta charset="utf-8">
-<!-- Letters of Inter and Noto Sans Thai as small grey pictures: tools/make_art.py fonts -> src/font_smooth.bin -->
+<!-- Letters of Inter and Noto Sans Thai as small grey pictures: tools/make_art.py fonts -> src/font_smooth.bin (three sizes)
+     fonts.html?web: one big size, made smaller by NetSurf -> third_party/netsurf/myos/font_web.bin -->
 <style>
 @font-face { font-family: Latin; src: url(../../third_party/fonts/Inter.ttf); font-weight: 100 900 }
 @font-face { font-family: Thai; src: url(../../third_party/fonts/NotoSansThai.ttf); font-weight: 100 900 }
@@ -7,14 +8,16 @@
 <pre id="out"></pre>
 <script>
 (async () => {
-  const K = 8, W = 72, H = 56, OX = 24, BASE = 36; // every letter is drawn 8 times too big, then averaged (no hinting)
+  const web = location.search == '?web', EM = 40;
+  const [K, W, H, OX, BASE] = web ? [4, 116, 92, 50, 64] : [8, 72, 56, 24, 36]; // every letter is drawn 8 times too big, then averaged (no hinting)
   const cv = document.createElement('canvas'); cv.width = W * K; cv.height = H * K;
   const g = cv.getContext('2d', { willReadFrequently: true });
-  const faces = [[13.5, 450], [13.5, 600], [22, 600]];
+  const faces = web ? [[14, 420], [14, 700]] : [[13.5, 450], [13.5, 600], [22, 600]]; // 14: the shapes made for small text
+  const Z = web ? EM / 14 : 1;
   let font = '';
   const big = (text, shift = 0) => { // coverage of the text, big size
     g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, W * K, H * K);
-    g.setTransform(K, 0, 0, K, (OX + shift) * K, BASE * K);
+    g.setTransform(K * Z, 0, 0, K * Z, (OX + shift) * K, BASE * K);
     g.font = font; g.fillStyle = '#fff'; if (text) g.fillText(text, 0, 0);
     const d = g.getImageData(0, 0, W * K, H * K).data, a = new Uint8Array(W * K * H * K);
     for (let i = 0; i < a.length; i++) a[i] = d[i * 4 + 3];
@@ -34,13 +37,19 @@
     const [size, weight] = faces[f];
     await document.fonts.load(`${weight} ${size}px Latin`); await document.fonts.load(`${weight} ${size}px Thai`, KO);
     font = `${weight} ${size}px Latin`;
-    const zero = g.measureText('0').width; g.font = font;
-    const width = t => { g.font = font; return g.measureText(t).width; };
-    const four = draw => [0, .25, .5, .75].map(s => small(draw(s)));
+    const width = t => { g.font = font; return g.measureText(t).width * Z; };
+    const four = draw => (web ? [0] : [0, .25, .5, .75]).map(s => small(draw(s)));
     const latin = []; for (let c = 0x20; c < 0x7f; c++) latin.push(c); for (let c = 0xa1; c < 0x100; c++) if (c != 0xad) latin.push(c);
     latin.push(0x2013, 0x2014, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2026, 0x20ac, 0x2190, 0x2191, 0x2192, 0x2193);
+    if (web) { // make_art.py leaves out what the font does not have
+      const more = (a, b) => { for (let c = a; c <= b; c++) if (!latin.includes(c)) latin.push(c); };
+      more(0x100, 0x17f); more(0x192, 0x192); more(0x218, 0x21b); more(0x250, 0x2ad); more(0x2bb, 0x2bc); more(0x2c6, 0x2dd);
+      more(0x384, 0x3ce); more(0x400, 0x45f); more(0x490, 0x491); more(0x1e80, 0x1e85); more(0x1ea0, 0x1ef9); more(0x2010, 0x2027);
+      more(0x2030, 0x203a); more(0x2044, 0x2044); more(0x2070, 0x208e); more(0x20a0, 0x20bf); more(0x2116, 0x2122); more(0x2150, 0x215e);
+      more(0x2190, 0x2199); more(0x21d0, 0x21d4); more(0x2202, 0x2265); more(0x25a0, 0x25cf); more(0x2605, 0x2606); more(0x2713, 0x2717);
+    }
     const digit = width('0');
-    for (const c of latin) { const t = S(c), w = width(t); if (c >= 48 && c < 58) emit(f, c, digit, four(s => big(t, s + (digit - w) / 2))); else emit(f, c, w, four(s => big(t, s))); }
+    for (const c of latin) { const t = S(c), w = width(t); if (c >= 48 && c < 58 && !web) emit(f, c, digit, four(s => big(t, s + (digit - w) / 2))); else emit(f, c, w, four(s => big(t, s))); }
     font = `${weight} ${size}px Thai`;
     const marks = new Set([...upper, ...lower, ...tone]);
     for (let c = 0xe01; c <= 0xe5b; c++) { if (c > 0xe3a && c < 0xe3f || marks.has(c) || c == 0xe33) continue; emit(f, c, width(S(c)), four(s => big(S(c), s))); }
@@ -49,8 +58,8 @@
     const II = '\u0e35', T = '\u0e48', U = '\u0e38';
     for (const m of tone) emit(f, 0xf700 + (m & 0x7f), 0, four(s => minus(big(KO + II + S(m), s), big(KO + II, s))));
     // YO YING and THO THAN lose their foot when a vowel stands below: take the letter from the rows above the vowel
-    for (const c of [0xe0d, 0xe10]) emit(f, 0xf780 + (c & 0x7f), width(S(c)), four(s => { const all = big(S(c) + U, s), cut = (BASE + size * .05) * K; return all.map((v, i) => i / (W * K) < cut ? v : 0); }));
-    // how far every consonant moves its marks, in 1/8 pixel, compared with KO KAI
+    for (const c of [0xe0d, 0xe10]) emit(f, 0xf780 + (c & 0x7f), width(S(c)), four(s => { const all = big(S(c) + U, s), cut = (BASE + size * Z * .05) * K; return all.map((v, i) => i / (W * K) < cut ? v : 0); }));
+    // how far every consonant moves its marks, in 1/K pixel, compared with KO KAI
     const add = (a, m) => box(minus(big(a + m), big(a)));
     const from = [add(KO, II), add(KO, T), add(KO, U)];
     for (let c = 0xe01; c <= 0xe2e; c++) { const o = [II, T, U].map((m, i) => { let p; if (i == 2 && (c == 0xe0d || c == 0xe10)) p = [from[2][0] + add(S(c), II)[0] - from[0][0], from[2][1]]; else p = add(S(c), m); return [p[0] - from[i][0], p[1] - from[i][1]]; });

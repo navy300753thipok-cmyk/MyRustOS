@@ -31,6 +31,7 @@
 #include "framebuffer/gui.h"
 #include "framebuffer/font.h"
 
+#include "myos/font_myos.h" /* myos: smooth text */
 #include <font-ns-sans.h>
 #include <font-thai.inc> /* myos: static const uint8_t thai_font[128][16], U+0E00.. */
 
@@ -187,6 +188,7 @@ static uint8_t * get_codepoint(uint32_t id, bool italic)
 
 bool fb_font_init(void)
 {
+	smooth_init(); /* myos */
 	return true;
 }
 
@@ -382,6 +384,10 @@ fb_font_width(const plot_font_style_t *fstyle,
 {
         size_t nxtchr = 0;
 
+	if (smooth_font(fstyle)) { /* myos */
+		*width = smooth_width(fstyle, string, length);
+		return NSERROR_OK;
+	}
 	*width = 0;
         while (nxtchr < length) {
 		uint32_t ucs4;
@@ -411,6 +417,10 @@ fb_font_position(const plot_font_style_t *fstyle,
         size_t nxtchr = 0;
 	int x_pos = 0;
 
+	if (smooth_font(fstyle)) { /* myos */
+		smooth_position(fstyle, string, length, x, char_offset, actual_x);
+		return NSERROR_OK;
+	}
         while (nxtchr < length) {
 		uint32_t ucs4;
 		ucs4 = utf8_to_ucs4(string + nxtchr, length - nxtchr);
@@ -468,6 +478,10 @@ fb_font_split(const plot_font_style_t *fstyle,
         int last_cluster_x = 0; /* myos: Thai without a good place to break */
         size_t last_cluster_idx = 0;
 
+        if (smooth_font(fstyle)) { /* myos */
+                smooth_split(fstyle, string, length, x, char_offset, actual_x);
+                return NSERROR_OK;
+        }
         *actual_x = 0;
         while (nxtchr < length) {
 		uint32_t ucs4;

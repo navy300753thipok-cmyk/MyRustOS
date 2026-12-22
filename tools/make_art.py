@@ -6,6 +6,7 @@ tools/art/icons.html -> src/art/icons.bin   (zlib: names, then premultiplied BGR
 tools/art/lake.html  -> src/art/lake.jpg    (1920 x 1080)
 tools/art/netsurf.html -> third_party/netsurf/myos/icons/*.png  (toolbar of NetSurf)
 tools/art/fonts.html -> src/font_smooth.bin  (smooth text, read by src/smooth.rs)
+                        third_party/netsurf/myos/font_web.bin  (web pages, read by font_myos.c)
 All are drawn by our own code: no picture or icon of anybody else is used.
 """
 import base64, os, struct, subprocess, sys, tempfile, zlib
@@ -63,13 +64,33 @@ def netsurf():
     print("NetSurf icons:", len(os.listdir(folder)))
 
 
-def fonts():
-    """src/font_smooth.bin: for each of 3 faces u16 letters, then the tables; see src/smooth.rs."""
-    faces, bits = [{"G": [], "B": {}, "V": {}} for _ in range(3)], bytearray()
-    for line in run("fonts.html"):
+def letters_of(name):
+    """The characters a TrueType font has (its cmap table, formats 4 and 12)."""
+    d = open(os.path.join(ROOT, "third_party", "fonts", name), "rb").read()
+    u16, u32 = (lambda i: struct.unpack_from(">H", d, i)[0]), (lambda i: struct.unpack_from(">I", d, i)[0])
+    cmap = next(u32(12 + i * 16 + 8) for i in range(u16(4)) if d[12 + i * 16:16 + i * 16] == b"cmap")
+    have = set()
+    for t in {cmap + u32(cmap + 4 + i * 8 + 4) for i in range(u16(cmap + 2))}:
+        if u16(t) == 12:
+            for i in range(u32(t + 12)):
+                have.update(range(u32(t + 16 + i * 12), u32(t + 20 + i * 12) + 1))
+        elif u16(t) == 4:
+            n = u16(t + 6)
+            for i in range(0, n, 2):
+                have.update(range(u16(t + 16 + n + i), u16(t + 14 + i) + 1))
+    return have
+
+
+def fonts(page="fonts.html", count=3, target=os.path.join("src", "font_smooth.bin")):
+    """For each face u32 letters, the letters, then the tables; see src/smooth.rs."""
+    faces, bits = [{"G": [], "B": {}, "V": {}} for _ in range(count)], bytearray()
+    have = letters_of("Inter.ttf") | letters_of("NotoSansThai.ttf") | set(range(0xF700, 0xF800))
+    for line in run(page):
         kind, *rest = line.split(" ")
         if kind == "G":
             face, code, advance = map(int, rest[:3])
+            if code not in have:
+                continue
             entry = struct.pack("<HH", code, advance)
             for part in rest[3:]:
                 x, y, w, h, dots = part.split(",")
@@ -90,9 +111,9 @@ def fonts():
         for code in (0xE31, 0xE34, 0xE35, 0xE36, 0xE37, 0xE47, 0xE4D):
             out += struct.pack("<2b", *f["V"][code])
         out += bytes(-len(out) % 4)
-    with open(os.path.join(ROOT, "src", "font_smooth.bin"), "wb") as f:
+    with open(os.path.join(ROOT, target), "wb") as f:
         f.write(out + bits)
-    print(f"fonts: {[len(f['G']) for f in faces]} letters, {len(out) + len(bits)} bytes")
+    print(f"{target}: {[len(f['G']) for f in faces]} letters, {len(out) + len(bits)} bytes")
     if "-v" in sys.argv:
         for code in range(0xE01, 0xE2F):
             print(chr(code).encode("unicode_escape").decode(), faces[0]["B"][code])
@@ -105,6 +126,7 @@ if __name__ == "__main__":
         netsurf()
     if "fonts" in wanted:
         fonts()
+        fonts("fonts.html?web", 2, os.path.join("third_party", "netsurf", "myos", "font_web.bin"))
     if "icons" in wanted:
         icons()
     if "lake" in wanted:
