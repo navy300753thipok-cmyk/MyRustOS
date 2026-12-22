@@ -46,7 +46,7 @@ const DOCK_PAD: i32 = 8; // ช่องว่างบน/ล่างไอค
 const DOCK_STEP: i32 = DOCK_ICON + 8; // ระยะจากไอคอนหนึ่งถึงไอคอนถัดไป
 const TITLE_HEIGHT: i32 = 32;
 const BORDER: i32 = 1;
-const CAPTION_W: i32 = 46; // ปุ่ม ─ □ ✕ มุมขวาบนกว้างปุ่มละ 46 พิกเซล (ขนาดเดียวกับ Windows)
+const CAPTION_W: i32 = 20; // ปุ่มกลมแดง เหลือง เขียว มุมซ้ายบนแบบ macOS ห่างกันปุ่มละ 20 พิกเซล
 const GRAB: i32 = 5; // ระยะจากขอบหน้าต่างที่จับลากปรับขนาดได้
 const MIN_W: i32 = 300; // หน้าต่างเล็กสุดที่ปรับได้
 const MIN_H: i32 = 180;
@@ -65,8 +65,9 @@ const TITLE_TEXT_ACTIVE: Rgb = Rgb(238, 238, 244);
 const TITLE_TEXT_INACTIVE: Rgb = Rgb(140, 140, 148);
 const BORDER_ACTIVE: Rgb = Rgb(82, 82, 90);
 const BORDER_INACTIVE: Rgb = Rgb(66, 66, 72);
-const CAPTION_HOVER: Rgb = Rgb(72, 72, 80);
-const CLOSE_HOVER: Rgb = Rgb(196, 43, 28);
+const LIGHTS: [(Caption, Rgb); 3] =
+    [(Caption::Close, Rgb(255, 95, 87)), (Caption::Minimize, Rgb(254, 188, 46)), (Caption::Maximize, Rgb(40, 200, 64))];
+const LIGHT_OFF: Rgb = Rgb(92, 92, 100); // หน้าต่างที่ไม่ได้ใช้อยู่ หรือปุ่มที่กดไม่ได้
 const WHITE: Rgb = Rgb(255, 255, 255);
 const BLACK: Rgb = Rgb(0, 0, 0);
 const PAGE_TEXT: Rgb = Rgb(30, 30, 36);
@@ -219,11 +220,17 @@ impl Window {
 
     fn caption_button(&self, which: Caption) -> Rect {
         let i = match which {
-            Caption::Close => 1,
+            Caption::Close => 0,
+            Caption::Minimize => 1,
             Caption::Maximize => 2,
-            Caption::Minimize => 3,
         };
-        Rect::new(self.rect.right() - BORDER - CAPTION_W * i, self.rect.y + BORDER, CAPTION_W, TITLE_HEIGHT - BORDER)
+        // กรอบที่กดได้ใหญ่กว่าวงกลม (12 พิกเซล) จะได้กดง่าย
+        Rect::new(self.rect.x + 8 + CAPTION_W * i, self.rect.y + BORDER, CAPTION_W, TITLE_HEIGHT - BORDER)
+    }
+
+    // กรอบรวมของสามปุ่ม: ชี้ปุ่มไหนก็ขึ้นสัญลักษณ์ครบทั้งสามแบบ macOS
+    fn lights(&self) -> Rect {
+        self.caption_button(Caption::Close).union(self.caption_button(Caption::Maximize))
     }
 
     fn content(&self) -> Rect {
@@ -1267,7 +1274,7 @@ impl Desktop {
             return self.icon_at(x, y).map(|i| self.icon_rect(i));
         };
         let win = self.windows[slot].as_ref()?; // ? = ถ้าเป็น None ก็คืน None ออกจากฟังก์ชันเลย
-        [Caption::Close, Caption::Maximize, Caption::Minimize].into_iter().map(|b| win.caption_button(b)).find(|r| r.contains(x, y))
+        Some(win.lights()).filter(|r| r.contains(x, y))
     }
 
     fn update_drag(&mut self) {
@@ -1642,7 +1649,7 @@ impl Desktop {
             let content = win.content();
             self.bring_to_front(slot);
 
-            if edges != 0 && (caption.is_none() || edges & (TOP | RIGHT) != TOP | RIGHT) {
+            if edges != 0 && (caption.is_none() || edges & (TOP | LEFT) != TOP | LEFT) {
                 self.drag = Some(Drag::Resize { slot, edges, start: rect, start_x: x, start_y: y });
                 return;
             }
@@ -3928,43 +3935,45 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
     let title_bg = if focused { TITLE_ACTIVE } else { TITLE_INACTIVE };
     c.fill_rect(Rect::new(r.x + BORDER, r.y + BORDER, r.w - 2 * BORDER, TITLE_HEIGHT - BORDER), title_bg);
 
-    // ไอคอน + ชื่อ ชิดซ้ายแบบ Windows
-    draw_icon(c, r.x + 10, r.y + 7, 18, win.kind.icon());
-    let title_room = r.w - 40 - 3 * CAPTION_W - 8;
-    let title = fit_text(&win.title, title_room);
-    c.draw_text(r.x + 38, r.y + 8, &title, if focused { TITLE_TEXT_ACTIVE } else { TITLE_TEXT_INACTIVE });
+    // ไอคอน + ชื่อ อยู่กลางแถบแบบ macOS (หน้าต่างแคบ = ขยับขวาพอไม่ให้ทับปุ่ม)
+    let lights = win.lights();
+    let left = lights.right() + 10;
+    let title = fit_text(&win.title, r.right() - 12 - left - 26);
+    let x = (r.x + (r.w - text_width(&title) - 26) / 2).max(left);
+    draw_icon(c, x, r.y + 7, 18, win.kind.icon());
+    c.draw_text(x + 26, r.y + 8, &title, if focused { TITLE_TEXT_ACTIVE } else { TITLE_TEXT_INACTIVE });
 
-    // ปุ่ม ─ □ ✕ (ชี้แล้วเป็นสีเทา ปุ่มปิดเป็นสีแดง)
-    let icon_color = if focused { TITLE_TEXT_ACTIVE } else { TITLE_TEXT_INACTIVE };
-    for which in [Caption::Minimize, Caption::Maximize, Caption::Close] {
+    // ปุ่มกลม: สีเต็มเมื่อหน้าต่างใช้อยู่หรือเมาส์ชี้อยู่ สัญลักษณ์ขึ้นเฉพาะตอนชี้
+    let hover = hot == Some(lights);
+    for (which, color) in LIGHTS {
         let b = win.caption_button(which);
-        let hover = hot == Some(b);
         let disabled = which == Caption::Maximize && !win.resizable();
-        if hover && !disabled {
-            c.fill_rect(b, if which == Caption::Close { CLOSE_HOVER } else { CAPTION_HOVER });
+        let (x, y) = (b.x + (b.w - 12) / 2, r.y + (TITLE_HEIGHT - 12) / 2);
+        c.blend_round(Rect::new(x, y, 12, 12), 6, if (focused || hover) && !disabled { color } else { LIGHT_OFF }, 255);
+        if !hover || disabled {
+            continue;
         }
-        let color = if disabled {
-            Rgb(84, 84, 92)
-        } else if hover && which == Caption::Close {
-            WHITE
-        } else {
-            icon_color
-        };
-        let (cx, cy) = (b.x + b.w / 2, b.y + b.h / 2);
+        let mark = Rgb(color.0 / 3, color.1 / 3, color.2 / 3); // สีเดียวกับปุ่มแต่เข้ม
         match which {
-            Caption::Minimize => c.fill_rect(Rect::new(cx - 5, cy, 10, 1), color),
-            Caption::Maximize if win.placement == Placement::Maximized => {
-                // ปุ่ม restore: สี่เหลี่ยมสองอันซ้อนกัน
-                c.fill_rect(Rect::new(cx - 3, cy - 5, 8, 1), color);
-                c.fill_rect(Rect::new(cx + 4, cy - 5, 1, 8), color);
-                c.stroke_rect(Rect::new(cx - 5, cy - 3, 8, 8), color);
-            }
-            Caption::Maximize => c.stroke_rect(Rect::new(cx - 5, cy - 5, 10, 10), color),
+            Caption::Minimize => c.fill_rect(Rect::new(x + 3, y + 5, 6, 2), mark),
             Caption::Close => {
-                // กากบาท: จุดตามเส้นทแยงสองเส้น
-                for i in 0..10 {
-                    c.put_pixel(cx - 5 + i, cy - 5 + i, color);
-                    c.put_pixel(cx + 4 - i, cy - 5 + i, color);
+                for i in 0..6 {
+                    // เส้นทแยงสองเส้น หนาข้างละ 2 จุด
+                    c.fill_rect(Rect::new(x + 3 + i, y + 3 + i, if i < 5 { 2 } else { 1 }, 1), mark);
+                    c.fill_rect(Rect::new(x + 8 - i, y + 3 + i, if i > 0 { 2 } else { 1 }, 1), mark);
+                }
+            }
+            Caption::Maximize => {
+                // สามเหลี่ยมสองอัน: ชี้ออกมุม = ขยาย, ชี้เข้าหากัน = คืนขนาดเดิม
+                let full = win.placement == Placement::Maximized;
+                for i in 0..4 {
+                    if full {
+                        c.fill_rect(Rect::new(x + 5 - i, y + 2 + i, i + 1, 1), mark);
+                        c.fill_rect(Rect::new(x + 6, y + 6 + i, 4 - i, 1), mark);
+                    } else {
+                        c.fill_rect(Rect::new(x + 3, y + 3 + i, 4 - i, 1), mark);
+                        c.fill_rect(Rect::new(x + 8 - i, y + 5 + i, i + 1, 1), mark);
+                    }
                 }
             }
         }
