@@ -40,7 +40,7 @@
 - 🔨 **รันโปรแกรม Linux** (ผู้ใช้เลือก 2026-12-22)
    - ✅ ขั้น 1: โหลดไฟล์ Linux + system call พื้นฐาน (ไฟล์ หน่วยความจำ เวลา) คำสั่งทดสอบ: `linuxtest`
    - ✅ ขั้น 2: โปรแกรมจริงจาก Alpine (busybox: ls cat grep find sort awk sed gzip sh ฯลฯ)
-   - 🔨 Linux Tools ใน App Store: เสร็จในเครื่อง เหลือใส่ซอร์สโค้ดของ busybox ตาม GPL แล้ว push
+   - ✅ Linux Tools ใน App Store (105 คำสั่ง พร้อมซอร์สโค้ดตาม GPL ใน store/source)
    - ⬜ ขั้น 3: fork/exec/wait + signal + terminal เต็มรูปแบบ → ท่อ (|), vi และ bash
    - ⬜ ขั้น 4: thread และเครือข่าย → Python, curl
 7. ⬜ **ลองบูตบนเครื่องจริง** (ผู้ใช้สั่ง 2026-12-22, ต้องผ่านก่อนข้อ 8-10)
