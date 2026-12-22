@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -72,12 +73,63 @@ CLOCK = """
 .....######.....
 ................"""
 
+TOOLS = """
+................
+................
+.##############.
+.#oooooooooooo#.
+.#oooooooooooo#.
+.#o++ooooooooo#.
+.#oo++oooooooo#.
+.#ooo++ooooooo#.
+.#oo++oooooooo#.
+.#o++ooooooooo#.
+.#ooooo+++++oo#.
+.#oooooooooooo#.
+.#oooooooooooo#.
+.##############.
+................
+................"""
+
+# Linux Tools: BusyBox and its library loader, exactly as Alpine Linux builds them
+ALPINE = os.path.join(os.path.dirname(ROOT), "dl", "alpine", "alpine-minirootfs-3.25.1-x86_64.tar.gz")
+ALPINE_SHA256 = "b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53"
+# commands that make sense here: the ones that work without starting other programs, disks, services or raw screens
+LINUX_COMMANDS = """[ [[ ascii ash awk base32 base64 basename bbconfig bc busybox cat cksum clear cmp comm cp crc32 cut date dc dd
+df diff dirname dos2unix du echo egrep env expand expr factor false fgrep find fold free getopt grep groups gzip head
+hexdump hostid id install link ln ls lzcat md5sum mkdir mktemp mv nl nproc od paste pidof printenv printf pwd readlink
+realpath rev rm rmdir sed seq sh sha1sum sha256sum sha3sum sha512sum shred shuf sleep sort split stat strings sum sync tac
+tail tar tee test tr tree true truncate tsort tty uname unexpand uniq unix2dos unlink unzip uptime usleep uudecode uuencode
+wc whoami xxd yes""".split()
+
 APPS = [
     # id, name, about, version, icon colour, accent colour, art
     ("calculator", "Calculator", "Sums with brackets", "1.0.0", (58, 110, 230), (255, 176, 60), CALCULATOR),
     ("calendar", "Calendar", "Month view, any year", "1.0.0", (222, 72, 72), (255, 150, 140), CALENDAR),
     ("clock", "Clock", "Clock and stopwatch", "1.0.0", (24, 160, 140), (230, 90, 80), CLOCK),
+    ("linux-tools", "Linux Tools", "grep, find, awk, sed", "1.38.0", (52, 58, 78), (120, 230, 140), TOOLS),
 ]
+
+
+def linux_tools():
+    """The package for Linux Tools (see unpack() in src/apps.rs), or None without the Alpine download."""
+    if not os.path.exists(ALPINE):
+        return None
+    if hashlib.sha256(open(ALPINE, "rb").read()).hexdigest() != ALPINE_SHA256:
+        sys.exit(f"{ALPINE} is not the file we checked")
+    with tarfile.open(ALPINE) as t:
+        read = lambda name: t.extractfile("./" + name).read()
+        applets = {os.path.basename(m.name) for m in t.getmembers() if m.issym() and m.linkname == "/bin/busybox"} | {"busybox"}
+        names = [c for c in LINUX_COMMANDS if c in applets]
+        files = {
+            "busybox": read("bin/busybox"),
+            "ld-musl-x86_64.so.1": read("lib/ld-musl-x86_64.so.1"),
+            "commands": ("busybox: " + " ".join(names) + "\n").encode(),
+            "LICENSES.txt": open(os.path.join(ROOT, "third_party", "linux-tools", "LICENSES.txt"), "rb").read().replace(b"\r\n", b"\n"),
+        }
+    print(f"Linux Tools: {len(names)} commands (not in this BusyBox: {' '.join(sorted(set(LINUX_COMMANDS) - applets)) or 'none'})")
+    head = "MYPKG1\n" + "\n".join(f"{len(data)} {name}" for name, data in files.items()) + "\n\n"
+    return head.encode() + b"".join(files.values())
 
 
 def run(*args):
@@ -107,16 +159,22 @@ def main():
     lines = ["MYSTORE1", f"serial {int(time.time())}"]
     keep = set()
     for app, name, about, version, color, accent, art in APPS:
-        data = open(os.path.join(ROOT, "user", "out", app + ".elf"), "rb").read()
-        file = f"{app}-{version}.elf"
+        tools = app == "linux-tools"
+        file = f"{app}-{version}.{'pkg' if tools else 'elf'}"
         target = os.path.join(STORE, file)
+        if tools:
+            data = linux_tools() or open(target, "rb").read()  # no download here: keep the package as it was
+        else:
+            data = open(os.path.join(ROOT, "user", "out", app + ".elf"), "rb").read()
         if os.path.exists(target) and open(target, "rb").read() != data:
-            sys.exit(f"{file} changed but its version did not: raise the version in tools/mkstore.py")
+            # a released file never changes (people already have it under this version)
+            print(f"NOTE: {name} differs from the released {version}; it stays as released. Raise its version to publish the new one")
+            data = open(target, "rb").read()
         open(target, "wb").write(data)
         keep.add(file)
         rows = art.strip("\n").split("\n")
         assert len(rows) == 16 and all(len(r) == 16 for r in rows), f"{app}: the icon must be 16 x 16"
-        lines += [f"app {app}", f"name {name}", f"about {about}", "by My Rust OS", f"version {version}",
+        lines += [f"app {app}", f"kind {'tools' if tools else 'app'}", f"name {name}", f"about {about}", "by BusyBox" if tools else "by My Rust OS", f"version {version}",
                   "color %d %d %d" % color, "accent %d %d %d" % accent, "art " + "".join(rows),
                   f"file {file}", f"size {len(data)}", f"sha256 {hashlib.sha256(data).hexdigest()}"]
         print(f"{name} {version}: {len(data)} bytes")
@@ -124,7 +182,7 @@ def main():
     open(index, "w", newline="\n", encoding="utf-8").write("\n".join(lines) + "\n")
     run("pkeyutl", "-sign", "-inkey", KEY, "-rawin", "-in", index, "-out", os.path.join(STORE, "index.sig"))
     for old in os.listdir(STORE):
-        if old.endswith(".elf") and old not in keep:
+        if old.endswith((".elf", ".pkg")) and old not in keep:
             os.remove(os.path.join(STORE, old))
     print("store/ is ready")
 

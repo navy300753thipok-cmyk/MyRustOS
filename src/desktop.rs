@@ -760,6 +760,11 @@ impl Desktop {
     fn open_app(&mut self, id: &str) {
         match self.apps.iter().find(|(_, a)| a.id == id).map(|(i, _)| *i) {
             Some(i) => self.launch(i),
+            // ชุดเครื่องมือไม่มีหน้าต่างของตัวเอง: เปิด Terminal แล้วแสดงรายชื่อคำสั่งให้
+            None if apps::installed().iter().any(|a| a.id == id && a.tools) => {
+                self.open(AppKind::Terminal);
+                "tools\n".chars().for_each(|c| self.key(Key::Char(c)));
+            }
             None => {
                 self.open_store(id);
                 self.show_toast(alloc::format!("{} is not installed yet", id));
@@ -778,7 +783,7 @@ impl Desktop {
             }
         };
         let cwd = self.home.clone();
-        match crate::tasks::spawn(look.id, true, move || crate::process::run(elf, cwd, String::from(look.id))) {
+        match crate::tasks::spawn(look.id, true, move || crate::process::run(elf, String::from(look.id), cwd, String::from(look.id))) {
             Some(pid) => self.launched.push((pid, index)),
             None => self.show_toast(String::from("Too many tasks running")),
         }
@@ -816,7 +821,7 @@ impl Desktop {
                         let _ = crate::tasks::stop(pid);
                     }
                 }
-                let name = self.apps.iter().find(|(_, a)| a.id == id).map_or(id.clone(), |(_, a)| a.name.clone());
+                let name = apps::installed().into_iter().find(|a| a.id == id).map_or(id.clone(), |a| a.name);
                 match apps::remove(&id) {
                     Ok(()) => self.show_toast(alloc::format!("{} is uninstalled", name)),
                     Err(e) => self.show_toast(alloc::format!("Can't uninstall {}: {}", name, e)),
@@ -2983,7 +2988,7 @@ impl Desktop {
         self.selected_icon = selected.and_then(|n| self.find_icon(&n));
         self.renaming = renaming.and_then(|(n, text)| self.find_icon(&n).map(|i| (i, text)));
         self.last_icon_click = None;
-        self.apps = apps::installed().into_iter().map(|a| (apps::register(&a), a)).collect();
+        self.apps = apps::installed().into_iter().filter(|a| !a.tools).map(|a| (apps::register(&a), a)).collect();
         for win in self.windows.iter_mut().flatten() {
             if let App::Store(s) = &mut win.app {
                 s.files_changed();

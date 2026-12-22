@@ -1,6 +1,7 @@
 MYSTORE1
-serial 1797918815
+serial 1797927248
 app calculator
+kind app
 name Calculator
 about Sums with brackets
 by My Rust OS
@@ -12,6 +13,7 @@ file calculator-1.0.0.elf
 size 67840
 sha256 3711b72c24b74927080bc4d9cde2c1044f543f64c84c4b856d18643df06f2b28
 app calendar
+kind app
 name Calendar
 about Month view, any year
 by My Rust OS
@@ -23,6 +25,7 @@ file calendar-1.0.0.elf
 size 41216
 sha256 3f20111897305cea8adaa70b1b1339e1f06c178d020c0f296ac676584b87fc49
 app clock
+kind app
 name Clock
 about Clock and stopwatch
 by My Rust OS
@@ -33,3 +36,15 @@ art .....................######........##########.....####+oo+####....#####oo###
 file clock-1.0.0.elf
 size 40992
 sha256 551a3c86d8900dab445f01ce19782e5f33bdf163d693858ad5e4724ff9057974
+app linux-tools
+kind tools
+name Linux Tools
+about grep, find, awk, sed
+by BusyBox
+version 1.38.0
+color 52 58 78
+accent 120 230 140
+art .................................##############..#oooooooooooo#..#oooooooooooo#..#o++ooooooooo#..#oo++oooooooo#..#ooo++ooooooo#..#oo++oooooooo#..#o++ooooooooo#..#ooooo+++++oo#..#oooooooooooo#..#oooooooooooo#..##############.................................
+file linux-tools-1.38.0.pkg
+size 1500831
+sha256 7cab34cd292b3277a03ffcda12a9570b1587707b6665f9f215a21a5bd9e9f3ad

@@ -393,7 +393,7 @@ impl Store {
                     let app = shown[i];
                     let has = self.installed_version(&app.id).is_some();
                     let busy = self.jobs.iter().any(|(id, _)| *id == app.id);
-                    let label = if busy && !has { String::from("Installing...") } else if has { String::from("Open") } else { format!("Install - {}", size(app.size as u64)) };
+                    let label = if busy && !has { String::from("Installing...") } else if has { String::from(if app.tools { "Show commands" } else { "Open" }) } else { format!("Install - {}", size(app.size as u64)) };
                     button(c, r, &label, !has, busy && !has);
                 }
                 Button::Update(i) => {
@@ -523,7 +523,8 @@ impl Store {
         } else {
             c.draw_text(tx, iy + 22, &crate::desktop::fit_text(&app.about, r.right() - tx - 10), DIM);
             let n = c.draw_text(tx, iy + 46, "By ", DIM);
-            c.draw_text(tx + n, iy + 46, &app.by, TEXT);
+            let room = r.right() - 14 - text_width(version) - 8 - (tx + n);
+            c.draw_text(tx + n, iy + 46, &crate::desktop::fit_text(&app.by, room), TEXT);
             c.draw_text(r.right() - 14 - text_width(version), iy + 46, version, bright);
         }
     }

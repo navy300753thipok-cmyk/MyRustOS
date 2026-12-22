@@ -397,13 +397,14 @@ fn flush_all(pid: u32) {
 // ---------- เริ่มโปรแกรม ----------
 
 // งาน (task) ของโปรแกรมเรียกฟังก์ชันนี้: โหลด ELF แล้วกระโดดเข้า ring 3 (ไม่กลับมาอีก ยกเว้นโหลดไม่สำเร็จ)
-pub fn run(elf: Vec<u8>, cwd: String, args: String) -> String {
+// path = ไฟล์ที่โหลดมา (โปรแกรม Linux ถามได้ว่าตัวเองอยู่ไหน) args = บรรทัดคำสั่งที่พิมพ์ ซึ่งอาจเรียกคนละชื่อกับไฟล์
+pub fn run(elf: Vec<u8>, path: String, cwd: String, args: String) -> String {
     let pid = tasks::current_id();
     PIPES.lock().push(Pipe { pid, output: String::new(), input: VecDeque::new(), ready: VecDeque::new(), size: (22, 72) });
     if crate::linux::is_linux(&elf) {
-        return match crate::linux::prepare(&elf, &cwd, &args) {
+        return match crate::linux::prepare(&elf, &path, &cwd, &args) {
             Ok((space, entry, rsp)) => {
-                drop((elf, cwd, args));
+                drop((elf, path, cwd, args));
                 enter(space, entry, rsp)
             }
             Err(message) => message,

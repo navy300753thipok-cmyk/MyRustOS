@@ -103,7 +103,7 @@ Bluetooth: bluetooth (list devices nearby), bluetooth search
 User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  ./FILE [ARGS]  (Ctrl+C stops)
 Linux programs (64-bit, PIE): ./FILE works too, linuxtest checks the support
-Apps: store (App Store), cal [M Y], wallpaper [NAME]
+Apps: store (App Store), tools (commands from Linux Tools), cal [M Y], wallpaper [NAME]
 Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], browser [URL], web [URL]
 Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears
 Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
@@ -113,9 +113,14 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
     "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "bluetooth", "mount",
-    "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "wallpaper",
+    "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
+
+// คำสั่งจากชุดเครื่องมือของ App Store → path ของโปรแกรม
+fn tool(name: &str) -> Option<String> {
+    crate::apps::commands().into_iter().find(|(n, _)| n == name).map(|(_, p)| alloc::format!("/{}", p))
+}
 
 // หาโปรแกรมที่ติดตั้งไว้ในโฟลเดอร์มาตรฐานของ Unix
 fn installed_program(name: &str) -> Option<String> {
@@ -188,6 +193,7 @@ pub struct Terminal {
     jobs: Vec<(u32, String)>,  // งานเบื้องหลังที่สั่งจาก terminal นี้: (pid, คำสั่ง)
     select: Option<((usize, usize), (usize, usize))>, // ลากเมาส์เลือกข้อความบนจอ: (จุดเริ่ม, จุดปลาย) แบบ (แถว, ช่อง)
     cwd: String,               // โฟลเดอร์ปัจจุบัน (path เต็ม "" = ราก) แต่ละ terminal มีของตัวเอง แบบ shell ของ Unix
+    quiet: bool, // โปรแกรมหน้าจอเป็นเครื่องมือ: จบด้วยรหัส 0 ไม่ต้องพิมพ์สรุป
     foreground: Option<(u32, String)>, // โปรแกรมผู้ใช้ (ring 3) ที่กำลังรันอยู่หน้าจอ: (pid, ชื่อ) แป้นพิมพ์ส่งให้มัน
 }
 
@@ -225,6 +231,7 @@ impl Terminal {
             jobs: Vec::new(),
             select: None,
             foreground: None,
+            quiet: false,
         }
     }
 
@@ -614,10 +621,11 @@ impl Terminal {
             },
         };
         let cwd = self.cwd.clone();
-        let task_name = String::from(crate::fs::base_name(name));
+        let path = String::from(name);
+        let task_name = String::from(args.split_whitespace().next().map_or(name, crate::fs::base_name));
         let args = String::from(args);
-        match tasks::spawn(&task_name, true, move || crate::process::run(elf, cwd, args)) {
-            Some(pid) => self.foreground = Some((pid, String::from(name))),
+        match tasks::spawn(&task_name, true, move || crate::process::run(elf, path, cwd, args)) {
+            Some(pid) => self.foreground = Some((pid, task_name)),
             None => self.error("too many tasks running, stop one first (ps, kill PID)"),
         }
     }
@@ -669,9 +677,11 @@ impl Terminal {
             }
             _ => (Color::Yellow, alloc::format!("[{}] {} gone", pid, name)),
         };
-        self.color = color;
-        let _ = writeln!(self, "{}", text);
-        self.color = Color::Normal;
+        if !(core::mem::take(&mut self.quiet) && text.ends_with(" exit code 0")) {
+            self.color = color;
+            let _ = writeln!(self, "{}", text);
+            self.color = Color::Normal;
+        }
         self.prompt();
         printed = true;
         printed
@@ -996,7 +1006,11 @@ impl Terminal {
         let word = String::from(&self.line[start..]);
         let first_word = self.line[..start].trim().is_empty();
         let candidates: Vec<String> = if first_word {
-            COMMANDS.iter().filter(|c| c.starts_with(word.as_str())).map(|c| String::from(*c)).collect()
+            let mut all: Vec<String> = COMMANDS.iter().map(|c| String::from(*c)).chain(crate::apps::commands().into_iter().map(|(n, _)| n)).collect();
+            all.retain(|c| c.starts_with(word.as_str()));
+            all.sort();
+            all.dedup(); // บางคำสั่งมีทั้งของ OS และในชุดเครื่องมือ
+            all
         } else {
             // เติม path: ส่วนก่อน / ตัวสุดท้าย = โฟลเดอร์ที่จะดู, ส่วนหลัง = ชื่อที่พิมพ์ค้าง
             let (dir_part, prefix) = match word.rfind('/') {
@@ -1420,6 +1434,20 @@ impl Terminal {
                 // โปรแกรมใน /bin (แบบ PATH ของ Unix)
                 let path = installed_program(command).unwrap_or_default();
                 self.start_program(&path, line)
+            }
+            "tools" => {
+                let commands = crate::apps::commands();
+                if commands.is_empty() {
+                    let _ = writeln!(self, "No tools are installed. Open the App Store (store) and install Linux Tools.");
+                } else {
+                    let names: Vec<&str> = commands.iter().map(|(n, _)| n.as_str()).collect();
+                    let _ = writeln!(self, "{}\n{} commands from the App Store. Try:  grep -n word FILE   find . -name '*.txt'   awk --help", names.join(" "), names.len());
+                }
+            }
+            _ if tool(command).is_some() => {
+                let path = tool(command).unwrap_or_default();
+                self.start_program(&path, line);
+                self.quiet = true; // เครื่องมือแบบ Unix: สำเร็จแล้วไม่ต้องบอก
             }
             _ if command.contains('/') => self.start_program(command, line), // ./ไฟล์ หรือ /ที่/อยู่ แบบ Unix
             _ if crate::apps::installed().iter().any(|a| a.id == command) => self.request = Some(Request::App(String::from(command))),

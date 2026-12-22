@@ -6,6 +6,8 @@
 //   แก้ index.txt แม้ตัวอักษรเดียว ลายเซ็นไม่ตรงทันที และแก้ไฟล์แอป SHA-256 ก็ไม่ตรงกับใน index
 //   จึงไม่ต้องเชื่อเว็บหรือเครือข่ายที่ส่งไฟล์มาเลย เชื่อแค่กุญแจ
 // - ติดตั้ง = วางไฟล์ในบ้านของผู้ใช้เอง (.apps/) ไม่ต้องใช้ sudo และไม่กระทบคนอื่น
+// - ชุดเครื่องมือ (kind tools) = โปรแกรมแบบข้อความหลายไฟล์ใช้ใน Terminal เช่น Linux Tools อยู่ในโฟลเดอร์ .apps/ชื่อ/
+//   ไฟล์ commands บอกว่ามีคำสั่งอะไรบ้าง (บรรทัดละ "โปรแกรม: คำสั่ง คำสั่ง ...")
 //     .apps/clock.elf  ตัวโปรแกรม (สิทธิ์ 755)      .apps/clock.app  ข้อมูลของมัน (รูปแบบเดียวกับใน index)
 
 use crate::fs::{self, FS};
@@ -35,6 +37,7 @@ pub struct AppInfo {
     pub color: Rgb,
     pub accent: Rgb,
     pub size: usize,
+    pub tools: bool, // true = ชุดคำสั่งสำหรับ Terminal ไม่มีหน้าต่าง
     art: Vec<u8>,
     file: String,
     sha256: String,
@@ -70,6 +73,7 @@ fn parse(text: &str) -> Vec<AppInfo> {
                 color: color(get("color")?)?,
                 accent: color(get("accent")?)?,
                 size: get("size")?.parse().ok()?,
+                tools: get("kind") == Some("tools"),
                 art: Vec::from(get("art")?.as_bytes()),
                 file: String::from(get("file")?),
                 sha256: String::from(get("sha256")?),
@@ -83,8 +87,8 @@ fn parse(text: &str) -> Vec<AppInfo> {
 
 fn to_text(a: &AppInfo) -> String {
     format!(
-        "\napp {}\nname {}\nabout {}\nby {}\nversion {}\ncolor {} {} {}\naccent {} {} {}\nart {}\nfile {}\nsize {}\nsha256 {}\n",
-        a.id, a.name, a.about, a.by, a.version, a.color.0, a.color.1, a.color.2, a.accent.0, a.accent.1, a.accent.2,
+        "\napp {}\nkind {}\nname {}\nabout {}\nby {}\nversion {}\ncolor {} {} {}\naccent {} {} {}\nart {}\nfile {}\nsize {}\nsha256 {}\n",
+        a.id, if a.tools { "tools" } else { "app" }, a.name, a.about, a.by, a.version, a.color.0, a.color.1, a.color.2, a.accent.0, a.accent.1, a.accent.2,
         String::from_utf8_lossy(&a.art), a.file, a.size, a.sha256
     )
 }
@@ -165,12 +169,70 @@ pub fn install(app: &AppInfo) -> Result<(), String> {
     }
     make_dir().map_err(|e| format!("{}", e))?;
     let (program, info) = paths(&app.id);
+    if app.tools {
+        let files = unpack(&data).ok_or_else(|| String::from("The package is damaged"))?;
+        let folder = fs::join(&dir(), &app.id);
+        let mut fs = FS.lock();
+        let result = (|| {
+            if fs.is_dir(&folder) {
+                fs.remove_tree(&folder)?; // อัปเดต: ไฟล์ของรุ่นเก่าไม่เหลือค้าง
+            }
+            fs.mkdir(&folder)?;
+            for (name, body) in files {
+                let path = fs::join(&folder, name);
+                fs.write(&path, body, false)?;
+                if body.starts_with(b"\x7fELF") {
+                    fs.chmod(&path, 0o755)?;
+                }
+            }
+            fs.write(&info, to_text(app).as_bytes(), false)
+        })();
+        return result.map_err(|e: fs::FsError| format!("{}", e));
+    }
     let mut fs = FS.lock();
     let result = fs
         .write(&program, &data, false)
         .and_then(|_| fs.chmod(&program, 0o755))
         .and_then(|_| fs.write(&info, to_text(app).as_bytes(), false)); // ข้อมูลเขียนท้ายสุด: มีไฟล์นี้ = ติดตั้งครบแล้ว
     result.map_err(|e| format!("{}", e))
+}
+
+// แพ็กเกจหลายไฟล์: "MYPKG1" แล้วบรรทัดละ "ขนาด ชื่อ" จบด้วยบรรทัดว่าง ตามด้วยเนื้อไฟล์ต่อกัน
+fn unpack(data: &[u8]) -> Option<Vec<(&str, &[u8])>> {
+    let end = data.windows(2).take(4096).position(|w| w == b"\n\n")?;
+    let mut lines = core::str::from_utf8(&data[..end]).ok()?.lines();
+    let mut at = end + 2;
+    let mut out = Vec::new();
+    if lines.next()? != "MYPKG1" {
+        return None;
+    }
+    for line in lines {
+        let (size, name) = line.split_once(' ')?;
+        // ชื่อไฟล์ธรรมดาเท่านั้น: ห้ามมี / และห้ามขึ้นต้นด้วยจุด (กันเขียนออกนอกโฟลเดอร์)
+        if name.is_empty() || name.starts_with('.') || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+            return None;
+        }
+        let next = at.checked_add(size.parse().ok()?)?;
+        out.push((name, data.get(at..next)?));
+        at = next;
+    }
+    (at == data.len()).then_some(out)
+}
+
+// คำสั่งทั้งหมดจากชุดเครื่องมือที่ผู้ใช้คนนี้ติดตั้ง: (คำสั่ง, path ของโปรแกรม)
+pub fn commands() -> Vec<(String, String)> {
+    let dir = dir();
+    let mut out = Vec::new();
+    for app in installed().iter().filter(|a| a.tools) {
+        let folder = fs::join(&dir, &app.id);
+        let fs = FS.lock();
+        let Ok(list) = fs.read(&fs::join(&folder, "commands")) else { continue };
+        for line in String::from_utf8_lossy(list).lines() {
+            let Some((program, names)) = line.split_once(": ") else { continue };
+            out.extend(names.split(' ').map(|n| (String::from(n), fs::join(&folder, program))));
+        }
+    }
+    out
 }
 
 fn paths(id: &str) -> (String, String) {
@@ -180,9 +242,10 @@ fn paths(id: &str) -> (String, String) {
 
 pub fn remove(id: &str) -> Result<(), fs::FsError> {
     let (program, info) = paths(id);
+    let folder = fs::join(&dir(), id); // ก่อนขอกุญแจ FS เสมอ: dir() ต้องอ่าน /etc/passwd ซึ่งขอกุญแจเดียวกัน
     let mut fs = FS.lock();
     fs.remove(&info)?;
-    fs.remove(&program)
+    if fs.is_dir(&folder) { fs.remove_tree(&folder) } else { fs.remove(&program) }
 }
 
 // แอปที่ผู้ใช้คนนี้ติดตั้งไว้ (เรียงตามชื่อ)

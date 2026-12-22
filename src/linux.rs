@@ -271,18 +271,20 @@ fn split_words(line: &str) -> Vec<String> {
 }
 
 // เตรียมโปรแกรม แล้วคืน (address space, จุดเริ่ม, rsp) ให้ process.rs พาเข้า ring 3
-pub fn prepare(elf: &[u8], cwd: &str, line: &str) -> Result<(AddressSpace, u64, u64), String> {
+pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(AddressSpace, u64, u64), String> {
     let mut space = AddressSpace::new();
     let program = place(&mut space, elf, USER_BASE)?;
     let mut words = split_words(line);
     if words.is_empty() {
         words.push(String::from("program"));
     }
-    let exe = fs::resolve(cwd, &words[0]);
+    let exe = fs::resolve(cwd, path);
     let mut maps = BTreeMap::new();
     let (mut start, mut interpreter_base) = (program.entry, 0);
     if let Some(name) = &program.interpreter {
-        let data = fs::read_any(&fs::resolve("", name)).map_err(|_| format!("this program needs {} (the Linux library loader), which is not installed", name))?;
+        // ที่มาตรฐานก่อน (/lib/...) ไม่มีก็ดูข้าง ๆ ตัวโปรแกรม: ชุดจาก App Store พกตัวโหลดมาเอง จึงติดตั้งได้โดยไม่ใช้ sudo
+        let beside = fs::join(fs::parent(&exe), fs::base_name(name));
+        let data = fs::read_any(&fs::resolve("", name)).or_else(|_| fs::read_any(&beside)).map_err(|_| format!("this program needs {} (the Linux library loader), which is not installed", name))?;
         let loader = place(&mut space, &data, MAP_BASE)?;
         maps.insert(MAP_BASE, page_up(loader.end));
         (start, interpreter_base) = (loader.entry, loader.base);
