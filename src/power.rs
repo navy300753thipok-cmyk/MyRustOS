@@ -25,8 +25,8 @@ fn ask(again: bool) {
         return; // กดซ้ำระหว่างรอ
     }
     let work = move || {
-        crate::fs::sync(); // รอการบันทึกที่กำลังทำอยู่ แล้วบันทึกของที่ใหม่กว่านั้นด้วย
-        serial_println!("power: files are saved, {}", if again { "restarting" } else { "turning off" });
+        let saved = crate::fs::close(); // รอการบันทึกที่กำลังทำอยู่ บันทึกของที่ใหม่กว่านั้น แล้วจดว่าดิสก์ปิดเรียบร้อย
+        serial_println!("power: files are {}, {}", if saved { "saved" } else { "NOT all saved" }, if again { "restarting" } else { "turning off" });
         if again {
             outb(0x64, 0xFE); // สั่งชิปคีย์บอร์ดให้ส่งสัญญาณรีเซ็ต CPU (วิธีดั้งเดิมของเครื่อง PC)
         } else {

@@ -34,6 +34,7 @@ mod clipboard;
 mod calendar;
 mod apps;
 mod appstore;
+mod ext4;
 mod fat;
 mod wallpaper;
 mod jobs;
@@ -57,6 +58,7 @@ mod syntax;
 mod theme;
 mod theme_choice;
 mod gpu;
+mod buddy;
 mod heap;
 mod image;
 mod http;
@@ -145,43 +147,7 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     // USB: คีย์บอร์ด/เมาส์/แฟลชไดรฟ์ (ต้องก่อนเปิดดิสก์ เพราะไฟล์อาจเก็บอยู่ในแฟลชไดรฟ์)
     usb::init();
 
-    // เปิดดิสก์: มีข้อมูลเดิมก็โหลดกลับมา ไม่มี (ดิสก์ใหม่) ก็ใส่ไฟล์ตัวอย่างแล้วบันทึก
-    match storage::mount() {
-        storage::Mounted::Loaded(mut data) => {
-            if fs::FS.lock().load(|n| data.take(n)) {
-                serial_println!("disk: loaded {} files ({} bytes)", fs::FS.lock().count(), storage::info().map_or(0, |d| d.used));
-            } else {
-                serial_println!("disk: data is damaged, starting fresh");
-                fs::FS.lock().seed();
-            }
-        }
-        storage::Mounted::Recovered(mut data) => {
-            serial_println!("disk: latest save was damaged, using the save before it");
-            if !fs::FS.lock().load(|n| data.take(n)) {
-                fs::FS.lock().seed();
-            }
-        }
-        storage::Mounted::TooBig => {
-            serial_println!("disk: not loaded and not touched - files live in RAM only");
-            fs::FS.lock().seed();
-        }
-        storage::Mounted::Damaged => {
-            serial_println!("disk: all saved data is damaged, starting fresh");
-            fs::FS.lock().seed();
-        }
-        storage::Mounted::Fresh => {
-            serial_println!("disk: new disk, creating sample files");
-            fs::FS.lock().seed();
-        }
-        storage::Mounted::Foreign => {
-            serial_println!("disk: has data from another system, not touching it - files live in RAM only");
-            fs::FS.lock().seed();
-        }
-        storage::Mounted::NoDisk => {
-            serial_println!("disk: none found, files live in RAM only");
-            fs::FS.lock().seed();
-        }
-    }
+    fs::open_disk();
     users::prepare(); // โฟลเดอร์ระบบ + /etc/passwd ถ้ายังไม่มี (ดิสก์ใหม่ หรือจากรุ่นที่ยังไม่มีผู้ใช้)
     fs::sync(); // บันทึกไฟล์ตัวอย่าง (ถ้าเพิ่งสร้าง)
     // ดิสก์ FAT (USB stick, การ์ด SD ฯลฯ) ทุกอันขึ้นที่ /mnt แบบอ่านอย่างเดียว

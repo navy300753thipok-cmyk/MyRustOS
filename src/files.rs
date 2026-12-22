@@ -658,6 +658,12 @@ impl Files {
         let header = Rect::new(list.x, list.y - HEADER_H, list.w, HEADER_H);
         c.draw_text(header.x + 34, header.y + 4, "Name", DIM.now());
         c.draw_text(header.right() - 104, header.y + 4, "Size", DIM.now());
+        // วันที่แก้ล่าสุด แสดงเมื่อหน้าต่างกว้างพอ
+        let dates = header.w > 420;
+        let name_room = if dates { 270 } else { 150 };
+        if dates {
+            c.draw_text(header.right() - 224, header.y + 4, "Modified", DIM.now());
+        }
         c.fill_rect(Rect::new(header.x, header.bottom() - 1, header.w, 1), LINE.now());
 
         // รายการ
@@ -677,9 +683,12 @@ impl Files {
             }
             let size = if e.is_dir && on_disk { String::from("Folder") } else if e.is_dir { items_text(e.size) } else { size_text(e.size) };
             c.draw_text(row.right() - 104, row.y + 3, &size, DIM.now());
+            if dates && e.mtime != 0 {
+                c.draw_text(row.right() - 224, row.y + 3, &when(e.mtime), DIM.now());
+            }
             match &self.renaming {
                 Some((j, text)) if *j == i => {
-                    let b = Rect::new(row.x + 30, row.y + 1, (row.w - 150).max(80), ROW_H - 2);
+                    let b = Rect::new(row.x + 30, row.y + 1, (row.w - name_room).max(80), ROW_H - 2);
                     c.fill_rect(b, crate::theme::FIELD.now());
                     c.stroke_rect(b, ACCENT);
                     if self.rename_fresh {
@@ -691,7 +700,7 @@ impl Files {
                     }
                 }
                 _ => {
-                    let name = crate::desktop::fit_text(&e.name, row.w - 150);
+                    let name = crate::desktop::fit_text(&shown_name(e), row.w - name_room);
                     c.draw_text(row.x + 34, row.y + 3, &name, TEXT.now());
                 }
             }
@@ -729,8 +738,25 @@ pub fn items_text(n: usize) -> String {
 // บรรทัดเดียวบอกทุกอย่างของไฟล์: ชื่อ ขนาด สิทธิ์ เจ้าของ (ใช้ตอนเลือก Properties)
 pub fn describe(e: &Entry, inside: usize) -> String {
     let size = if e.is_dir { items_text(inside) } else { size_text(e.size) };
-    let kind = if e.is_dir { "d" } else { "-" };
-    alloc::format!("{} - {}  {}{}  {}", e.name, size, kind, e.meta.text(), crate::users::name_of(e.meta.uid))
+    let kind = if e.link.is_some() { "l" } else if e.is_dir { "d" } else { "-" };
+    alloc::format!("{} - {}  {}{}  {}  {}", shown_name(e), size, kind, e.meta.text(), crate::users::name_of(e.meta.uid), when(e.mtime))
+}
+
+// ทางลัด (symlink) บอกด้วยว่าชี้ไปไหน
+fn shown_name(e: &Entry) -> String {
+    match &e.link {
+        Some(target) => alloc::format!("{} -> {}", e.name, target),
+        None => e.name.clone(),
+    }
+}
+
+// "22 Dec 14:05" (ปีอื่นบอกปีแทนเวลา)
+fn when(seconds: u32) -> String {
+    if seconds == 0 {
+        return String::new();
+    }
+    let (t, now) = (crate::rtc::from_unix(seconds as u64), crate::rtc::from_unix(crate::tls::unix_now()));
+    if t.year == now.year { alloc::format!("{} {} {:02}:{:02}", t.day, t.month_name(), t.hour, t.minute) } else { alloc::format!("{} {} {}", t.day, t.month_name(), t.year) }
 }
 
 // ขนาดไฟล์อ่านง่าย: 512 B, 4.2 KB, 1.3 MB

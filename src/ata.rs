@@ -43,7 +43,6 @@ const TIMEOUT: u32 = 1_000_000;
 
 #[derive(Clone, Copy, Debug)]
 pub enum DiskError {
-    NoDisk,
     Timeout,
     DeviceError,
     OutOfRange,
@@ -52,7 +51,6 @@ pub enum DiskError {
 impl DiskError {
     pub fn message(self) -> &'static str {
         match self {
-            DiskError::NoDisk => "no disk",
             DiskError::Timeout => "disk did not answer",
             DiskError::DeviceError => "disk reported an error",
             DiskError::OutOfRange => "sector out of range",

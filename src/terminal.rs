@@ -81,6 +81,7 @@ const HELP: &str = "Commands:
   mkdir, rmdir DIR  make a folder / delete an empty folder
   mv OLD NEW        rename, or move into a folder (mv a.txt docs)
   cp [-r] FROM TO   copy a file (-r: a whole folder)
+  ln -s TARGET NAME make a shortcut (ln FILE NAME: a second name for the same file)
   trash [empty]     list the trash / empty it (Files app can restore)
   files [DIR]       open the Files app here
   cat FILE...       print files
@@ -121,7 +122,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
-    "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
+    "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "ln", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
     "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf",
@@ -1479,6 +1480,7 @@ impl Terminal {
             "rmdir" => self.rmdir(args),
             "mv" => self.mv(args),
             "cp" => self.cp(args),
+            "ln" => self.ln(args),
             "trash" => self.trash(args),
             "files" => {
                 let dir = self.path(args);
@@ -1753,12 +1755,13 @@ impl Terminal {
                 // df = disk free: ใช้ดิสก์ไปเท่าไร
                 Some(d) => {
                     let _ = writeln!(self, "disk      {:>10}  ({})", Size(d.disk_bytes as usize), d.place);
-                    let _ = writeln!(self, "  usable  {:>10}  (half is kept as a safe copy)", Size(d.capacity));
+                    let _ = writeln!(self, "  size    {:>10}  ext4", Size(d.capacity));
                     let _ = writeln!(self, "  used    {:>10}  {}%", Size(d.used), d.used * 100 / d.capacity.max(1));
-                    let _ = writeln!(self, "  saved {} times", d.generation);
+                    let _ = writeln!(self, "  free    {:>10}", Size(d.capacity - d.used));
+                    let _ = writeln!(self, "  saved {} times since the start", d.generation);
                 }
-                None if crate::storage::foreign_disk() => {
-                    self.error("df: the disk belongs to another system (e.g. Windows), so it is left untouched");
+                None if crate::storage::problem().is_some() => {
+                    self.error(&alloc::format!("df: {}", crate::storage::problem().unwrap_or("")));
                     self.error("    files are in RAM only and are lost on restart");
                 }
                 None => self.error("df: no disk - files are in RAM only and are lost on restart"),
@@ -1987,10 +1990,15 @@ impl Terminal {
             let _ = writeln!(self, "total {}", count);
         }
         for (i, e) in entries.iter().enumerate() {
-            let shown = if e.is_dir { alloc::format!("{}/", e.name) } else { e.name.clone() };
+            let shown = match &e.link {
+                Some(target) if long => alloc::format!("{} -> {}", e.name, target),
+                Some(_) => alloc::format!("{}@", e.name),
+                None if e.is_dir => alloc::format!("{}/", e.name),
+                None => e.name.clone(),
+            };
             if long {
                 let (owner, group) = (users::name_of(e.meta.uid), users::group_name(e.meta.gid));
-                let _ = write!(self, "{}{} {:<8} {:<8} {:7} ", if e.is_dir { 'd' } else { '-' }, e.meta.text(), owner, group, e.size);
+                let _ = write!(self, "{}{} {:<8} {:<8} {:7} {} ", if e.link.is_some() { 'l' } else if e.is_dir { 'd' } else { '-' }, e.meta.text(), owner, group, e.link.as_ref().map_or(e.size, |t| t.len()), when(e.mtime));
             } else if self.col + str_cells(&shown) + 2 > self.cols && self.col > 0 {
                 // หลายชื่อต่อบรรทัด ขึ้นบรรทัดใหม่ถ้าไม่พอ
                 self.put_char('\n');
@@ -2067,8 +2075,8 @@ impl Terminal {
         };
         let old = self.path(from);
         let mut new = self.path(to);
-        if crate::fs::is_mounted(&old) || crate::fs::is_mounted(&new) {
-            // เกี่ยวกับดิสก์ FAT: อาจนาน ทำในงานเบื้องหลัง พิมพ์คำสั่งอื่นต่อได้
+        if crate::fs::is_mounted(&old) || crate::fs::is_mounted(&new) || crate::fs::size_of(&old) > crate::fs::QUICK {
+            // ของใหญ่ หรือเกี่ยวกับดิสก์ FAT: อาจนาน ทำในงานเบื้องหลัง พิมพ์คำสั่งอื่นต่อได้
             let (old_dir, new_dir) = { let fs = FS.lock(); (fs.is_dir(&old), fs.is_dir(&new)) };
             if old_dir && !recursive {
                 self.error("cp: that is a folder, use cp -r");
@@ -2099,6 +2107,26 @@ impl Terminal {
             Err(crate::fs::FsError::IsFolder) => self.error("cp: that is a folder, use cp -r"),
             Err(e) => self.fs_error("cp", from, e),
             Ok(()) => {}
+        }
+    }
+
+    // ln -s TARGET NAME = ทางลัด (จำแค่ path), ln FILE NAME = ชื่อที่สองของไฟล์เดิม (hard link)
+    fn ln(&mut self, args: &str) {
+        let soft = args.split_whitespace().any(|w| w == "-s");
+        let names: Vec<&str> = args.split_whitespace().filter(|w| *w != "-s").collect();
+        let [target, name] = names[..] else {
+            self.error("usage: ln -s TARGET NAME   (shortcut)   |   ln FILE NAME   (second name)");
+            return;
+        };
+        let mut new = self.path(name);
+        if FS.lock().is_dir(&new) {
+            new = crate::fs::join(&new, crate::fs::base_name(target));
+        }
+        let old = self.path(target);
+        let result = if soft { FS.lock().symlink(target, &new) } else { FS.lock().link(&old, &new) };
+        self.files_changed = true;
+        if let Err(e) = result {
+            self.fs_error("ln", name, e);
         }
     }
 
@@ -2207,11 +2235,11 @@ impl Terminal {
             s.free_blocks,
             Size(s.largest_free)
         );
-        let (count, bytes) = {
+        let (count, bytes, cached) = {
             let fs = FS.lock();
-            (fs.count(), fs.total_bytes())
+            (fs.count(), fs.total_bytes(), fs.cached_bytes())
         };
-        let _ = writeln!(self, "files    {:>10}  in {} files", Size(bytes), count);
+        let _ = writeln!(self, "files    {:>10}  in {} files, {} of it in memory now", Size(bytes), count, Size(cached));
     }
 
     // คำสั่ง mem: แผนที่หน่วยความจำที่ GRUB บอกมา
@@ -2270,9 +2298,12 @@ impl Terminal {
         }
         let path = self.path(args);
         let result = if crate::fs::is_mounted(&path) {
-            if FS.lock().exists(&path) { Ok(0) } else { crate::fs::write_any(&path, &[]).map(|_| 0) }
+            if FS.lock().exists(&path) { Ok(()) } else { crate::fs::write_any(&path, &[]) }
         } else {
-            FS.lock().create(&path)
+            // มีอยู่แล้ว = เปลี่ยนแค่วันที่แก้เป็นตอนนี้
+            let mut fs = FS.lock();
+            let now = Some(crate::tls::unix_now() as u32);
+            if fs.stat(&path).is_ok() { fs.set_times(&path, now, now, true) } else { fs.create(&path) }
         };
         self.files_changed = true;
         if let Err(e) = result {
@@ -2567,4 +2598,13 @@ fn new_mode(text: &str, old: u16, is_dir: bool) -> Option<u16> {
         }
     }
     Some(mode)
+}
+
+// วันที่แบบ ls -l: "Dec 22 14:05" (ปีอื่นบอกปีแทนเวลา)
+fn when(seconds: u32) -> String {
+    if seconds == 0 {
+        return String::from("           -"); // FAT: ยังไม่อ่านวันที่
+    }
+    let (t, now) = (crate::rtc::from_unix(seconds as u64), crate::rtc::from_unix(crate::tls::unix_now()));
+    if t.year == now.year { alloc::format!("{} {:>2} {:02}:{:02}", t.month_name(), t.day, t.hour, t.minute) } else { alloc::format!("{} {:>2}  {}", t.month_name(), t.day, t.year) }
 }

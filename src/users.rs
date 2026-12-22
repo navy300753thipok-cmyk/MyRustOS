@@ -68,7 +68,7 @@ static EDIT: SpinLock<()> = SpinLock::new(());
 
 fn read_text(path: &str) -> String {
     let _root = AsUser::root();
-    FS.lock().read(path).map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
+    FS.lock().read(path).map(|d| String::from_utf8_lossy(&d).into_owned()).unwrap_or_default()
 }
 
 fn write_text(path: &str, text: &str, mode: u16) -> Result<(), FsError> {

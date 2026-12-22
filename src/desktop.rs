@@ -362,7 +362,7 @@ const DESKTOP_CFG: &str = "desktop.cfg";
 fn saved_positions(home: &str) -> Vec<(String, i32, i32)> {
     let fs = FS.lock();
     let Ok(data) = fs.read(&crate::fs::join(home, DESKTOP_CFG)) else { return Vec::new() };
-    let text = String::from_utf8_lossy(data);
+    let text = String::from_utf8_lossy(&data);
     text.lines()
         .filter_map(|line| {
             // splitn(3, ' ') = แบ่งที่ช่องว่างไม่เกิน 3 ท่อน
@@ -3644,7 +3644,7 @@ impl Desktop {
         }
         let path = crate::fs::join(&self.home, DESKTOP_CFG);
         let mut fs = FS.lock();
-        if fs.read(&path).map_or(true, |old| old != text.as_bytes()) {
+        if fs.read(&path).map_or(true, |old| old.as_slice() != text.as_bytes()) {
             let _ = fs.write(&path, text.as_bytes(), false);
         }
     }
@@ -3819,8 +3819,10 @@ impl Desktop {
             }
             return;
         }
+        let mut later: Vec<String> = Vec::new();
         for from in &list {
             let name = String::from(crate::fs::base_name(from));
+            let big = !cut && crate::fs::size_of(from) > crate::fs::QUICK;
             let result = {
                 let mut fs = FS.lock();
                 if cut && crate::fs::parent(from) == dir {
@@ -3833,6 +3835,9 @@ impl Desktop {
                         if cut { crate::fs::rename_any(from, &to) } else { crate::fs::copy_any(from, &to).map(|_| ()) }
                     } else if cut {
                         fs.rename(from, &to)
+                    } else if big {
+                        later.push(from.clone()); // ใหญ่: ก๊อปในงานเบื้องหลัง
+                        Ok(())
                     } else {
                         fs.copy(from, &to)
                     }
@@ -3842,6 +3847,7 @@ impl Desktop {
                 self.show_toast(alloc::format!("Can't paste {}: {}", name, e));
             }
         }
+        self.transfer(&later, dir, false);
         if cut {
             self.clipboard = None; // ย้ายแล้ว ของเดิมไม่อยู่ที่นั่นแล้ว
         }

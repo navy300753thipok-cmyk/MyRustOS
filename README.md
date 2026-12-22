@@ -3,7 +3,7 @@
 ระบบปฏิบัติการแนว Unix สำหรับ x86_64 เขียนด้วย Rust ตั้งแต่ศูนย์ ทำเพื่อเรียนรู้ว่า OS ทำงานยังไง
 A Unix-like x86_64 operating system written from scratch in Rust, as a learning project.
 
-- Kernel: preemptive multitasking, own heap, ring-3 programs with system calls, ATA/AHCI/USB (xHCI) drivers, FAT32
+- Kernel: preemptive multitasking, own heap, ring-3 programs with system calls, ATA/AHCI/USB (xHCI) drivers, ext4 with a journal (Linux can open the disk), FAT32
 - Users: login screen, Linux-style accounts, groups and file permissions, sudo
 - Desktop: windows, Dock, Files, Terminal, Text Editor, Task Manager, Settings, App Store (signed apps), sound (HD Audio, mixer, WAV/FLAC music player), Thai font and keyboard
 - Network: own TCP/IP stack, HTTPS (rustls), text browser, NetSurf with basic JavaScript

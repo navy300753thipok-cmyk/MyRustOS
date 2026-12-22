@@ -413,7 +413,7 @@ pub fn forget(pid: u32) {
 // ไฟล์บนดิสก์เปลี่ยนครั้งเดียวตอนปิด ไม่ค้างครึ่ง ๆ) ไฟล์ใหญ่สุด = fs::MAX_FILE
 struct OpenFile {
     path: String,
-    data: Vec<u8>,
+    data: crate::fs::Data,
     pos: usize,
     readable: bool,
     writable: bool,
@@ -444,6 +444,8 @@ const EISDIR: i64 = 21;
 const EINVAL: i64 = 22;
 const EMFILE: i64 = 24;
 const EFBIG: i64 = 27;
+const EXDEV: i64 = 18; // โปรแกรมเจอเลขนี้จะก๊อปแล้วลบแทน
+const ELOOP: i64 = 40;
 const ENOSPC: i64 = 28;
 const EROFS: i64 = 30;
 const ENOTEMPTY: i64 = 39;
@@ -463,7 +465,10 @@ pub fn errno(e: crate::fs::FsError) -> i64 {
         ReadOnly => EROFS,
         DiskFull => ENOSPC,
         TooBig => EFBIG,
-        CrossDisk | Denied => EACCES,
+        Denied => EACCES,
+        CrossDisk => EXDEV,
+        Loop => ELOOP,
+        Special => EINVAL,
         DiskIo | Damaged | Stopped => EIO,
     }
 }
@@ -487,7 +492,7 @@ fn flush(file: &OpenFile) -> i64 {
     if !file.dirty {
         return 0;
     }
-    match crate::fs::write_any(&file.path, &file.data) {
+    match crate::fs::store_any(&file.path, file.data.clone()) {
         Ok(()) => 0,
         Err(e) => errno(e),
     }
@@ -762,10 +767,11 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
                     if end > crate::fs::MAX_FILE {
                         return -EFBIG;
                     }
-                    if end > f.data.len() {
-                        f.data.resize(end, 0);
+                    let Ok(data) = crate::fs::own(&mut f.data) else { return -ENOSPC };
+                    if end > data.len() {
+                        data.resize(end, 0);
                     }
-                    f.data[f.pos..end].copy_from_slice(bytes);
+                    data[f.pos..end].copy_from_slice(bytes);
                     f.pos = end;
                     f.dirty = true;
                     bytes.len() as i64
@@ -1205,7 +1211,7 @@ fn http_request(table: u64, flags: u64) -> i64 {
     if tasks::should_stop() {
         tasks::end(Exit::Stopped, Some(String::from("stopped")));
     }
-    let file = OpenFile { path: String::new(), data, pos: 0, readable: true, writable: false, append: false, dirty: false };
+    let file = OpenFile { path: String::new(), data: Arc::new(data), pos: 0, readable: true, writable: false, append: false, dirty: false };
     add_file(pid, file)
 }
 
@@ -1242,7 +1248,7 @@ fn http_poll(pid: u32, id: u32) -> i64 {
     }
     let data = fetches.remove(i).result.unwrap_or_default();
     drop(fetches);
-    let file = OpenFile { path: String::new(), data, pos: 0, readable: true, writable: false, append: false, dirty: false };
+    let file = OpenFile { path: String::new(), data: Arc::new(data), pos: 0, readable: true, writable: false, append: false, dirty: false };
     add_file(pid, file)
 }
 
@@ -1303,11 +1309,11 @@ fn open(pid: u32, path: String, flags: u64) -> i64 {
         return -EISDIR;
     }
     let data = if flags & O_TRUNC != 0 && writable {
-        Vec::new()
+        Arc::default()
     } else {
-        match crate::fs::read_any(&path) {
+        match crate::fs::open_any(&path) {
             Ok(d) => d,
-            Err(crate::fs::FsError::NotFound) if flags & O_CREAT != 0 && writable => Vec::new(),
+            Err(crate::fs::FsError::NotFound) if flags & O_CREAT != 0 && writable => Arc::default(),
             Err(e) => return errno(e),
         }
     };

@@ -1,7 +1,7 @@
 # grow-disk.ps1 - make disk.img bigger, so big programs from the App Store (Python, curl) fit
 #   .\grow-disk.ps1              makes it 128 MB (your files stay; the old one is kept as disk-old.img)
 #   .\grow-disk.ps1 -SizeMB 4096   (4 GB, the most)
-# Close My Rust OS (QEMU) first.
+# Only for a disk of an older version (before ext4). Close My Rust OS (QEMU) first.
 #
 # How the disk looks (src/storage.rs): sector 0 = header, then two halves A and B. Each save goes to the half
 # that is not in use, so the newest files can be in B - and B starts in the middle of the disk, which moves
@@ -21,6 +21,10 @@ try {
     if ($in.Length -ge [long]$SizeMB * 1MB) { throw "The disk is already $([int]($in.Length / 1MB)) MB." }
     $head = [byte[]]::new(512)
     [void]$in.Read($head, 0, 512)
+    $super = [byte[]]::new(1024)
+    $in.Position = 1024
+    [void]$in.Read($super, 0, 1024)
+    if ($super[0x38] -eq 0x53 -and $super[0x39] -eq 0xEF) { throw "This disk is ext4 already. To make it bigger: boot any Linux with it, make the file bigger, and run resize2fs. (New disks are 4 GB.)" }
     if ([Text.Encoding]::ASCII.GetString($head, 0, 8) -ne "MYRUSTFS" -or [BitConverter]::ToUInt32($head, 8) -ne 2) { throw "This is not a disk of My Rust OS (or a much older one)." }
     $active = [BitConverter]::ToUInt32($head, 12)
     $length = [BitConverter]::ToUInt32($head, 20 + 8 * $active)

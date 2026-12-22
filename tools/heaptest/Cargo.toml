@@ -1,0 +1,9 @@
+[package]
+name = "heaptest"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[profile.dev]
+opt-level = 2

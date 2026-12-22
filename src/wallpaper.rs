@@ -32,7 +32,7 @@ pub fn load() -> usize {
     let path = crate::fs::join(&crate::users::home(), SETTINGS_FILE); // แต่ละคนมีพื้นหลังของตัวเอง
     let fs = FS.lock();
     let Ok(data) = fs.read(&path) else { return 0 };
-    let text = core::str::from_utf8(data).unwrap_or("");
+    let text = core::str::from_utf8(&data).unwrap_or("");
     text.lines()
         .filter_map(|line| line.strip_prefix("wallpaper=")) // strip_prefix = ตัดคำนำหน้าออก ถ้าไม่ได้ขึ้นต้นแบบนั้นได้ None
         .find_map(|name| find(name.trim()))

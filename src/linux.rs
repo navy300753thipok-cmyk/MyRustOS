@@ -96,9 +96,16 @@ fn page_up(x: u64) -> u64 {
 
 // ---------- ข้อมูลของโปรแกรม ----------
 
+// อ่านรายชื่อถึงไหนแล้ว ถ่ายรายชื่อไว้ตอนเริ่มอ่าน: โปรแกรมลบไฟล์ระหว่างอ่าน (rm -r) ลำดับจะไม่เลื่อน และไม่ต้องสร้างใหม่ทุกครั้ง
+#[derive(Default)]
+struct Listing {
+    at: usize,
+    names: Vec<(String, u8, u64)>, // ชื่อ, ชนิด, inode
+}
+
 struct File {
     path: String,
-    data: Vec<u8>, // ทั้งไฟล์อยู่ใน RAM เขียนกลับตอนปิด (แบบเดียวกับ process.rs)
+    data: fs::Data, // ทั้งไฟล์อยู่ใน RAM ร่วมกับที่ fs.rs จำไว้ (แก้เมื่อไรค่อยแยกสำเนา) เขียนกลับตอนปิด
     pos: usize,
     dirty: bool,
     readable: bool,
@@ -114,7 +121,7 @@ struct Pipe {
 enum Object {
     Terminal,
     File(Arc<SpinLock<File>>), // Arc: dup() ได้ fd ใหม่ที่ใช้ตำแหน่งอ่านร่วมกัน
-    Folder { path: String, at: Arc<SpinLock<usize>> },
+    Folder { path: String, at: Arc<SpinLock<Listing>> },
     Null,
     Zero,
     Random,
@@ -283,7 +290,10 @@ fn flush(file: &SpinLock<File>) -> i64 {
         }
         (f.path.clone(), f.data.clone()) // ปล่อยกุญแจก่อนเขียนดิสก์
     };
-    fs::write_any(&path, &data).map_or_else(errno, |_| 0)
+    if path.is_empty() {
+        return 0; // ถูกลบไปแล้วตั้งแต่ยังเปิดอยู่ (ไฟล์ชั่วคราว): หายไปพร้อมกับ fd
+    }
+    fs::store_any(&path, data).map_or_else(errno, |_| 0)
 }
 
 // ปิด fd: คนสุดท้ายที่ใช้ไฟล์เป็นคนเขียนกลับ
@@ -1254,6 +1264,9 @@ fn special_folder(path: &str) -> Option<&'static [&'static str]> {
 
 // ไฟล์ใน /proc ที่สร้างขึ้นตอนถูกอ่าน
 fn proc_file(path: &str) -> Option<String> {
+    if !path.starts_with("proc/") && !path.starts_with("etc/") {
+        return None; // ไฟล์ทั่วไปมาทางนี้ทุกครั้งที่ถูก stat/open: ต้องออกให้เร็วที่สุด
+    }
     let memory = crate::heap::stats();
     Some(match path {
         "proc/meminfo" => format!("MemTotal: {:>10} kB\nMemFree:  {:>10} kB\nMemAvailable: {:>6} kB\nBuffers: 0 kB\nCached: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n", memory.size / 1024, crate::heap::free_bytes() / 1024, crate::heap::free_bytes() / 1024),
@@ -1261,7 +1274,7 @@ fn proc_file(path: &str) -> Option<String> {
         "proc/version" => String::from("Linux version 5.15.0 (My Rust OS, Linux programs layer)\n"),
         "proc/cpuinfo" => (0..tasks::cores()).map(|i| format!("processor\t: {}\nmodel name\t: x86_64\n\n", i)).collect(),
         "proc/loadavg" => String::from("0.00 0.00 0.00 1/1 1\n"),
-        "proc/mounts" | "proc/self/mounts" => String::from("rootfs / rootfs rw 0 0\n"),
+        "proc/mounts" | "proc/self/mounts" => String::from("/dev/root / ext4 rw,relatime 0 0\n"),
         // การตั้งค่าเน็ตที่ไลบรารี C อ่านเอง (มีไฟล์จริงบนดิสก์ = ใช้ไฟล์นั้น)
         "etc/resolv.conf" if !FS.lock().exists(path) => format!("nameserver {}\n", crate::net::dns_server()?),
         "etc/hosts" if !FS.lock().exists(path) => String::from("127.0.0.1\tlocalhost myos\n"),
@@ -1284,7 +1297,13 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
     let (create, only_new, truncate) = (flags & 0x40 != 0, flags & 0x80 != 0, flags & 0x200 != 0);
     let (is_dir, exists) = {
         let fs = FS.lock();
-        (path.is_empty() || special_folder(&path).is_some() || fs.is_dir(&path), fs.exists(&path))
+        if flags & 0x20000 != 0 && fs.lstat(&path).is_ok_and(|e| e.link.is_some()) {
+            return errno(FsError::Loop); // O_NOFOLLOW
+        }
+        if create && only_new && fs.exists(&path) {
+            return -EEXIST;
+        }
+        (path.is_empty() || special_folder(&path).is_some() || fs.is_dir(&path), fs.exists(&fs.real(&path, true)))
     };
     if is_dir {
         if writable || create {
@@ -1294,17 +1313,14 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
         if let Err(e) = allowed {
             return errno(e);
         }
-        return add_fd(Object::Folder { path, at: Arc::new(SpinLock::new(0)) }, flags, 0);
+        return add_fd(Object::Folder { path, at: Arc::default() }, flags, 0);
     }
     if flags & 0x10000 != 0 {
         return if exists { -ENOTDIR } else { -ENOENT }; // O_DIRECTORY
     }
-    if exists && create && only_new {
-        return -EEXIST;
-    }
-    let mut data = Vec::new();
+    let mut data = fs::Data::default();
     if let Some(text) = proc_file(&path) {
-        data = text.into_bytes();
+        data = Arc::new(text.into_bytes());
     } else if !exists {
         if !create {
             return -ENOENT;
@@ -1325,7 +1341,7 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
                 return errno(e);
             }
         } else {
-            match fs::read_any(&path) {
+            match fs::open_any(&path) {
                 Ok(d) => data = d,
                 Err(FsError::Denied) if !readable => return errno(FsError::Denied),
                 Err(e) => return errno(e),
@@ -1466,10 +1482,15 @@ fn write(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
             if end > f.data.len() && end >> 16 != f.data.len() >> 16 && !FS.lock().has_room(end) {
                 return errno(FsError::DiskFull);
             }
-            if end > f.data.len() {
-                f.data.resize(end, 0);
+            let Ok(data) = fs::own(&mut f.data) else { return errno(FsError::DiskFull) };
+            if from == data.len() {
+                data.extend_from_slice(bytes); // เขียนต่อท้าย (ปกติ): ไม่ต้องเติมศูนย์ก่อน
+            } else {
+                if end > data.len() {
+                    data.resize(end, 0);
+                }
+                data[from..end].copy_from_slice(bytes);
             }
-            f.data[from..end].copy_from_slice(bytes);
             f.dirty = true;
             if at.is_none() {
                 f.pos = end;
@@ -1571,7 +1592,7 @@ fn seek(fd: u64, offset: i64, whence: u64) -> i64 {
             }
         }
         Some(Object::Folder { at, .. }) if whence == 0 => {
-            *at.lock() = offset.max(0) as usize;
+            at.lock().at = offset.max(0) as usize;
             offset.max(0)
         }
         Some(Object::Null | Object::Zero) => 0,
@@ -1588,44 +1609,54 @@ struct Stat {
     uid: u32,
     gid: u32,
     inode: u64,
+    links: u32,
+    times: [u32; 3], // atime, mtime, ctime
 }
 
-// เลขประจำไฟล์: เราไม่มีจริง จึงคำนวณจากชื่อ (ไฟล์เดียวกันได้เลขเดิมเสมอ)
+// เลขประจำไฟล์ของสิ่งที่ไม่ได้อยู่ในระบบไฟล์ (/dev, /proc, ดิสก์ FAT): คำนวณจากชื่อ (ชื่อเดียวกันได้เลขเดิมเสมอ)
 fn inode(path: &str) -> u64 {
     path.bytes().fold(0xcbf2_9ce4_8422_2325, |h: u64, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)) >> 16 | 1
 }
 
-fn stat_path(path: &str) -> Result<Stat, i64> {
+// follow = เจอทางลัด (symlink) ให้ดูของที่ปลายทาง ไม่ใช่ตัวทางลัด
+fn stat_path(path: &str, follow: bool) -> Result<Stat, i64> {
     if let Some(real) = command_file(path) {
-        return stat_path(&real);
+        return stat_path(&real, follow);
     }
+    let now = crate::tls::unix_now() as u32;
+    let other = |mode, size| Ok(Stat { mode, size, uid: 0, gid: 0, inode: inode(path), links: 1, times: [now; 3] });
     if special(path).is_some() {
-        return Ok(Stat { mode: 0o020666, size: 0, uid: 0, gid: 0, inode: inode(path) });
+        return other(0o020666, 0);
     }
     if let Some(text) = proc_file(path) {
-        return Ok(Stat { mode: 0o100444, size: text.len() as u64, uid: 0, gid: 0, inode: inode(path) });
+        return other(0o100444, text.len() as u64);
     }
-    if path.is_empty() || special_folder(path).is_some() {
-        return Ok(Stat { mode: 0o040755, size: 4096, uid: 0, gid: 0, inode: inode(path) });
+    if special_folder(path).is_some() {
+        return other(0o040755, 4096);
     }
-    let e = FS.lock().stat(path).map_err(errno)?;
-    let kind = if e.is_dir { 0o040000 } else { 0o100000 };
-    Ok(Stat { mode: kind | e.meta.mode as u32, size: if e.is_dir { 4096 } else { e.size as u64 }, uid: e.meta.uid, gid: e.meta.gid, inode: inode(path) })
+    let e = if follow { FS.lock().stat(path) } else { FS.lock().lstat(path) }.map_err(errno)?;
+    let (kind, size) = match &e.link {
+        Some(target) => (0o120000, target.len() as u64),
+        None if e.is_dir => (0o040000, 4096),
+        None => (0o100000, e.size as u64),
+    };
+    let inode = if e.id == 0 { inode(path) } else { e.id };
+    Ok(Stat { mode: kind | e.meta.mode as u32, size, uid: e.meta.uid, gid: e.meta.gid, inode, links: e.links, times: [e.atime, e.mtime, e.ctime] })
 }
 
 fn stat_fd(fd: u64) -> Result<Stat, i64> {
-    let own = |mode, size, path: &str| Stat { mode, size, uid: tasks::cred().uid, gid: tasks::cred().gid, inode: inode(path) };
+    let own = |mode, size, path: &str| Stat { mode, size, uid: tasks::cred().uid, gid: tasks::cred().gid, inode: inode(path), links: 1, times: [crate::tls::unix_now() as u32; 3] };
     Ok(match object(fd).ok_or(-EBADF)? {
         Object::File(file) => {
             let (path, size) = {
                 let f = file.lock();
                 (f.path.clone(), f.data.len() as u64) // ขนาดล่าสุด แม้ยังไม่เขียนลงดิสก์
             };
-            let mut s = stat_path(&path).unwrap_or(own(0o100600, size, &path));
+            let mut s = Some(&path).filter(|p| !p.is_empty()).and_then(|p| stat_path(p, true).ok()).unwrap_or(Stat { links: 0, ..own(0o100600, size, "deleted") });
             s.size = size;
             s
         }
-        Object::Folder { path, .. } => stat_path(&path)?,
+        Object::Folder { path, .. } => stat_path(&path, true)?,
         Object::Terminal => own(0o020620, 0, "dev/tty"),
         Object::Null | Object::Zero | Object::Random => own(0o020666, 0, "dev/null"),
         Object::PipeRead(..) | Object::PipeWrite(..) => own(0o010600, 0, "pipe"),
@@ -1643,13 +1674,16 @@ fn put_stat(address: u64, s: Result<Stat, i64>) -> i64 {
     let mut set = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
     set(0, &1u64.to_le_bytes());
     set(8, &s.inode.to_le_bytes());
-    set(16, &1u64.to_le_bytes());
+    set(16, &(s.links as u64).to_le_bytes());
     set(24, &s.mode.to_le_bytes());
     set(28, &s.uid.to_le_bytes());
     set(32, &s.gid.to_le_bytes());
     set(48, &s.size.to_le_bytes());
     set(56, &4096u64.to_le_bytes());
     set(64, &s.size.div_ceil(512).to_le_bytes());
+    for (i, t) in s.times.iter().enumerate() {
+        set(72 + i * 16, &(*t as u64).to_le_bytes());
+    }
     put(address, &b)
 }
 
@@ -1662,32 +1696,40 @@ fn put_statx(address: u64, s: Result<Stat, i64>) -> i64 {
     let mut set = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
     set(0, &0x7FFu32.to_le_bytes()); // มีข้อมูลพื้นฐานครบ
     set(4, &4096u32.to_le_bytes());
-    set(16, &1u32.to_le_bytes());
+    set(16, &s.links.to_le_bytes());
     set(20, &s.uid.to_le_bytes());
     set(24, &s.gid.to_le_bytes());
     set(28, &(s.mode as u16).to_le_bytes());
     set(32, &s.inode.to_le_bytes());
     set(40, &s.size.to_le_bytes());
     set(48, &s.size.div_ceil(512).to_le_bytes());
+    let [a, m, c] = s.times;
+    for (at, t) in [(64, a), (80, c), (96, c), (112, m)] {
+        set(at, &(t as u64).to_le_bytes());
+    }
     put(address, &b)
 }
 
 // newfstatat/statx: ชื่อว่าง + AT_EMPTY_PATH = ถามที่ fd เลย
 fn stat_at(folder: u64, name: u64, flags: u64) -> Result<Stat, i64> {
     if flags & 0x1000 != 0 && text_at(name).is_ok_and(|t| t.is_empty()) {
-        return if folder as i32 == AT_FDCWD { stat_path(&state(|s| s.cwd.clone())) } else { stat_fd(folder as u32 as u64) };
+        return if folder as i32 == AT_FDCWD { stat_path(&state(|s| s.cwd.clone()), true) } else { stat_fd(folder as u32 as u64) };
     }
-    stat_path(&path_at(folder, name)?)
+    stat_path(&path_at(folder, name)?, flags & 0x100 == 0) // AT_SYMLINK_NOFOLLOW
 }
 
 fn list_folder(fd: u64, address: u64, room: u64) -> i64 {
     let Some(Object::Folder { path, at }) = object(fd) else { return -ENOTDIR };
-    let mut names: Vec<(String, u8)> = alloc::vec![(String::from("."), 4), (String::from(".."), 4)];
-    names.extend(special_folder(&path).unwrap_or(&[]).iter().map(|n| (String::from(*n), if path == "dev" { 2 } else { 8 })));
-    names.extend(FS.lock().list_dir(&path).into_iter().map(|e| (e.name, if e.is_dir { 4 } else { 8 })));
+    let mut list = at.lock();
+    if list.at == 0 {
+        let mut names = alloc::vec![(String::from("."), 4, 0), (String::from(".."), 4, 0)];
+        names.extend(special_folder(&path).unwrap_or(&[]).iter().map(|n| (String::from(*n), if path == "dev" { 2 } else { 8 }, 0)));
+        names.extend(FS.lock().list_dir(&path).into_iter().map(|e| (e.name, if e.link.is_some() { 10 } else if e.is_dir { 4 } else { 8 }, e.id)));
+        list.names = names;
+    }
     let mut out = Vec::new();
-    let mut i = *at.lock();
-    while let Some((name, kind)) = names.get(i) {
+    let mut i = list.at;
+    while let Some((name, kind, id)) = list.names.get(i) {
         let size = (19 + name.len() + 1).div_ceil(8) * 8;
         if out.len() + size > room as usize {
             if out.is_empty() {
@@ -1696,7 +1738,7 @@ fn list_folder(fd: u64, address: u64, room: u64) -> i64 {
             break;
         }
         let start = out.len();
-        out.extend(inode(&fs::join(&path, name)).to_le_bytes());
+        out.extend(if *id == 0 { inode(&fs::join(&path, name)) } else { *id }.to_le_bytes());
         out.extend((i as u64 + 1).to_le_bytes());
         out.extend((size as u16).to_le_bytes());
         out.push(*kind);
@@ -1706,7 +1748,7 @@ fn list_folder(fd: u64, address: u64, room: u64) -> i64 {
     }
     match put(address, &out) {
         0 => {
-            *at.lock() = i;
+            list.at = i;
             out.len() as i64
         }
         e => e,
@@ -1941,9 +1983,9 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
         let f = file.lock();
         let from = (offset as usize).min(f.data.len());
         let n = (f.data.len() - from).min(length as usize);
-        let part = f.data[from..from + n].to_vec();
+        let data = f.data.clone();
         drop(f);
-        with_memory(|m| m.copy_in(start, &part, 0));
+        with_memory(|m| m.copy_in(start, &data[from..from + n], 0));
     }
     start as i64
 }
@@ -2082,7 +2124,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             }
             None => -EBADF,
         },
-        4 | 6 => put_stat(b, path_at(HERE, a).and_then(|p| stat_path(&p))),
+        4 | 6 => put_stat(b, path_at(HERE, a).and_then(|p| stat_path(&p, number == 4))), // stat, lstat
         5 => put_stat(b, stat_fd(a)),
         262 => put_stat(c, stat_at(a, b, d)),
         332 => put_statx(e, stat_at(a, b, c)),
@@ -2133,14 +2175,30 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             0
         }
         25 => -ENOMEM, // mremap: libc จองใหม่แล้วก๊อปเอง
-        28 | 74 | 75 | 162 | 221 | 273 | 280 => {
-            // madvise fsync fdatasync sync fadvise set_robust_list utimensat
-            if matches!(number, 74 | 75) {
-                if let Some(Object::File(file)) = object(a) {
-                    return flush(&file);
+        28 | 221 | 273 => 0, // madvise fadvise set_robust_list
+        // xattr (ข้อมูลเสริมติดไฟล์): เรายังไม่เก็บ ตอบแบบระบบไฟล์ที่ไม่มี โปรแกรมจะข้ามไปเอง
+        194..=196 => 0,
+        188..=193 | 197..=199 => -95, // EOPNOTSUPP
+        74 | 75 | 162 | 306 => {
+            // fsync fdatasync sync syncfs: กลับมาเมื่อลงดิสก์แล้วจริง
+            if let (74 | 75, Some(Object::File(file))) = (number, object(a)) {
+                let e = flush(&file);
+                if e < 0 {
+                    return e;
                 }
             }
+            fs::sync();
             0
+        }
+        280 => set_times(a, b, c, d, 1_000_000_000),
+        261 => set_times(a, b, c, 0, 1_000_000),
+        235 => set_times(HERE, a, b, 0, 1_000_000),
+        132 => {
+            // utime(path, {atime, mtime}) เป็นวินาทีล้วน
+            let times = if b == 0 { None } else { user_slice(b, 16).map(|t| (u64_at(t, 0).unwrap_or(0) as u32, u64_at(t, 8).unwrap_or(0) as u32)) };
+            let now = crate::tls::unix_now() as u32;
+            let (atime, mtime) = times.unwrap_or((now, now));
+            path(HERE, a, &|p| simple(FS.lock().set_times(p, Some(atime), Some(mtime), true)))
         }
         32 => match state(|s| s.fds.get(a as usize).cloned().flatten()) {
             Some(fd) => add_fd(fd.object, fd.flags & !0x80000, 0),
@@ -2215,7 +2273,8 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
                     if !f.writable {
                         return -EINVAL;
                     }
-                    f.data.resize(b as usize, 0);
+                    let Ok(data) = fs::own(&mut f.data) else { return errno(FsError::DiskFull) };
+                    data.resize(b as usize, 0);
                     f.dirty = true;
                     0
                 }
@@ -2239,14 +2298,18 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             Some(_) => -ENOTDIR,
             None => -EBADF,
         },
-        82 => rename(HERE, a, HERE, b),
-        264 | 316 => rename(a, b, c, d),
+        82 => rename(HERE, a, HERE, b, 0),
+        264 => rename(a, b, c, d, 0),
+        316 => rename(a, b, c, d, e),
         83 => path(HERE, a, &|p| make_folder(p, b)),
         258 => path(a, b, &|p| make_folder(p, c)),
         84 => path(HERE, a, &|p| remove(p, true)),
         87 => path(HERE, a, &|p| remove(p, false)),
         263 => path(a, b, &|p| remove(p, c & 0x200 != 0)),
-        86 | 88 | 265 | 266 => -EPERM, // link/symlink: ระบบไฟล์ของเราไม่มี
+        86 => link(HERE, a, HERE, b),
+        265 => link(a, b, c, d),
+        88 => symlink(a, HERE, b),
+        266 => symlink(a, b, c),
         89 => read_link(HERE, a, b, c),
         267 => read_link(a, b, c, d),
         90 => path(HERE, a, &|p| simple(FS.lock().chmod(p, b as u16 & 0o7777))),
@@ -2259,7 +2322,10 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             Some(_) => 0,
             None => -EBADF,
         },
-        92 | 94 => path(HERE, a, &|p| change_owner(p, b, c)),
+        92 => path(HERE, a, &|p| change_owner(p, b, c)),
+        // lchown / AT_SYMLINK_NOFOLLOW: เจ้าของของตัวทางลัดไม่มีผลอะไร ข้ามไป
+        94 | 260 if path_at(if number == 94 { HERE } else { a }, if number == 94 { a } else { b }).is_ok_and(|p| (number == 94 || e & 0x100 != 0) && FS.lock().read_link(&p).is_ok()) => 0,
+        94 => path(HERE, a, &|p| change_owner(p, b, c)),
         260 => path(a, b, &|p| change_owner(p, c, d)),
         95 => state(|s| core::mem::replace(&mut s.umask, a as u16 & 0o777)) as i64,
         96 => {
@@ -2324,7 +2390,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             // statfs: ขนาดดิสก์ (หน่วย 4096)
             let (used, capacity) = crate::storage::info().map_or((0, 64 << 20), |d| (d.used as u64, d.capacity as u64));
             let free = capacity.saturating_sub(used) / PAGE;
-            put(b, &words(&[0x0102_1994, PAGE, capacity / PAGE, free, free, 65536, 60000, 0, 255, PAGE, 0, 0, 0, 0, 0]))
+            put(b, &words(&[0xEF53, PAGE, capacity / PAGE, free, free, 65536, 60000, 0, 255, PAGE, 0, 0, 0, 0, 0]))
         }
         157 => 0,
         158 => match a {
@@ -2374,8 +2440,9 @@ fn change_folder(path: &str) -> i64 {
             return errno(e);
         }
     }
+    let real = fs.real(path, true).into_owned();
     drop(fs);
-    state(|s| s.cwd = String::from(path));
+    state(|s| s.cwd = real);
     0
 }
 
@@ -2394,47 +2461,127 @@ fn remove(path: &str, folder: bool) -> i64 {
         return -ENOENT;
     }
     // แยกบรรทัดไว้ก่อน match: กุญแจที่ขอในวงเล็บของ match จะถูกถือจนจบทั้ง match แล้ว remove_any รอกุญแจเดิมตลอดไป
-    let is_folder = FS.lock().is_dir(path);
+    let is_folder = FS.lock().is_real_dir(path);
     match (is_folder, folder) {
         (true, false) => -EISDIR,
         (false, true) => -ENOTDIR,
-        _ => simple(fs::remove_any(path)),
+        _ => match fs::remove_any(path) {
+            Ok(()) => {
+                renamed(path, "");
+                0
+            }
+            Err(e) => errno(e),
+        },
     }
 }
 
-// rename ของ Unix ทับไฟล์ปลายทางที่มีอยู่ได้ (ของเราไม่ทับ จึงเขียนทับเนื้อหาแล้วลบต้นทาง)
-fn rename(from_folder: u64, from: u64, to_folder: u64, to: u64) -> i64 {
+// ไฟล์ที่โปรแกรมไหนเปิดค้างอยู่ต้องตามชื่อใหม่ไปด้วย (to ว่าง = ถูกลบ) ไม่งั้นตอนปิดจะเขียนกลับไปที่ชื่อเก่า
+fn renamed(from: &str, to: &str) {
+    let open: Vec<Arc<SpinLock<File>>> = STATES.lock().iter().flat_map(|s| s.fds.iter().flatten()).filter_map(|f| if let Object::File(file) = &f.object { Some(file.clone()) } else { None }).collect();
+    for file in open {
+        let mut f = file.lock();
+        if f.path == from {
+            f.path = String::from(to);
+        }
+    }
+}
+
+// rename ของ Unix ทับไฟล์ปลายทางที่มีอยู่ได้ในจังหวะเดียว flags 1 = ห้ามทับ (renameat2)
+fn rename(from_folder: u64, from: u64, to_folder: u64, to: u64, flags: u64) -> i64 {
     let (from, to) = match (path_at(from_folder, from), path_at(to_folder, to)) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return e,
     };
-    if from == to {
-        return if FS.lock().exists(&from) { 0 } else { -ENOENT };
+    if flags & !1 != 0 {
+        return -EINVAL; // สลับสองชื่อ: ยังไม่มี
     }
-    let replace = {
-        let fs = FS.lock();
-        fs.exists(&to) && !fs.is_dir(&to) && fs.exists(&from) && !fs.is_dir(&from)
+    if flags & 1 != 0 && FS.lock().exists(&to) {
+        return -EEXIST;
+    }
+    let result = if fs::is_mounted(&from) || fs::is_mounted(&to) {
+        // FAT เปลี่ยนชื่อทับไม่ได้: ลบของเดิมก่อน
+        if !fs::cross_disk(&from, &to) && from != to && FS.lock().exists(&to) && !FS.lock().is_dir(&to) {
+            let _ = fs::remove_any(&to);
+        }
+        fs::rename_any(&from, &to)
+    } else {
+        FS.lock().replace(&from, &to)
     };
-    if replace {
-        return match fs::read_any(&from).and_then(|data| fs::write_any(&to, &data)) {
-            Ok(()) => simple(fs::remove_any(&from)),
-            Err(e) => errno(e),
-        };
+    if result.is_ok() && from != to {
+        renamed(&to, "");
+        renamed(&from, &to);
     }
-    simple(fs::rename_any(&from, &to))
+    simple(result)
 }
 
 fn read_link(folder: u64, name: u64, out: u64, room: u64) -> i64 {
-    match path_at(folder, name) {
-        Ok(p) if p == "proc/self/exe" => {
-            let text = state(|s| format!("/{}", s.exe));
-            let n = text.len().min(room as usize);
-            if put(out, &text.as_bytes()[..n]) < 0 { -EFAULT } else { n as i64 }
-        }
-        Ok(p) if p.is_empty() || FS.lock().exists(&p) => -EINVAL, // มีอยู่ แต่ไม่ใช่ลิงก์
-        Ok(_) => -ENOENT,
-        Err(e) => e,
+    let text = match path_at(folder, name) {
+        Ok(p) if p == "proc/self/exe" => state(|s| format!("/{}", s.exe)),
+        Ok(p) => match FS.lock().read_link(&p) {
+            Ok(target) => target,
+            Err(FsError::InvalidName) => return -EINVAL, // มีอยู่ แต่ไม่ใช่ลิงก์
+            Err(e) => return errno(e),
+        },
+        Err(e) => return e,
+    };
+    let n = text.len().min(room as usize);
+    if put(out, &text.as_bytes()[..n]) < 0 { -EFAULT } else { n as i64 }
+}
+
+fn link(from_folder: u64, from: u64, to_folder: u64, to: u64) -> i64 {
+    match (path_at(from_folder, from), path_at(to_folder, to)) {
+        (Ok(from), Ok(to)) => match FS.lock().link(&from, &to) {
+            Err(FsError::IsFolder) => -EPERM,
+            result => simple(result),
+        },
+        (Err(e), _) | (_, Err(e)) => e,
     }
+}
+
+fn symlink(target: u64, folder: u64, name: u64) -> i64 {
+    match (text_at(target), path_at(folder, name)) {
+        (Ok(target), Ok(name)) => simple(FS.lock().symlink(&target, &name)),
+        (Err(e), _) | (_, Err(e)) => e,
+    }
+}
+
+// utimensat/utimes: times = {atime (วินาที, เศษ), mtime} หรือ 0 = ตอนนี้ทั้งคู่ เศษพิเศษ: NOW, OMIT (ไม่เปลี่ยน)
+fn set_times(folder: u64, name: u64, times: u64, flags: u64, unit: u64) -> i64 {
+    let now = crate::tls::unix_now() as u32;
+    let mut set = [Some(now); 2];
+    if times != 0 {
+        let Some(raw) = user_slice(times, 32) else { return -EFAULT };
+        for (i, slot) in set.iter_mut().enumerate() {
+            let (seconds, part) = (u64_at(raw, i * 16).unwrap_or(0), u64_at(raw, i * 16 + 8).unwrap_or(0));
+            *slot = match part {
+                0x3FFF_FFFF if unit == 1_000_000_000 => Some(now),
+                0x3FFF_FFFE if unit == 1_000_000_000 => None,
+                _ => Some(seconds as u32),
+            };
+        }
+    }
+    let path = if name == 0 {
+        // futimens: ที่ fd
+        match object(folder) {
+            Some(Object::File(file)) => {
+                flush(&file); // เขียนเนื้อที่ค้างก่อน ไม่งั้นตอนปิดไฟล์เวลาจะกลายเป็นตอนนั้น
+                let path = file.lock().path.clone();
+                path
+            }
+            Some(Object::Folder { path, .. }) => path,
+            Some(_) => return 0,
+            None => return -EBADF,
+        }
+    } else {
+        match path_at(folder, name) {
+            Ok(p) => p,
+            Err(e) => return e,
+        }
+    };
+    if path.is_empty() && name == 0 || special(&path).is_some() || fs::is_mounted(&path) {
+        return 0;
+    }
+    simple(FS.lock().set_times(&path, set[0], set[1], flags & 0x100 == 0))
 }
 
 fn change_owner(path: &str, uid: u64, gid: u64) -> i64 {

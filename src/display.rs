@@ -63,7 +63,7 @@ pub fn choose(width: usize, height: usize) {
 // ตอนล็อกอิน: ใช้ขนาดที่คนนี้เลือกไว้ ไม่เคยเลือก = ขนาดแนะนำ
 pub fn load() {
     let path = crate::fs::join(&crate::users::home(), "display.cfg");
-    let text = crate::fs::FS.lock().read(&path).map(|d| alloc::string::String::from_utf8_lossy(d).into_owned()).unwrap_or_default();
+    let text = crate::fs::FS.lock().read(&path).map(|d| alloc::string::String::from_utf8_lossy(&d).into_owned()).unwrap_or_default();
     let saved = text.trim().split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
     request(saved.unwrap_or(RECOMMENDED));
 }

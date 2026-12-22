@@ -345,8 +345,8 @@ pub fn set_dns(dns: Option<Ip>) {
 }
 
 fn load_dns_setting() -> Option<Ip> {
-    let fs = crate::fs::FS.lock();
-    let text = core::str::from_utf8(fs.read(SETTINGS_FILE).ok()?).ok()?;
+    let data = crate::fs::FS.lock().read(SETTINGS_FILE).ok()?;
+    let text = core::str::from_utf8(&data).ok()?;
     text.lines().find_map(|line| line.strip_prefix("dns=")).and_then(|v| Ip::parse(v.trim()))
 }
 

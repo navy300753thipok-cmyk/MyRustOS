@@ -44,6 +44,25 @@ impl DateTime {
     }
 }
 
+// วินาทีนับจาก 1 ม.ค. 1970 → วันเวลา (วันที่แก้ไฟล์ใน ls -l) สูตร "civil from days": เลื่อนให้ปีเริ่มเดือนมีนาคม
+pub fn from_unix(seconds: u64) -> DateTime {
+    let (days, rest) = ((seconds / 86400) as i64 + 719468, (seconds % 86400) as u32);
+    let era = days / 146097;
+    let doe = days % 146097; // วันที่เท่าไรในรอบ 400 ปี
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let m = (5 * doy + 2) / 153;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    DateTime {
+        year: (yoe + era * 400 + (month <= 2) as i64) as u16,
+        month: month as u8,
+        day: (doy - (153 * m + 2) / 5 + 1) as u8,
+        hour: (rest / 3600) as u8,
+        minute: (rest / 60 % 60) as u8,
+        second: (rest % 60) as u8,
+    }
+}
+
 fn read_register(register: u8) -> u8 {
     outb(0x70, register);
     inb(0x71)

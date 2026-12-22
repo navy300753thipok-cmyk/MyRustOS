@@ -291,7 +291,7 @@ const SETTINGS_FILE: &str = "sound.cfg";
 // ความดังเป็นของแต่ละคน จำในบ้านของเขา
 pub fn load_settings() {
     let path = crate::fs::join(&crate::users::home(), SETTINGS_FILE);
-    let text = crate::fs::FS.lock().read(&path).map(|d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default();
+    let text = crate::fs::FS.lock().read(&path).map(|d| String::from_utf8_lossy(&d).into_owned()).unwrap_or_default();
     let value = |name: &str| text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| *k == name).and_then(|(_, v)| v.trim().parse::<u8>().ok());
     set_volume(value("volume").unwrap_or(60));
     set_muted(value("muted") == Some(1));

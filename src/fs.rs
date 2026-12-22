@@ -1,44 +1,36 @@
-// fs.rs — ระบบไฟล์ใน RAM แบบง่ายที่สุด (ไฟล์หายเมื่อปิดเครื่อง)
+// fs.rs — ระบบไฟล์: ต้นไม้ของโฟลเดอร์และไฟล์ แบบเดียวกับ Linux
 //
 // แนวคิด OS:
-// - ระบบไฟล์ = วิธีจัดเก็บ "ชื่อ → ข้อมูล" ของ OS แบบ Unix ทุกอย่างเริ่มจากตรงนี้ (ls, cat, echo > file)
-// - โฟลเดอร์: ไฟล์ทุกไฟล์เก็บด้วย "path เต็ม" เช่น "docs/notes.txt" (ไม่มี / นำหน้า, "" = โฟลเดอร์ราก)
-//   และจดรายชื่อโฟลเดอร์ไว้แยก (โฟลเดอร์ว่างจะได้ยังอยู่) ระบบไฟล์จริง (ext4, NTFS) ใช้ต้นไม้ของ inode
-//   แต่แบบนี้ง่ายกว่าและพอสำหรับไฟล์ไม่กี่พันไฟล์
-// - ตอนบันทึกลงดิสก์ โฟลเดอร์เป็นรายการที่ชื่อลงท้ายด้วย / (ข้อมูลว่าง) ดิสก์รุ่นเก่าที่ไม่มีโฟลเดอร์จึงอ่านได้เหมือนเดิม
-// - ตอนนี้มี heap แล้ว: จำนวนไฟล์และขนาดไฟล์ไม่ตายตัว ใช้ได้จน RAM หมด
-//   (ชื่อยังจำกัด 24 ตัว เพื่อให้ตารางในแอป Files กับ ls -l ไม่ล้น)
-// - ไฟล์ทำงานใน RAM เหมือนเดิม (เร็ว) แต่ถ้ามีดิสก์ ทุกครั้งที่ไฟล์เปลี่ยนจะจด dirty ไว้
-//   แล้ว main loop เรียก sync() บันทึกทั้งหมดลงดิสก์ (ดู storage.rs)
-
-// - เจ้าของและสิทธิ์ (แบบ Unix): ทุกไฟล์/โฟลเดอร์มี Meta = uid, gid, mode
-//   mode คือบิต 9 ตัว rwxrwxrwx (เจ้าของ / กลุ่ม / คนอื่น) เขียนเป็นเลขฐานแปดเช่น 644 = rw-r--r--
+// - ของทุกชิ้น (ไฟล์ โฟลเดอร์ ทางลัด) คือ "inode": เจ้าของ สิทธิ์ เวลา และเนื้อหา แต่ไม่มีชื่อ
+//   ชื่ออยู่ในโฟลเดอร์ ซึ่งเป็นแค่ตาราง (ชื่อ → inode) สองชื่อชี้ inode เดียวกันได้ (hard link)
+// - บนดิสก์เป็น ext4 ของ Linux (ext4.rs + storage.rs) ใน RAM เก็บโครงสร้างทั้งหมดไว้ (เล็ก: ไม่กี่ร้อยไบต์ต่อไฟล์)
+//   ls, stat, ค้นหา จึงไม่ต้องรอดิสก์เลย ส่วนเนื้อไฟล์อ่านเข้า RAM เมื่อมีคนเปิด (page cache ของ Linux)
+//   ใช้นาน ๆ RAM ไม่พอก็ทิ้งไฟล์ที่ไม่ได้ใช้นานที่สุดออกจาก RAM ก่อน บนดิสก์ยังมีอยู่
+// - เขียนไฟล์ = แก้ใน RAM แล้วกลับทันที งาน disksync เก็บสิ่งที่เปลี่ยนไปลงดิสก์ทุก 0.2 วินาที (write-back)
+//   ลงเฉพาะส่วนที่เปลี่ยน: ไฟล์ 100 MB ที่แก้ตัวเดียว เขียนจริงแค่ 64 KB
+//
+// - เจ้าของและสิทธิ์ (แบบ Unix): mode คือบิต 9 ตัว rwxrwxrwx (เจ้าของ / กลุ่ม / คนอื่น) เขียนเป็นเลขฐานแปดเช่น 644 = rw-r--r--
 //   ทุกฟังก์ชันสาธารณะของ RamFs ตรวจสิทธิ์จาก Cred ของงานที่เรียก (tasks::cred) ผู้เรียกไม่ต้องตรวจเอง
 //   สร้าง/ลบ/เปลี่ยนชื่อ = แก้ "โฟลเดอร์แม่" จึงต้องเขียนโฟลเดอร์แม่ได้ ไม่เกี่ยวกับสิทธิ์ของตัวไฟล์เอง
-// - บนดิสก์ สิทธิ์เก็บเป็นไฟล์ซ่อนเพิ่มหนึ่งไฟล์ (PERMS_ENTRY) ในรูปแบบเดิม: OS รุ่นเก่ายังอ่านดิสก์นี้ได้
+// - path ในเคอร์เนลเป็น path เต็มไม่มี / นำหน้า เช่น "docs/notes.txt" ("" = ราก)
 
+use crate::ext4::{self, Attr, Extent, Volume};
 use crate::spin::SpinLock;
+use crate::storage::Part;
 use crate::users::Cred;
 // alloc = ส่วนของไลบรารี Rust ที่ต้องใช้ heap (ไม่อยู่ใน core) ใช้ได้เพราะเรามี #[global_allocator] แล้ว
-use alloc::collections::BTreeMap;
+use alloc::borrow::Cow;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-pub const MAX_NAME: usize = 100; // ชื่อแต่ละท่อน (ไฟล์หรือโฟลเดอร์)
-pub const MAX_PATH: usize = 240; // path เต็ม (บนดิสก์เก็บความยาวชื่อใน 1 ไบต์ ต้องไม่เกิน 255)
-
-struct File {
-    name: String,  // ข้อความที่ยาวได้ไม่จำกัด (เก็บบน heap)
-    data: Arc<Vec<u8>>, // Arc = หลายที่ถือข้อมูลก้อนเดียวกันได้โดยไม่ก๊อป (ตอนบันทึกลงดิสก์) แก้เมื่อไรค่อยแยกสำเนา
-    meta: Meta,
-}
-
-struct Dir {
-    path: String,
-    meta: Meta,
-}
+pub const MAX_NAME: usize = 255; // ชื่อแต่ละท่อน (เท่า Linux)
+pub const MAX_PATH: usize = 1024; // path เต็ม
+pub const SMALL: usize = 64 * 1024; // ไฟล์ไม่เกินนี้เขียนใหม่ทั้งไฟล์ ใหญ่กว่านี้เขียนเฉพาะช่วงที่เปลี่ยน
 
 // เจ้าของและสิทธิ์
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,6 +90,8 @@ pub enum FsError {
     TooBig,
     Stopped,  // ผู้ใช้สั่งหยุดกลางคัน
     Denied,    // ไม่มีสิทธิ์
+    Loop,      // ทางลัดชี้วนกันเอง หรือปลายทางไม่ใช่ไฟล์
+    Special,   // device ฯลฯ ของ Linux
     CrossDisk, // ย้ายข้ามดิสก์ด้วยการเปลี่ยนชื่อไม่ได้
 }
 
@@ -106,7 +100,7 @@ impl fmt::Display for FsError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let text = match self {
             FsError::NotFound => "No such file",
-            FsError::InvalidName => "Invalid name (1-100 bytes, no / or >)",
+            FsError::InvalidName => "Invalid name (1-255 bytes, no /)",
             FsError::Exists => "That name is already used",
             FsError::NoFolder => "No such folder",
             FsError::IsFolder => "Is a folder",
@@ -118,46 +112,11 @@ impl fmt::Display for FsError {
             FsError::TooBig => "File is too big",
             FsError::Stopped => "Stopped",
             FsError::Denied => "Permission denied",
+            FsError::Loop => "Too many links in a circle",
+            FsError::Special => "Not a normal file",
             FsError::CrossDisk => "Can't rename across disks (copy it instead)",
         };
         f.write_str(text)
-    }
-}
-
-pub type Part = Arc<Vec<u8>>;
-
-pub struct RamFs {
-    files: Vec<File>,
-    dirs: Vec<Dir>, // ทุกโฟลเดอร์ด้วย path เต็ม (ไม่รวมราก)
-    root: Meta,     // ราก: เป็นของ root คนอื่นเพิ่มของที่นี่ไม่ได้
-    dirty: bool, // มีการเปลี่ยนแปลงที่ยังไม่ได้บันทึกลงดิสก์
-    // เลขรุ่น: เพิ่มทุกครั้งที่ไฟล์เปลี่ยน (desktop ดูเลขนี้ว่าต้องวาดไอคอนใหม่ไหม ไม่ต้องเทียบรายชื่อทุกรอบ)
-    version: u64,
-}
-
-// Vec::new() ไม่ได้ขอหน่วยความจำทันที (ขอตอนใส่ของชิ้นแรก) จึงใช้สร้าง static ได้ก่อนเปิด heap
-pub static FS: SpinLock<RamFs> = SpinLock::new(RamFs { files: Vec::new(), dirs: Vec::new(), root: Meta::DIR, dirty: false, version: 0 });
-
-// บันทึกลงดิสก์ถ้ามีอะไรเปลี่ยน (main loop เรียกทุกรอบ ถ้าไม่มีอะไรเปลี่ยนก็จบทันที)
-// ทำทีละคน: ใครเรียกระหว่างที่อีกงานกำลังบันทึก จะได้กลับมาเมื่อของทั้งหมดลงดิสก์แล้วจริง ๆ (power.rs อาศัยข้อนี้)
-static SAVING: SpinLock<()> = SpinLock::new(());
-
-pub fn sync() {
-    let _saving = SAVING.lock();
-    let data = {
-        let mut fs = FS.lock();
-        if !fs.dirty {
-            return;
-        }
-        fs.dirty = false;
-        fs.to_parts()
-    }; // ปลดล็อก FS ก่อนเขียนดิสก์ (เขียนดิสก์ช้า ไม่ควรถือล็อกนาน)
-    let bytes: usize = data.iter().map(|p| p.len()).sum();
-    let start = crate::pic::ticks();
-    match crate::storage::save(&data) {
-        Ok(()) => serial_println!("disk: saved {} bytes in {} ms", bytes, (crate::pic::ticks() - start) * 1000 / crate::pic::TIMER_HZ),
-        Err(crate::ata::DiskError::NoDisk) => {} // ไม่มีดิสก์: อยู่ใน RAM อย่างเดียว
-        Err(e) => serial_println!("disk: save failed: {}", e.message()),
     }
 }
 
@@ -218,7 +177,6 @@ pub fn is_hidden(name: &str) -> bool {
 pub const TRASH: &str = ".trash";
 const ORIGINS: &str = ".origins";
 const RESERVE: usize = 16 * 1024 * 1024; // RAM ที่กันไว้ให้เคอร์เนล
-const PERMS_ENTRY: &str = ".perms"; // มีเฉพาะบนดิสก์ บรรทัดละ "mode uid gid path" ไม่เคยโผล่เป็นไฟล์
 
 pub fn in_trash(path: &str) -> bool {
     path.split('/').any(|part| part == TRASH)
@@ -245,12 +203,18 @@ pub struct Entry {
     pub is_dir: bool,
     pub size: usize, // ไฟล์ = ขนาด, โฟลเดอร์ = จำนวนของข้างใน
     pub meta: Meta,
+    pub atime: u32, // เวลาเป็นวินาทีนับจาก 1970 (0 = ไม่รู้)
+    pub mtime: u32, // แก้เนื้อหาล่าสุด
+    pub ctime: u32, // แก้ข้อมูลของไฟล์ (สิทธิ์ ชื่อ) ล่าสุด
+    pub id: u64,    // เลขประจำตัว (inode) 0 = ไม่มี (ดิสก์ FAT)
+    pub links: u32, // มีกี่ชื่อชี้มา
+    pub link: Option<String>, // เป็นทางลัดไปที่ไหน (is_dir และ size เป็นของปลายทาง)
 }
 
 impl Entry {
     // ของบนดิสก์ FAT: ระบบไฟล์นี้ไม่มีที่เก็บเจ้าของ แสดงเป็นของ root ที่ทุกคนอ่านได้
     pub fn on_fat(name: String, is_dir: bool, size: usize) -> Entry {
-        Entry { name, is_dir, size, meta: if is_dir { Meta::DIR } else { Meta::FILE } }
+        Entry { name, is_dir, size, meta: if is_dir { Meta::DIR } else { Meta::FILE }, atime: 0, mtime: 0, ctime: 0, id: 0, links: 1, link: None }
     }
 }
 
@@ -258,169 +222,489 @@ fn cred() -> Cred {
     crate::tasks::cred()
 }
 
+pub type Data = Arc<Vec<u8>>;
+type Id = u64; // เลขประจำตัวใน RAM: ของที่โหลดมาจากดิสก์ใช้เลข inode ของมันเอง ของใหม่นับต่อจาก 2^32
+const TOP: Id = crate::ext4::ROOT as Id;
+
+// หนึ่งชิ้นในระบบไฟล์ (inode) ไม่มีชื่อของตัวเอง: ชื่ออยู่ในโฟลเดอร์ที่ชี้มา
+struct Node {
+    ino: u32, // เลขบนดิสก์ (0 = ยังไม่เคยบันทึก)
+    meta: Meta,
+    names: u32, // มีกี่ชื่อชี้มา (hard link) เหลือ 0 = ลบจริง
+    atime: u32,
+    mtime: u32, // เนื้อหาเปลี่ยนล่าสุด (วินาทีนับจาก 1970)
+    ctime: u32, // ข้อมูลใน inode เปลี่ยนล่าสุด
+    body: Body,
+}
+
+enum Body {
+    File(Content),
+    Dir(BTreeMap<String, Id>), // เรียงตามชื่อให้เอง และหาเร็วแม้มีหลายพันชื่อ
+    Link(String),              // symlink: ข้อความที่เป็น path ปลายทาง
+    Other(u16),                // device, pipe ฯลฯ บนดิสก์ที่ Linux เขียน: เห็นชื่อได้ เปิดไม่ได้
+}
+
+struct Content {
+    size: usize,
+    // เนื้อไฟล์ใน RAM (None = อยู่บนดิสก์อย่างเดียว) RefCell = เติมได้แม้ถือแค่ &self ตอนมีคนอ่านครั้งแรก
+    data: RefCell<Option<Data>>,
+    base: Option<Data>, // ไฟล์ที่แก้แล้วยังไม่บันทึก: เนื้อแบบที่อยู่บนดิสก์ตอนนี้ (เทียบกันจะรู้ว่าต้องเขียนตรงไหน)
+    extents: Arc<Vec<Extent>>,
+    dirty: bool, // เนื้อใน RAM ใหม่กว่าบนดิสก์: ห้ามทิ้ง
+    used: Cell<u64>, // ใช้ล่าสุดเมื่อไร (ไว้เลือกว่าจะทิ้งไฟล์ไหนจาก RAM ก่อน)
+}
+
+impl Content {
+    fn new(data: Data) -> Content {
+        Content { size: data.len(), data: RefCell::new(Some(data)), base: None, extents: Arc::new(Vec::new()), dirty: true, used: Cell::new(0) }
+    }
+}
+
+pub struct RamFs {
+    nodes: BTreeMap<Id, Node>,
+    next: Id,
+    links: usize, // มี symlink กี่อัน (0 = ไม่ต้องเสียเวลาหาลิงก์ใน path)
+    // สิ่งที่ยังไม่ได้บันทึกลงดิสก์
+    dirty: BTreeSet<Id>,
+    names: BTreeSet<(Id, String)>, // ชื่อนี้ในโฟลเดอร์นี้เปลี่ยน (เพิ่ม ลบ หรือชี้ไปที่อื่น)
+    dead: Vec<u32>,                // inode บนดิสก์ที่ลบแล้ว
+    pending: u64,                  // ไบต์ที่รอเขียน
+    saving: u64,                   // ไบต์ที่กำลังเขียนอยู่ตอนนี้
+    loaded: Cell<bool>,            // มีไฟล์ถูกอ่านเข้า RAM ตั้งแต่ตรวจครั้งก่อน
+    clock: Cell<u64>,
+    // เลขรุ่น: เพิ่มทุกครั้งที่ไฟล์เปลี่ยน (desktop ดูเลขนี้ว่าต้องวาดไอคอนใหม่ไหม ไม่ต้องเทียบรายชื่อทุกรอบ)
+    version: u64,
+}
+
+pub static FS: SpinLock<RamFs> = SpinLock::new(RamFs::empty());
+
+// ---------- บันทึกลงดิสก์ ----------
+
+// ของที่เปลี่ยนหนึ่งชุด: ถ่ายจาก RAM ตอนถือกุญแจ FS (สั้นมาก) แล้ว storage.rs เขียนลงดิสก์โดยไม่ถือกุญแจ
+pub struct Changes {
+    pub nodes: Vec<Change>,
+    pub names: Vec<Name>,
+    pub dead: Vec<u32>,
+    pub inos: BTreeMap<u64, u32>, // เลขใน RAM → เลขบนดิสก์ ของทุกตัวที่ถูกอ้างถึง
+    bytes: u64,
+}
+
+pub struct Change {
+    pub id: u64,
+    pub ino: u32,
+    pub attr: Attr,
+    pub work: Work,
+}
+
+pub enum Work {
+    Attr, // เปลี่ยนแค่เจ้าของ สิทธิ์ เวลา
+    Dir,
+    Link(String),
+    File { data: Data, base: Option<Data>, extents: Arc<Vec<Extent>> },
+}
+
+pub struct Name {
+    pub dir: u64,
+    pub name: String,
+    pub child: Option<(u64, u16)>, // (ใคร, ชนิด) None = ชื่อนี้ถูกลบ
+}
+
+// ทำทีละคน: ใครเรียกระหว่างที่อีกงานกำลังบันทึก จะได้กลับมาเมื่อของทั้งหมดลงดิสก์แล้วจริง ๆ (power.rs อาศัยข้อนี้)
+static SAVING: SpinLock<()> = SpinLock::new(());
+static RETRY: AtomicU64 = AtomicU64::new(0); // บันทึกไม่สำเร็จ: ลองใหม่เมื่อถึงเวลานี้
+
+// บันทึกเฉพาะสิ่งที่เปลี่ยน (งาน disksync เรียกทุก 0.2 วินาที ไม่มีอะไรเปลี่ยนก็จบทันที)
+pub fn sync() {
+    if crate::pic::ticks() >= RETRY.load(Ordering::Relaxed) {
+        save();
+    }
+}
+
+fn save() -> bool {
+    let _saving = SAVING.lock();
+    let changes = FS.lock().snapshot();
+    let mut good = true;
+    if let Some(mut changes) = changes {
+        let start = crate::pic::ticks();
+        let result = crate::storage::save(&mut changes); // ช้า: ไม่ถือกุญแจ FS จึงไม่มีใครต้องรอ
+        good = result.is_ok();
+        let mut fs = FS.lock();
+        match result {
+            Ok((written, extents)) => {
+                serial_println!("disk: saved {} files, {} names, {} KB in {} ms", changes.nodes.len(), changes.names.len(), written / 1024, (crate::pic::ticks() - start) * 1000 / crate::pic::TIMER_HZ);
+                fs.saved(changes, extents);
+            }
+            Err(e) => {
+                serial_println!("disk: save failed: {:?}, trying again soon", e);
+                fs.not_saved(changes);
+                RETRY.store(crate::pic::ticks() + 5 * crate::pic::TIMER_HZ, Ordering::Relaxed);
+            }
+        }
+    }
+    FS.lock().trim();
+    good
+}
+
+// ก่อนปิดเครื่อง: บันทึกให้หมด แล้วจดบนดิสก์ว่าปิดเรียบร้อย คืน false = ยังมีของที่บันทึกไม่ได้
+pub fn close() -> bool {
+    let good = save();
+    let _saving = SAVING.lock();
+    good && crate::storage::close()
+}
+
 impl RamFs {
-    // แปลงไฟล์ทั้งหมดเป็นไบต์ก้อนเดียว: [จำนวนไฟล์ 4 ไบต์] แล้วต่อด้วยแต่ละไฟล์
-    // [ความยาวชื่อ 1 ไบต์][ชื่อ][ความยาวข้อมูล 4 ไบต์][ข้อมูล]
-    // ได้เป็นท่อน ๆ ต่อกัน: ข้อมูลไฟล์เป็นแค่ตัวชี้ (Arc) จึงเร็วและแทบไม่ใช้ RAM เพิ่ม ไม่ว่าไฟล์รวมกันจะใหญ่แค่ไหน
-    pub fn to_parts(&self) -> Vec<Part> {
-        let mut parts = Vec::with_capacity(self.files.len() * 2 + 2);
-        let mut out = Vec::new();
-        out.extend_from_slice(&((self.files.len() + self.dirs.len() + 1) as u32).to_le_bytes());
-        // โฟลเดอร์ก่อน (ชื่อลงท้าย / ไม่มีข้อมูล) ตอนอ่านกลับจะได้สร้างโฟลเดอร์แม่ก่อนไฟล์ข้างใน
-        for d in &self.dirs {
-            out.push(d.path.len() as u8 + 1);
-            out.extend_from_slice(d.path.as_bytes());
-            out.push(b'/');
-            out.extend_from_slice(&0u32.to_le_bytes());
+    const fn empty() -> RamFs {
+        RamFs {
+            nodes: BTreeMap::new(),
+            next: 1 << 32,
+            links: 0,
+            dirty: BTreeSet::new(),
+            names: BTreeSet::new(),
+            dead: Vec::new(),
+            pending: 0,
+            saving: 0,
+            loaded: Cell::new(false),
+            clock: Cell::new(0),
+            version: 0,
         }
-        for f in &self.files {
-            out.push(f.name.len() as u8);
-            out.extend_from_slice(f.name.as_bytes());
-            out.extend_from_slice(&(f.data.len() as u32).to_le_bytes());
-            parts.push(Arc::new(core::mem::take(&mut out)));
-            parts.push(f.data.clone());
-        }
-        // สิทธิ์ของทุกอย่าง เป็นข้อความหนึ่งไฟล์ (ราก = ".")
-        let mut perms = String::new();
-        let all = self.dirs.iter().map(|d| (d.path.as_str(), d.meta)).chain(self.files.iter().map(|f| (f.name.as_str(), f.meta)));
-        for (path, m) in core::iter::once((".", self.root)).chain(all) {
-            perms.push_str(&alloc::format!("{:o} {} {} {}\n", m.mode, m.uid, m.gid, path));
-        }
-        out.push(PERMS_ENTRY.len() as u8);
-        out.extend_from_slice(PERMS_ENTRY.as_bytes());
-        out.extend_from_slice(&(perms.len() as u32).to_le_bytes());
-        out.extend_from_slice(perms.as_bytes());
-        parts.push(Arc::new(out));
-        parts
     }
 
-    // อ่านไบต์ก้อนนั้นกลับเป็นไฟล์ คืน false ถ้ารูปแบบไม่ถูกต้อง (ไม่แตะไฟล์เดิม)
-    // take(n) = ขอ n ไบต์ถัดไปจากดิสก์ ข้อมูลไม่พอได้ None
-    pub fn load(&mut self, mut take: impl FnMut(usize) -> Option<Vec<u8>>) -> bool {
-        let mut files: Vec<File> = Vec::new();
-        let mut dirs: Vec<Dir> = Vec::new();
-        let mut perms = Vec::new();
-        // บล็อกที่คืน Option: ใช้ ? ข้างในได้ (ถ้าข้อมูลขาดตรงไหน ทั้งบล็อกได้ None)
-        let parsed = (|| -> Option<()> {
-            let count = u32::from_le_bytes(take(4)?.try_into().ok()?);
-            for _ in 0..count {
-                let name_len = take(1)?[0] as usize;
-                let name = String::from_utf8(take(name_len)?).ok()?;
-                let size = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
-                let data = take(size)?;
-                // strip_suffix = ตัดท้ายถ้าลงท้ายด้วยสิ่งนี้ ได้ Some(ส่วนที่เหลือ) ไม่งั้น None
-                match name.strip_suffix('/') {
-                    Some(dir) => dirs.push(Dir { path: String::from(dir), meta: Meta::DIR }),
-                    None if name == PERMS_ENTRY => perms = data,
-                    None => files.push(File { name, data: Arc::new(data), meta: Meta::FILE }),
+    // เริ่มใหม่ มีแค่ราก (ino = เลขของรากบนดิสก์: ดิสก์ที่เพิ่ง format มีรากอยู่แล้วเสมอ)
+    pub fn reset(&mut self) {
+        let version = self.version + 1;
+        *self = RamFs::empty();
+        self.version = version;
+        let now = now();
+        let root = Node { ino: crate::ext4::ROOT, meta: Meta::DIR, names: 1, atime: now, mtime: now, ctime: now, body: Body::Dir(BTreeMap::new()) };
+        self.nodes.insert(TOP, root);
+        self.dirty.insert(TOP);
+    }
+
+    // อ่านโครงสร้างทั้งหมด (ชื่อ เจ้าของ เวลา ที่อยู่ข้อมูล) จากดิสก์ ตัวเนื้อไฟล์ยังไม่อ่านจนกว่าจะมีคนเปิด
+    pub fn attach(&mut self, v: &mut Volume<Part>) -> Result<(), crate::ext4::Error> {
+        let mut found = BTreeMap::new();
+        v.each_inode(|ino, attr, body| {
+            if ino == crate::ext4::ROOT || ino > 10 {
+                found.insert(ino, (attr, body));
+            }
+        })?;
+        self.reset();
+        self.dirty.clear();
+        let mut todo = Vec::new();
+        let (attr, _) = found.remove(&crate::ext4::ROOT).ok_or(crate::ext4::Error::Damaged("no root folder"))?;
+        self.nodes.insert(TOP, Self::node_of(crate::ext4::ROOT, &attr, Body::Dir(BTreeMap::new())));
+        todo.push(crate::ext4::ROOT);
+        while let Some(dir) = todo.pop() {
+            for (name, ino) in v.list(dir)? {
+                let id = ino as Id;
+                if let Some((attr, seen)) = found.remove(&ino) {
+                    use crate::ext4::Body as Seen;
+                    let body = match (attr.mode & ext4::KIND, seen) {
+                        (ext4::DIR, _) => {
+                            todo.push(ino);
+                            Body::Dir(BTreeMap::new())
+                        }
+                        (ext4::LINK, Seen::Link(target)) => Body::Link(target),
+                        (ext4::LINK, _) => Body::Link(String::from_utf8_lossy(&v.read_file(ino)?).into_owned()),
+                        (ext4::FILE, seen) => {
+                            let extents = match seen {
+                                Seen::Extents(list) => list,
+                                _ => v.extents(ino)?,
+                            };
+                            Body::File(Content { size: attr.size as usize, data: RefCell::new(None), base: None, extents: Arc::new(extents), dirty: false, used: Cell::new(0) })
+                        }
+                        (kind, _) => Body::Other(kind),
+                    };
+                    self.links += matches!(body, Body::Link(_)) as usize;
+                    self.nodes.insert(id, Self::node_of(ino, &attr, body));
+                } else {
+                    // เจอแล้วจากชื่ออื่น = hard link (โฟลเดอร์มีได้ชื่อเดียว) หรือชื่อที่ไม่มีเจ้าของ (ดิสก์เสีย)
+                    match self.nodes.get_mut(&id) {
+                        Some(n) if !matches!(n.body, Body::Dir(_)) => n.names += 1,
+                        _ => {
+                            serial_println!("disk: \"{}\" points to nothing, skipped", name);
+                            continue;
+                        }
+                    }
+                }
+                if let Some(Node { body: Body::Dir(list), .. }) = self.nodes.get_mut(&(dir as Id)) {
+                    list.insert(name, id);
                 }
             }
-            Some(())
-        })();
-        if parsed.is_none() {
-            return false;
         }
-        // ใส่สิทธิ์ตามที่จดไว้ ของที่ไม่มีในรายการ (ดิสก์รุ่นเก่า) เป็นของ root แบบทุกคนอ่านได้
-        let text = String::from_utf8_lossy(&perms);
-        let mut saved: BTreeMap<&str, Meta> = BTreeMap::new();
-        for line in text.lines() {
-            let mut f = line.splitn(4, ' ');
-            if let (Some(mode), Some(uid), Some(gid), Some(path)) = (f.next(), f.next(), f.next(), f.next()) {
-                if let (Ok(mode), Ok(uid), Ok(gid)) = (u16::from_str_radix(mode, 8), uid.parse(), gid.parse()) {
-                    saved.insert(path, Meta { uid, gid, mode: mode & 0o1777 });
-                }
-            }
-        }
-        for d in dirs.iter_mut() {
-            d.meta = saved.get(d.path.as_str()).copied().unwrap_or(d.meta);
-        }
-        for f in files.iter_mut() {
-            f.meta = saved.get(f.name.as_str()).copied().unwrap_or(f.meta);
-        }
-        self.root = saved.get(".").copied().unwrap_or(Meta::DIR);
-        self.files = files;
-        self.dirs = dirs;
-        self.dirty = false;
-        self.version += 1;
-        true
-    }
-
-    // ใส่ไฟล์ตัวอย่าง (ใช้ตอนไม่มีดิสก์ หรือดิสก์ใหม่) ต้องเรียกหลังเปิด heap แล้ว
-    pub fn seed(&mut self) {
-        let _ = self.mkdir("docs");
-        let _ = self.write("docs/folders.txt", b"Folders work like on Unix:\n  cd docs, cd .., mkdir NAME, mv FILE FOLDER\n", false);
-        let _ = self.write(
-            "readme.txt",
-            b"Welcome to My Rust OS!\n\
-              Files are saved on the disk (disk.img), so they stay after a restart.\n\
-              Try: ls -l, cat todo.txt, echo hello > note.txt, edit note.txt, df\n",
-            false,
-        );
-        let _ = self.write(
-            "todo.txt",
-            b"Ideas for this OS:\n- user programs in their own memory space\n- folders\n\
-              - networking\n- sound\n",
-            false,
-        );
-    }
-
-    // ชื่อที่ใช้ได้: 1-100 ไบต์ ห้ามมี / หรือ > ช่องว่างมีได้แค่กลางชื่อ (แพ็กเกจของ Python บางตัวมี)
-    fn check_name(name: &str) -> Result<(), FsError> {
-        let bad = name.is_empty()
-            || name == "."
-            || name == ".."
-            || name.len() > MAX_NAME
-            || name.chars().any(|c| c == '/' || c == '>' || c.is_whitespace() && c != ' ' || c.is_control())
-            || name.starts_with(' ')
-            || name.ends_with(' ');
-        if bad { Err(FsError::InvalidName) } else { Ok(()) }
-    }
-
-    // path ใช้ได้ไหม: ทุกท่อนผ่านกติกาชื่อ, ไม่ยาวเกิน, และโฟลเดอร์แม่ต้องมีอยู่
-    fn check_path(&self, path: &str) -> Result<(), FsError> {
-        if path.is_empty() || path.len() > MAX_PATH {
-            return Err(FsError::InvalidName);
-        }
-        for part in path.split('/') {
-            Self::check_name(part)?;
-        }
-        if !self.has_dir(parent(path)) {
-            return Err(FsError::NoFolder);
+        // inode ที่ไม่มีชื่อไหนชี้ถึง: ไฟดับระหว่างบันทึกก้อนใหญ่ คืนที่ให้ดิสก์
+        if !v.is_read_only() && !found.is_empty() {
+            serial_println!("disk: {} files without a name, their space is free again", found.len());
+            self.dead.extend(found.keys());
         }
         Ok(())
     }
 
-    // ---------- สิทธิ์ ----------
+    fn node_of(ino: u32, a: &Attr, body: Body) -> Node {
+        Node { ino, meta: Meta { uid: a.uid, gid: a.gid, mode: a.mode & 0o7777 }, names: 1, atime: a.atime, mtime: a.mtime, ctime: a.ctime, body }
+    }
 
-    // มีโฟลเดอร์นี้ไหม โดยไม่ดูสิทธิ์ (ใช้ภายในเท่านั้น)
+    // ถ่ายสิ่งที่เปลี่ยนตั้งแต่ครั้งก่อน เนื้อไฟล์เป็นแค่ตัวชี้ (Arc) จึงเร็วไม่ว่าไฟล์จะใหญ่แค่ไหน
+    fn snapshot(&mut self) -> Option<Changes> {
+        if !crate::storage::ready() {
+            // ไม่มีดิสก์: ไม่ต้องจำว่าอะไรเปลี่ยน (เนื้อไฟล์ยัง dirty อยู่ จึงไม่ถูกทิ้งจาก RAM)
+            self.dirty.clear();
+            self.names.clear();
+            self.dead.clear();
+            self.pending = 0;
+            return None;
+        }
+        if self.dirty.is_empty() && self.names.is_empty() && self.dead.is_empty() {
+            return None;
+        }
+        let mut out = Changes { nodes: Vec::new(), names: Vec::new(), dead: core::mem::take(&mut self.dead), inos: BTreeMap::new(), bytes: core::mem::take(&mut self.pending) };
+        self.saving = out.bytes;
+        for id in core::mem::take(&mut self.dirty) {
+            let Some(n) = self.nodes.get(&id) else { continue };
+            let (kind, size, links) = match &n.body {
+                Body::File(c) => (ext4::FILE, c.size, n.names),
+                Body::Link(target) => (ext4::LINK, target.len(), n.names),
+                // โฟลเดอร์มีชื่อชี้มา 2 + จำนวนโฟลเดอร์ย่อย (ตัวมันเอง ".", และ ".." ของลูกทุกตัว)
+                Body::Dir(list) => (ext4::DIR, 0, 2 + list.values().filter(|c| self.is_folder(**c)).count() as u32),
+                Body::Other(kind) => (*kind, 0, n.names),
+            };
+            let attr = Attr { mode: kind | n.meta.mode, uid: n.meta.uid, gid: n.meta.gid, size: size as u64, links: links.min(65000) as u16, atime: n.atime, mtime: n.mtime, ctime: n.ctime };
+            let work = match &n.body {
+                Body::File(c) if c.dirty => match c.data.borrow().as_ref() {
+                    Some(data) => Work::File { data: data.clone(), base: c.base.clone(), extents: c.extents.clone() },
+                    None => Work::Attr,
+                },
+                Body::Link(target) if n.ino == 0 => Work::Link(target.clone()),
+                Body::Dir(_) => Work::Dir,
+                _ => Work::Attr,
+            };
+            if n.ino != 0 {
+                out.inos.insert(id, n.ino);
+            }
+            out.nodes.push(Change { id, ino: n.ino, attr, work });
+        }
+        for (dir, name) in core::mem::take(&mut self.names) {
+            let Some(Node { body: Body::Dir(list), ino, .. }) = self.nodes.get(&dir) else { continue }; // โฟลเดอร์ถูกลบไปทั้งใบ
+            if *ino != 0 {
+                out.inos.insert(dir, *ino);
+            }
+            let child = list.get(&name).and_then(|id| self.nodes.get(id).map(|n| (*id, n)));
+            let child = child.map(|(id, n)| {
+                if n.ino != 0 {
+                    out.inos.insert(id, n.ino);
+                }
+                (id, match &n.body {
+                    Body::File(_) => ext4::FILE,
+                    Body::Dir(_) => ext4::DIR,
+                    Body::Link(_) => ext4::LINK,
+                    Body::Other(kind) => *kind,
+                })
+            });
+            out.names.push(Name { dir, name, child });
+        }
+        Some(out)
+    }
+
+    // ชุดนั้นลงดิสก์แล้ว: จดเลข inode และที่อยู่ใหม่ (extents ตรงกับ changes.nodes ตัวต่อตัว)
+    fn saved(&mut self, changes: Changes, extents: Vec<Option<Vec<Extent>>>) {
+        self.saving = 0;
+        for (change, extents) in changes.nodes.into_iter().zip(extents) {
+            let Some(n) = self.nodes.get_mut(&change.id) else {
+                // ถูกลบระหว่างที่กำลังบันทึก: รอบหน้าลบบนดิสก์ด้วย (ถ้ามีเลขอยู่ก่อนแล้ว คนลบจดไว้ให้แล้ว)
+                if !changes.inos.contains_key(&change.id) {
+                    self.dead.push(change.ino);
+                }
+                continue;
+            };
+            n.ino = change.ino;
+            let (Body::File(c), Work::File { data, .. }, Some(extents)) = (&mut n.body, change.work, extents) else { continue };
+            c.extents = Arc::new(extents);
+            let same = c.data.borrow().as_ref().is_some_and(|d| Arc::ptr_eq(d, &data));
+            c.dirty = !same;
+            c.base = if same || data.len() <= SMALL { None } else { Some(data) };
+            self.loaded.set(true);
+        }
+    }
+
+    fn not_saved(&mut self, changes: Changes) {
+        self.saving = 0;
+        self.pending += changes.bytes;
+        self.dirty.extend(changes.nodes.iter().map(|c| c.id).filter(|id| self.nodes.contains_key(id)));
+        self.names.extend(changes.names.into_iter().map(|n| (n.dir, n.name)));
+        self.dead.extend(changes.dead);
+    }
+
+    // ---------- เนื้อไฟล์: RAM กับดิสก์ ----------
+
+    // เนื้อทั้งไฟล์ (ตัวชี้ร่วม ไม่ก๊อป) ถ้ายังไม่อยู่ใน RAM อ่านจากดิสก์แล้วจำไว้
+    fn content(&self, id: Id) -> Result<Data, FsError> {
+        let c = self.file(id)?;
+        self.clock.set(self.clock.get() + 1);
+        c.used.set(self.clock.get());
+        if let Some(data) = c.data.borrow().as_ref() {
+            return Ok(data.clone());
+        }
+        let data = Arc::new(self.load(c.size, &c.extents)?);
+        self.keep(id, &c.extents, &data);
+        Ok(data)
+    }
+
+    fn load(&self, size: usize, extents: &[Extent]) -> Result<Vec<u8>, FsError> {
+        if !self.make_room(size) {
+            return Err(FsError::TooBig);
+        }
+        let mut data = alloc::vec![0u8; size];
+        crate::storage::read(extents, 0, &mut data).map_err(|_| FsError::DiskIo)?;
+        Ok(data)
+    }
+
+    // จำเนื้อที่เพิ่งอ่านมา คืน false = ไฟล์เปลี่ยนไประหว่างอ่าน (ที่อ่านมาอาจเก่าหรือถูกเขียนทับแล้ว)
+    fn keep(&self, id: Id, extents: &Arc<Vec<Extent>>, data: &Data) -> bool {
+        let Ok(c) = self.file(id) else { return false };
+        if c.dirty || !Arc::ptr_eq(&c.extents, extents) || c.size != data.len() {
+            return false;
+        }
+        *c.data.borrow_mut() = Some(data.clone());
+        self.loaded.set(true);
+        true
+    }
+
+    fn file(&self, id: Id) -> Result<&Content, FsError> {
+        match self.nodes.get(&id).map(|n| &n.body) {
+            Some(Body::File(c)) => Ok(c),
+            Some(Body::Dir(_)) => Err(FsError::IsFolder),
+            Some(Body::Link(_)) => Err(FsError::Loop),
+            Some(Body::Other(_)) => Err(FsError::Special),
+            None => Err(FsError::NotFound),
+        }
+    }
+
+    // ทำให้ RAM ว่างพอสำหรับ need ไบต์ โดยทิ้งเนื้อไฟล์ที่มีบนดิสก์อยู่แล้ว (นานไม่ใช้ทิ้งก่อน)
+    fn make_room(&self, need: usize) -> bool {
+        let goal = need.saturating_add(RESERVE);
+        if crate::heap::free_bytes() <= goal {
+            self.forget(|_| crate::heap::free_bytes() > goal + RESERVE);
+        }
+        crate::heap::free_bytes() > goal
+    }
+
+    fn forget(&self, enough: impl Fn(usize) -> bool) {
+        let clean = |c: &Content| !c.dirty && c.size > 0 && c.data.borrow().is_some();
+        let mut list: Vec<(u64, &Content)> = self.nodes.values().filter_map(|n| if let Body::File(c) = &n.body { Some(c) } else { None }).filter(|c| clean(c)).map(|c| (c.used.get(), c)).collect();
+        let mut held: usize = list.iter().map(|(_, c)| c.size).sum();
+        list.sort_unstable_by_key(|(used, _)| *used);
+        for (_, c) in list {
+            if enough(held) {
+                break;
+            }
+            *c.data.borrow_mut() = None;
+            held -= c.size;
+        }
+    }
+
+    // ไฟล์ที่จำไว้ใน RAM รวมกันไม่เกินหนึ่งในสี่ของ RAM และเหลือ RAM ว่างให้โปรแกรมอย่างน้อยหนึ่งในสี่เสมอ
+    fn trim(&mut self) {
+        let part = crate::heap::size() / 4;
+        let short = || crate::heap::free_bytes() < part;
+        if crate::storage::ready() && (self.loaded.replace(false) || short()) {
+            let most = part.max(64 << 20);
+            self.forget(|held| held <= most && !short());
+        }
+    }
+
+    // ใส่เนื้อใหม่ให้ไฟล์
+    fn put_content(&mut self, id: Id, data: Data) {
+        self.pending += data.len() as u64 + 4096;
+        let now = now();
+        let Some(Node { body: Body::File(c), mtime, ctime, .. }) = self.nodes.get_mut(&id) else { return };
+        let old = c.data.replace(Some(data.clone()));
+        if !c.dirty {
+            c.base = old.filter(|d| d.len() > SMALL); // ไฟล์เล็กเขียนใหม่ทั้งไฟล์เร็วกว่าหาว่าต่างตรงไหน
+            c.dirty = true;
+        }
+        c.size = data.len();
+        (*mtime, *ctime) = (now, now);
+        self.changed(id);
+    }
+
+    // ---------- เดินตาม path ----------
+
+    fn child(&self, dir: Id, name: &str) -> Option<Id> {
+        match self.nodes.get(&dir).map(|n| &n.body) {
+            Some(Body::Dir(list)) => list.get(name).copied(),
+            _ => None,
+        }
+    }
+
+    // path นี้คือชิ้นไหน (path ที่ไม่มีลิงก์ระหว่างทาง ดู real) ไม่ดูสิทธิ์
+    fn find(&self, path: &str) -> Option<Id> {
+        path.split('/').filter(|p| !p.is_empty()).try_fold(TOP, |dir, part| self.child(dir, part))
+    }
+
+    fn is_folder(&self, id: Id) -> bool {
+        matches!(self.nodes.get(&id).map(|n| &n.body), Some(Body::Dir(_)))
+    }
+
+    // แทน symlink ใน path ด้วยปลายทางจริง last = ตามท่อนสุดท้ายด้วยไหม (ลบ/เปลี่ยนชื่อ = ไม่ตาม ทำกับตัวลิงก์เอง)
+    pub fn real<'a>(&self, path: &'a str, last: bool) -> Cow<'a, str> {
+        if self.links == 0 {
+            return Cow::Borrowed(path);
+        }
+        let mut done = String::new();
+        let mut todo: Vec<String> = path.split('/').rev().filter(|p| !p.is_empty()).map(String::from).collect();
+        let mut left = 40; // ลิงก์ชี้วนกันเอง: เลิกตาม
+        while let Some(part) = todo.pop() {
+            if part == ".." {
+                done.truncate(parent(&done).len());
+                continue;
+            }
+            let next = join(&done, &part);
+            if left > 0 && (last || !todo.is_empty()) {
+                if let Some(Body::Link(target)) = self.find(&next).and_then(|id| self.nodes.get(&id)).map(|n| &n.body) {
+                    if self.reachable(&next, &cred()) {
+                        left -= 1;
+                        if target.starts_with('/') {
+                            done.clear();
+                        }
+                        todo.extend(target.split('/').rev().filter(|p| !p.is_empty() && *p != ".").map(String::from));
+                        continue;
+                    }
+                }
+            }
+            done = next;
+        }
+        Cow::Owned(done)
+    }
+
     fn has_dir(&self, path: &str) -> bool {
-        path.is_empty() || self.dirs.iter().any(|d| d.path == path)
+        self.find(path).is_some_and(|id| self.is_folder(id))
     }
 
     fn meta(&self, path: &str) -> Option<Meta> {
-        if path.is_empty() {
-            return Some(self.root);
-        }
-        self.dirs.iter().find(|d| d.path == path).map(|d| d.meta).or_else(|| self.find(path).map(|i| self.files[i].meta))
+        self.find(path).and_then(|id| self.nodes.get(&id)).map(|n| n.meta)
     }
 
     // เดินไปถึงของชิ้นนี้ได้ไหม: ทุกโฟลเดอร์ระหว่างทางต้องให้เดินผ่าน (X)
     // เช่นบ้านคนอื่นเป็น 700 → ของทุกอย่างข้างในเหมือนไม่มีอยู่ แม้ไฟล์ข้างในจะเป็น 644
     fn reachable(&self, path: &str, cred: &Cred) -> bool {
-        let mut dir = parent(path);
-        loop {
-            if !self.meta(dir).map_or(true, |m| m.allows(cred, X)) {
+        let mut dir = TOP;
+        for part in parent(path).split('/').filter(|p| !p.is_empty()) {
+            if !self.nodes.get(&dir).is_none_or(|n| n.meta.allows(cred, X)) {
                 return false;
             }
-            if dir.is_empty() {
-                return true;
+            match self.child(dir, part) {
+                Some(next) => dir = next,
+                None => return true, // ไม่มีอยู่แล้ว: ให้คนเรียกบอกว่า "ไม่พบ"
             }
-            dir = parent(dir);
         }
+        self.nodes.get(&dir).is_none_or(|n| n.meta.allows(cred, X))
     }
+
+    // ---------- สิทธิ์ ----------
 
     // งานที่เรียกอยู่ทำสิ่งนี้กับ path ได้ไหม (path บนดิสก์ FAT: อ่านได้ทุกคน เขียนดูที่ mount -w)
     pub fn check(&self, path: &str, want: u16) -> Result<(), FsError> {
+        let path = &*self.real(path, true);
         if mounted(path).is_some() {
             return Ok(());
         }
@@ -448,8 +732,126 @@ impl RamFs {
         Ok(())
     }
 
-    // ข้อมูลของของชิ้นนี้ (stat ของ Unix)
+    // ชื่อที่ใช้ได้: 1-255 ไบต์ ห้ามมี / และตัวควบคุม (ขึ้นบรรทัดใหม่ ฯลฯ ทำให้รายชื่อเพี้ยน)
+    fn check_name(name: &str) -> Result<(), FsError> {
+        let bad = name.is_empty() || name == "." || name == ".." || name.len() > MAX_NAME || name.chars().any(|c| c == '/' || c.is_control());
+        if bad { Err(FsError::InvalidName) } else { Ok(()) }
+    }
+
+    // path ใช้ได้ไหม: ทุกท่อนผ่านกติกาชื่อ, ไม่ยาวเกิน, และโฟลเดอร์แม่ต้องมีอยู่
+    fn check_path(&self, path: &str) -> Result<(), FsError> {
+        if path.is_empty() || path.len() > MAX_PATH {
+            return Err(FsError::InvalidName);
+        }
+        for part in path.split('/') {
+            Self::check_name(part)?;
+        }
+        if self.has_dir(parent(path)) { Ok(()) } else { Err(FsError::NoFolder) }
+    }
+
+    fn owned(&self, path: &str) -> Result<Id, FsError> {
+        if mounted(path).is_some() {
+            return Err(FsError::ReadOnly); // FAT ไม่มีที่เก็บสิทธิ์
+        }
+        let cred = cred();
+        if !self.reachable(path, &cred) {
+            return Err(FsError::Denied);
+        }
+        let id = self.find(path).ok_or(FsError::NotFound)?;
+        if cred.uid == 0 || self.nodes.get(&id).is_some_and(|n| n.meta.uid == cred.uid) { Ok(id) } else { Err(FsError::Denied) }
+    }
+
+    // แก้เจ้าของ/สิทธิ์/เวลาในชิ้นนี้ (ไม่แตะเนื้อหา)
+    fn edit(&mut self, id: Id, change: impl FnOnce(&mut Node)) {
+        if let Some(n) = self.nodes.get_mut(&id) {
+            n.ctime = now();
+            change(n);
+            self.changed(id);
+        }
+    }
+
+    // เปลี่ยนสิทธิ์: เจ้าของหรือ root เท่านั้น
+    pub fn chmod(&mut self, path: &str, mode: u16) -> Result<(), FsError> {
+        let path = self.real(path, true);
+        let id = self.owned(&path)?;
+        if self.nodes.get(&id).is_some_and(|n| n.meta.mode != mode & 0o1777) {
+            self.edit(id, |n| n.meta.mode = mode & 0o1777);
+        }
+        Ok(())
+    }
+
+    // เปลี่ยนเจ้าของ: root เท่านั้น (ยกให้คนอื่นเองได้ = หลบโควตา/ใส่ร้ายได้) เจ้าของเปลี่ยนได้แค่กลุ่ม เป็นกลุ่มที่ตัวเองอยู่
+    pub fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Result<(), FsError> {
+        let path = self.real(path, true);
+        let id = self.owned(&path)?;
+        let old = self.nodes.get(&id).map_or(Meta::DIR, |n| n.meta);
+        let cred = cred();
+        if cred.uid != 0 && (uid != old.uid || !(gid == old.gid || cred.in_group(gid))) {
+            return Err(FsError::Denied);
+        }
+        if (old.uid, old.gid) != (uid, gid) {
+            self.edit(id, |n| (n.meta.uid, n.meta.gid) = (uid, gid));
+        }
+        Ok(())
+    }
+
+    // ตั้งเวลาแก้ไข/เข้าถึง (touch, tar, cp -p) None = ไม่เปลี่ยน follow = ตามลิงก์ท่อนสุดท้าย
+    pub fn set_times(&mut self, path: &str, atime: Option<u32>, mtime: Option<u32>, follow: bool) -> Result<(), FsError> {
+        let path = self.real(path, follow);
+        let id = match self.owned(&path) {
+            // ไม่ใช่เจ้าของแต่เขียนได้: ตั้งเป็น "ตอนนี้" ได้ (กติกาของ Unix)
+            Err(FsError::Denied) if mtime.is_none_or(|t| t.abs_diff(now()) < 2) => {
+                self.check(&path, W)?;
+                self.find(&path).ok_or(FsError::NotFound)?
+            }
+            other => other?,
+        };
+        self.edit(id, |n| {
+            n.atime = atime.unwrap_or(n.atime);
+            n.mtime = mtime.unwrap_or(n.mtime);
+        });
+        Ok(())
+    }
+
+    // ---------- ถามข้อมูล ----------
+
+    fn entry(&self, path: &str, id: Id) -> Option<Entry> {
+        let n = self.nodes.get(&id)?;
+        let mut e = Entry { name: String::from(base_name(path)), is_dir: false, size: 0, meta: n.meta, atime: n.atime, mtime: n.mtime, ctime: n.ctime, id, links: n.names, link: None };
+        match &n.body {
+            Body::File(c) => e.size = c.size,
+            Body::Dir(list) => {
+                e.is_dir = true;
+                e.links = 2 + list.values().filter(|c| self.is_folder(**c)).count() as u32;
+                // ขนาดของโฟลเดอร์ = จำนวนของข้างในที่มองเห็น (ไม่นับไฟล์ซ่อน) โฟลเดอร์ที่เราดูไม่ได้ = 0
+                if n.meta.allows(&cred(), R) {
+                    e.size = list.keys().filter(|n| !is_hidden(n)).count();
+                }
+            }
+            Body::Link(target) => {
+                // ลิงก์ไปโฟลเดอร์เปิดได้เหมือนโฟลเดอร์
+                let there = self.real(path, true);
+                e.is_dir = self.is_dir(&there);
+                e.size = self.find(&there).and_then(|id| self.file(id).ok()).map_or(0, |c| c.size);
+                e.link = Some(target.clone());
+            }
+            Body::Other(_) => {}
+        }
+        Some(e)
+    }
+
+    // ข้อมูลของของชิ้นนี้ (stat ของ Unix) ถ้าเป็นลิงก์ได้ของที่ปลายทาง
     pub fn stat(&self, path: &str) -> Result<Entry, FsError> {
+        self.look(path, true)
+    }
+
+    // เหมือน stat แต่ได้ตัวลิงก์เอง
+    pub fn lstat(&self, path: &str) -> Result<Entry, FsError> {
+        self.look(path, false)
+    }
+
+    fn look(&self, path: &str, follow: bool) -> Result<Entry, FsError> {
+        let path = &*self.real(path, follow);
         if mounted(path).is_some() {
             let name = base_name(path);
             if parent(path).is_empty() {
@@ -460,106 +862,30 @@ impl RamFs {
         if !self.reachable(path, &cred()) {
             return Err(FsError::Denied);
         }
-        let meta = self.meta(path).ok_or(FsError::NotFound)?;
-        let (is_dir, size) = match self.find(path) {
-            Some(i) => (false, self.files[i].data.len()),
-            None => (true, 0),
-        };
-        Ok(Entry { name: String::from(base_name(path)), is_dir, size, meta })
+        let e = self.find(path).and_then(|id| self.entry(path, id)).ok_or(FsError::NotFound)?;
+        if follow && e.link.is_some() { Err(FsError::Loop) } else { Ok(e) }
     }
 
-    fn meta_mut(&mut self, path: &str) -> Option<&mut Meta> {
-        if path.is_empty() {
-            return Some(&mut self.root);
-        }
-        if let Some(i) = self.find(path) {
-            return Some(&mut self.files[i].meta);
-        }
-        self.dirs.iter_mut().find(|d| d.path == path).map(|d| &mut d.meta)
+    pub fn read_link(&self, path: &str) -> Result<String, FsError> {
+        self.lstat(path)?.link.ok_or(FsError::InvalidName)
     }
 
-    // เปลี่ยนสิทธิ์: เจ้าของหรือ root เท่านั้น
-    pub fn chmod(&mut self, path: &str, mode: u16) -> Result<(), FsError> {
-        let old = self.owned(path)?;
-        if old.mode != mode & 0o1777 {
-            if let Some(m) = self.meta_mut(path) {
-                m.mode = mode & 0o1777;
-            }
-            self.changed();
-        }
-        Ok(())
-    }
-
-    // เปลี่ยนเจ้าของ: root เท่านั้น (ยกให้คนอื่นเองได้ = หลบโควตา/ใส่ร้ายได้) เจ้าของเปลี่ยนได้แค่กลุ่ม เป็นกลุ่มที่ตัวเองอยู่
-    pub fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Result<(), FsError> {
-        let old = self.owned(path)?;
-        let cred = cred();
-        if cred.uid != 0 && (uid != old.uid || !(gid == old.gid || cred.in_group(gid))) {
-            return Err(FsError::Denied);
-        }
-        if (old.uid, old.gid) != (uid, gid) {
-            if let Some(m) = self.meta_mut(path) {
-                m.uid = uid;
-                m.gid = gid;
-            }
-            self.changed();
-        }
-        Ok(())
-    }
-
-    fn owned(&self, path: &str) -> Result<Meta, FsError> {
-        if mounted(path).is_some() {
-            return Err(FsError::ReadOnly); // FAT ไม่มีที่เก็บสิทธิ์
-        }
-        let cred = cred();
-        if !self.reachable(path, &cred) {
-            return Err(FsError::Denied);
-        }
-        let meta = self.meta(path).ok_or(FsError::NotFound)?;
-        if cred.uid == 0 || cred.uid == meta.uid { Ok(meta) } else { Err(FsError::Denied) }
-    }
-
-    // path นี้ และทุกอย่างข้างใน (ใช้กับ chmod -R / chown -R)
+    // path นี้ และทุกอย่างข้างใน แม่มาก่อนลูกเสมอ ไม่ตามลิงก์ (ใช้กับ chmod -R / chown -R / ก๊อปโฟลเดอร์)
     pub fn tree(&self, path: &str) -> Vec<String> {
-        let prefix = alloc::format!("{}/", path);
-        let inside = self.dirs.iter().map(|d| &d.path).chain(self.files.iter().map(|f| &f.name));
         let mut out = alloc::vec![String::from(path)];
-        out.extend(inside.filter(|p| path.is_empty() || p.starts_with(prefix.as_str())).cloned());
+        let mut at = 0;
+        while at < out.len() {
+            if let Some(Body::Dir(list)) = self.find(&out[at]).and_then(|id| self.nodes.get(&id)).map(|n| &n.body) {
+                let inside: Vec<String> = list.keys().map(|name| join(&out[at], name)).collect();
+                out.extend(inside);
+            }
+            at += 1;
+        }
         out
     }
 
-    // ดิสก์จากรุ่นที่ยังไม่มีผู้ใช้: ไฟล์ทุกอย่างอยู่ที่ราก ย้ายเข้าบ้านของบัญชีแรกและให้เป็นเจ้าของ
-    // (เรียกโดย root) คืนจำนวนของที่ย้ายไม่ได้
-    pub fn adopt(&mut self, home: &str, uid: u32, gid: u32) -> usize {
-        const SYSTEM: [&str; 6] = ["etc", "home", "root", "tmp", MOUNT_DIR, "network.cfg"];
-        let old: Vec<String> = self.list_names("").filter(|n| !SYSTEM.contains(n)).map(String::from).collect();
-        let mut kept = 0;
-        for name in old {
-            let new = join(home, &name);
-            if self.rename(&name, &new).is_err() {
-                kept += 1;
-                continue;
-            }
-            for path in self.tree(&new) {
-                let program = self.find(&path).map_or(false, |i| self.files[i].data.starts_with(b"\x7fELF"));
-                let _ = self.chown(&path, uid, gid);
-                if program {
-                    let _ = self.chmod(&path, 0o755); // รุ่นเก่ารันไฟล์ไหนก็ได้ ให้ยังรันได้เหมือนเดิม
-                }
-            }
-        }
-        // ถังขยะจำที่มาเดิมเป็น path เก่า: เติมบ้านนำหน้า ให้กู้คืนได้ถูกที่
-        let origins = join(&join(home, TRASH), ORIGINS);
-        if let Some(i) = self.find(&origins) {
-            let text = String::from_utf8_lossy(&self.files[i].data).into_owned();
-            let fixed: String = text.lines().filter_map(|l| l.split_once('\t')).map(|(n, o)| alloc::format!("{}\t{}\n", n, join(home, o))).collect();
-            self.files[i].data = Arc::new(fixed.into_bytes());
-        }
-        self.changed();
-        kept
-    }
-
     pub fn is_dir(&self, path: &str) -> bool {
+        let path = &*self.real(path, true);
         match mounted(path) {
             Some(Mount::List) => return true,
             Some(Mount::In(v, inner)) => return crate::fat::with(v, |vol| Ok(vol.is_dir(&inner))).unwrap_or(false),
@@ -568,85 +894,276 @@ impl RamFs {
         self.has_dir(path) && self.reachable(path, &cred())
     }
 
-    // บอก desktop/Files ว่ามีอะไรเปลี่ยน (เช่นเขียนไฟล์ลง USB) โดยไม่ต้องบันทึก RAM FS ลงดิสก์
+    // เป็นโฟลเดอร์จริง ไม่ใช่ลิงก์ที่ชี้ไปโฟลเดอร์ (ลบลิงก์ต้องไม่ลบของที่ปลายทาง)
+    pub fn is_real_dir(&self, path: &str) -> bool {
+        self.is_dir(path) && (self.links == 0 || self.lstat(path).is_ok_and(|e| e.link.is_none()))
+    }
+
+    // มีไฟล์หรือโฟลเดอร์ชื่อนี้ไหม (ลิงก์ที่ปลายทางหายไปแล้วก็นับว่ามีชื่อนี้)
+    pub fn exists(&self, name: &str) -> bool {
+        let name = &*self.real(name, false);
+        if let Some(Mount::In(v, inner)) = mounted(name) {
+            return crate::fat::with(v, |vol| vol.list(crate::fs::parent(&inner)))
+                .map_or(false, |list| list.iter().any(|e| e.name.eq_ignore_ascii_case(base_name(&inner))));
+        }
+        !name.is_empty() && self.find(name).is_some() && self.reachable(name, &cred())
+    }
+
+    // ของในโฟลเดอร์นี้ (ชั้นเดียว) โฟลเดอร์ก่อน แล้วเรียงตามชื่อ
+    pub fn list_dir(&self, dir: &str) -> Vec<Entry> {
+        let dir = &*self.real(dir, true);
+        let mut out: Vec<Entry> = Vec::new();
+        match mounted(dir) {
+            Some(Mount::List) => {
+                return crate::fat::names().into_iter().map(|name| Entry::on_fat(name, true, 0)).collect();
+            }
+            Some(Mount::In(v, inner)) => return crate::fat::with(v, |vol| vol.list(&inner)).unwrap_or_default(),
+            None => {}
+        }
+        if self.check(dir, R | X).is_err() {
+            return out; // ดูไม่ได้ (อยากรู้ว่าว่างจริงหรือถูกห้าม ถาม check ก่อน)
+        }
+        // ดิสก์ FAT ที่เจอ (USB stick ฯลฯ) อยู่ในโฟลเดอร์ mnt ที่รากเสมอ
+        if dir.is_empty() && !crate::fat::names().is_empty() && !self.has_dir(MOUNT_DIR) {
+            out.push(Entry::on_fat(String::from(MOUNT_DIR), true, crate::fat::names().len()));
+        }
+        if let Some(Body::Dir(list)) = self.find(dir).and_then(|id| self.nodes.get(&id)).map(|n| &n.body) {
+            // lost+found ที่ราก: ที่ของ e2fsck บนดิสก์ ext4 ทุกแผ่น ว่างอยู่ก็ไม่ต้องให้เห็น
+            let shown = |name: &str, id: Id| !(dir.is_empty() && name == "lost+found" && self.is_empty_dir(id));
+            out.extend(list.iter().filter(|(name, id)| shown(name, **id)).filter_map(|(name, id)| self.entry(&join(dir, name), *id)));
+        }
+        // sort_by: เทียบ (ไม่ใช่โฟลเดอร์, ชื่อ) โฟลเดอร์ (false) มาก่อนไฟล์ (true)
+        out.sort_by(|a, b| (!a.is_dir, &a.name).cmp(&(!b.is_dir, &b.name)));
+        out
+    }
+
+    fn is_empty_dir(&self, id: Id) -> bool {
+        matches!(self.nodes.get(&id).map(|n| &n.body), Some(Body::Dir(list)) if list.is_empty())
+    }
+
+    pub fn count_in(&self, dir: &str) -> usize {
+        match self.find(&self.real(dir, true)).and_then(|id| self.nodes.get(&id)).map(|n| &n.body) {
+            Some(Body::Dir(list)) => list.len(),
+            _ => 0,
+        }
+    }
+
+    // ไฟล์/โฟลเดอร์ใต้ dir ที่ชื่อมีคำนี้ (ไม่สนตัวใหญ่เล็ก ไม่เอาของที่ซ่อน) คืน (path, เป็นโฟลเดอร์ไหม) ไม่เกิน most
+    pub fn search(&self, dir: &str, word: &str, most: usize) -> Vec<(String, bool)> {
+        let word = word.to_lowercase();
+        let (mut dirs, mut files) = (Vec::new(), Vec::new());
+        let mut todo = alloc::vec![String::from(dir)];
+        while let Some(at) = todo.pop() {
+            if self.check(&at, R | X).is_err() {
+                continue;
+            }
+            let Some(Body::Dir(list)) = self.find(&at).and_then(|id| self.nodes.get(&id)).map(|n| &n.body) else { continue };
+            for (name, id) in list.iter().filter(|(name, _)| !is_hidden(name)) {
+                let path = join(&at, name);
+                let is_dir = self.is_folder(*id);
+                if name.to_lowercase().contains(&word) {
+                    if is_dir { &mut dirs } else { &mut files }.push((path.clone(), is_dir));
+                }
+                if is_dir {
+                    todo.push(path);
+                }
+            }
+            if dirs.len() >= most {
+                break;
+            }
+        }
+        dirs.extend(files);
+        dirs.truncate(most);
+        dirs
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn count(&self) -> usize {
+        self.nodes.values().filter(|n| matches!(n.body, Body::File(_))).count()
+    }
+
+    // ขนาดรวมของทุกไฟล์
+    pub fn total_bytes(&self) -> usize {
+        self.nodes.values().map(|n| if let Body::File(c) = &n.body { c.size } else { 0 }).sum()
+    }
+
+    // เนื้อไฟล์ที่อยู่ใน RAM ตอนนี้
+    pub fn cached_bytes(&self) -> usize {
+        self.nodes.values().map(|n| if let Body::File(c) = &n.body { c.data.borrow().as_ref().map_or(0, |d| d.len()) } else { 0 }).sum()
+    }
+
+    // ---------- แก้ไข ----------
+
+    // บอก desktop/Files ว่ามีอะไรเปลี่ยน (เช่นเขียนไฟล์ลง USB) โดยไม่ต้องบันทึกอะไรลงดิสก์
     pub fn touch(&mut self) {
         self.version += 1;
     }
 
-    // หาลำดับของไฟล์ชื่อนี้
-    // .position() = ไล่หาตัวแรกที่เงื่อนไขเป็นจริง แล้วคืนลำดับของมัน
-    fn find(&self, name: &str) -> Option<usize> {
-        self.files.iter().position(|f| f.name == name)
+    // จดว่าชิ้นนี้เปลี่ยน: ต้องบันทึกลงดิสก์ + เลขรุ่นเพิ่ม
+    fn changed(&mut self, id: Id) {
+        self.dirty.insert(id);
+        self.version += 1;
     }
 
-    // สร้างไฟล์ว่าง (ถ้ามีอยู่แล้วไม่ทำอะไร) คืนลำดับ
+    fn add_node(&mut self, meta: Meta, body: Body) -> Id {
+        let (id, now) = (self.next, now());
+        self.next += 1;
+        self.links += matches!(body, Body::Link(_)) as usize;
+        self.pending += 1024; // inode + ชื่อ
+        self.nodes.insert(id, Node { ino: 0, meta, names: 0, atime: now, mtime: now, ctime: now, body });
+        self.changed(id);
+        id
+    }
+
+    // ให้ path (ที่ตรวจแล้วว่าแม่มีอยู่) ชี้ไปที่ id
+    fn put_name(&mut self, path: &str, id: Id) {
+        let Some(dir) = self.find(parent(path)) else { return };
+        let now = now();
+        if let Some(Node { body: Body::Dir(list), mtime, ctime, .. }) = self.nodes.get_mut(&dir) {
+            list.insert(String::from(base_name(path)), id);
+            (*mtime, *ctime) = (now, now);
+        }
+        self.names.insert((dir, String::from(base_name(path))));
+        self.changed(dir);
+        self.edit(id, |n| n.names += 1);
+    }
+
+    // เอาชื่อออก คืนชิ้นที่ชื่อนั้นชี้อยู่ (ยังไม่ลบตัวมัน ดู let_go)
+    fn take_name(&mut self, path: &str) -> Option<Id> {
+        let dir = self.find(parent(path))?;
+        let now = now();
+        let mut taken = None;
+        if let Some(Node { body: Body::Dir(list), mtime, ctime, .. }) = self.nodes.get_mut(&dir) {
+            taken = list.remove(base_name(path));
+            (*mtime, *ctime) = (now, now);
+        }
+        self.names.insert((dir, String::from(base_name(path))));
+        self.changed(dir);
+        self.edit(taken?, |n| n.names = n.names.saturating_sub(1));
+        taken
+    }
+
+    // ไม่มีชื่อไหนชี้มาแล้ว = ลบ พร้อมทุกอย่างข้างในถ้าเป็นโฟลเดอร์ (ไฟล์ข้างในที่มีชื่ออื่นอยู่ข้างนอกยังอยู่)
+    fn let_go(&mut self, id: Id) {
+        let mut todo = alloc::vec![id];
+        while let Some(id) = todo.pop() {
+            if self.nodes.get(&id).is_none_or(|n| n.names > 0) {
+                continue;
+            }
+            let Some(n) = self.nodes.remove(&id) else { continue };
+            self.dirty.remove(&id);
+            if n.ino != 0 {
+                self.dead.push(n.ino);
+            }
+            match n.body {
+                Body::Dir(list) => {
+                    for child in list.into_values() {
+                        self.edit(child, |n| n.names = n.names.saturating_sub(1));
+                        todo.push(child);
+                    }
+                }
+                Body::Link(_) => self.links -= 1,
+                _ => {}
+            }
+        }
+        self.version += 1;
+    }
+
+    // สร้างไฟล์ว่าง (ถ้ามีอยู่แล้วไม่ทำอะไร)
     // Result<T, E> = สำเร็จได้ Ok(ค่า) หรือผิดพลาดได้ Err(error)
-    pub fn create(&mut self, name: &str) -> Result<usize, FsError> {
+    pub fn create(&mut self, name: &str) -> Result<(), FsError> {
+        self.open(name).map(|_| ())
+    }
+
+    // ไฟล์ชื่อนี้ สร้างให้ถ้ายังไม่มี
+    fn open(&mut self, name: &str) -> Result<Id, FsError> {
+        let name = &*self.real(name, true);
         if !self.reachable(name, &cred()) {
             return Err(FsError::Denied);
         }
-        if let Some(i) = self.find(name) {
-            return Ok(i);
-        }
-        if self.has_dir(name) {
-            return Err(FsError::IsFolder);
+        if let Some(id) = self.find(name) {
+            return self.file(id).map(|_| id);
         }
         self.check_path(name)?; // ? = ถ้าเป็น Err ให้คืน Err นั้นออกจากฟังก์ชันทันที
-        // String::from = ก๊อปข้อความ &str (ที่ยืมมา) ไปเป็น String ของเราเองบน heap
         self.check_parent(name)?;
-        self.files.push(File { name: String::from(name), data: Arc::new(Vec::new()), meta: Meta::new(&cred(), 0o644) });
-        self.changed();
-        Ok(self.files.len() - 1)
+        if !self.has_room(0) {
+            return Err(FsError::DiskFull);
+        }
+        let id = self.add_node(Meta::new(&cred(), 0o644), Body::File(Content::new(Arc::new(Vec::new()))));
+        self.put_name(name, id);
+        Ok(id)
+    }
+
+    // เขียนเพิ่มอีก extra ไบต์ได้ไหม: RAM ต้องพอ (ระหว่างเขียนมีสำเนาชั่วคราว) และดิสก์ต้องพอ
+    // (ไฟล์อยู่ใน RAM ก่อนก็จริง แต่ถ้าเกินดิสก์จะบันทึกไม่ได้ ปิดเครื่องแล้วหาย)
+    pub fn has_room(&self, extra: usize) -> bool {
+        self.make_room(extra.saturating_mul(2)) && self.disk_room(extra)
+    }
+
+    fn disk_room(&self, extra: usize) -> bool {
+        crate::storage::free().is_none_or(|free| self.pending + self.saving + extra as u64 + 8192 <= free)
     }
 
     // เขียนข้อมูลลงไฟล์ (สร้างให้ถ้ายังไม่มี) append = true ต่อท้าย, false เขียนทับ
-    // ไฟล์ทั้งหมดกินที่บนดิสก์เท่าไร (ประมาณเผื่อ: ข้อมูล + ชื่อ + บรรทัดสิทธิ์)
-    fn used(&self) -> usize {
-        self.files.iter().map(|f| f.data.len() + 2 * f.name.len() + 40).sum::<usize>() + self.dirs.iter().map(|d| 2 * d.path.len() + 40).sum::<usize>() + 8192
-    }
-
-    // เขียนเพิ่มอีก extra ไบต์ได้ไหม: ไฟล์อยู่ใน RAM ก็จริง แต่ถ้าเกินดิสก์จะบันทึกไม่ได้ทั้งหมด ปิดเครื่องแล้วหาย
-    pub fn has_room(&self, extra: usize) -> bool {
-        // RAM ก็ต้องพอ: ระหว่างเขียนมีสำเนาชั่วคราวได้ถึงสองชุด และต้องเหลือให้เคอร์เนลทำงาน (RAM หมด = ทั้งเครื่องล่ม)
-        crate::heap::free_bytes() > 2 * extra + RESERVE && crate::storage::limit().is_none_or(|limit| self.used() + extra <= limit)
-    }
-
     pub fn write(&mut self, name: &str, data: &[u8], append: bool) -> Result<(), FsError> {
-        let old = if append { 0 } else { self.find(name).map_or(0, |i| self.files[i].data.len()) };
-        if data.len() > old && !self.has_room(data.len() - old) {
+        if !self.has_room(data.len()) {
             return Err(FsError::DiskFull);
         }
-        let i = self.create(name)?;
-        if !self.files[i].meta.allows(&cred(), W) {
-            return Err(FsError::Denied);
+        if !append {
+            return self.store(name, Arc::new(data.to_vec()));
         }
-        let file = &mut self.files[i];
-        if append {
-            // make_mut = ขอแก้ของใน Arc: ถ้าการบันทึกลงดิสก์ถืออยู่ ได้สำเนาใหม่มาแก้แทน
-            Arc::make_mut(&mut file.data).extend_from_slice(data);
-        } else {
-            file.data = Arc::new(data.to_vec());
+        let id = self.writable(name)?;
+        let mut all = self.content(id)?;
+        if !self.has_room(all.len() + data.len()) {
+            return Err(FsError::DiskFull);
         }
-        self.changed();
+        // ปล่อยตัวชี้ใน node ก่อน: ถ้าไม่มีใครถืออยู่อีก make_mut จะต่อท้ายได้เลยโดยไม่ก๊อปทั้งไฟล์
+        let waiting = all.len() as u64;
+        if let Some(Node { body: Body::File(c), .. }) = self.nodes.get_mut(&id) {
+            if c.dirty {
+                c.data.replace(None);
+            }
+        }
+        Arc::make_mut(&mut all).extend_from_slice(data);
+        self.put_content(id, all);
+        self.pending = self.pending.saturating_sub(waiting); // ส่วนเดิมไม่ได้เขียนใหม่ทั้งหมด
         Ok(())
     }
 
-    pub fn read(&self, name: &str) -> Result<&[u8], FsError> {
+    // เหมือน write ทับทั้งไฟล์ แต่รับข้อมูลที่อยู่ใน RAM อยู่แล้ว ไม่ต้องก๊อป
+    pub fn store(&mut self, name: &str, data: Data) -> Result<(), FsError> {
+        if !self.disk_room(data.len()) {
+            return Err(FsError::DiskFull);
+        }
+        let id = self.writable(name)?;
+        self.put_content(id, data);
+        Ok(())
+    }
+
+    fn writable(&mut self, name: &str) -> Result<Id, FsError> {
+        let id = self.open(name)?;
+        if self.nodes.get(&id).is_some_and(|n| n.meta.allows(&cred(), W)) { Ok(id) } else { Err(FsError::Denied) }
+    }
+
+    // เนื้อทั้งไฟล์ ใช้กับไฟล์เล็ก (ตั้งค่า ฯลฯ) เพราะถือกุญแจ FS อยู่ระหว่างอ่านดิสก์ ไฟล์ทั่วไปใช้ open_any/read_any
+    pub fn read(&self, name: &str) -> Result<Data, FsError> {
         self.check(name, R)?;
-        let i = self.find(name).ok_or(FsError::IsFolder)?; // มีอยู่แต่ไม่ใช่ไฟล์
-        Ok(&self.files[i].data)
+        let id = self.find(&self.real(name, true)).ok_or(FsError::NotFound)?;
+        self.content(id)
     }
 
     pub fn remove(&mut self, name: &str) -> Result<(), FsError> {
-        if self.is_dir(name) {
+        let name = &*self.real(name, false);
+        let id = self.find(name).filter(|_| self.reachable(name, &cred())).ok_or(FsError::NotFound)?;
+        if self.is_folder(id) {
             return Err(FsError::IsFolder);
         }
-        let i = self.find(name).ok_or(FsError::NotFound)?;
         self.check_unlink(name)?;
-        // remove = เอาออกจาก Vec (ตัวข้างหลังเลื่อนขึ้นมา) แล้ว File ที่ออกมาถูก drop
-        // = ชื่อและข้อมูลของมันคืนให้ heap อัตโนมัติ ไม่ต้องสั่ง free เอง
-        self.files.remove(i);
-        self.changed();
+        self.take_name(name);
+        self.let_go(id);
         Ok(())
     }
 
@@ -659,81 +1176,118 @@ impl RamFs {
         (2..).map(|n| join(dir, &numbered(name, n))).find(|p| !self.exists(p)).unwrap_or(first)
     }
 
-    // ลบทั้งก้อน (แบบ rm -r): ไฟล์ = ลบ, โฟลเดอร์ = ลบทุกอย่างข้างในด้วย
+    // ลบทั้งก้อน (แบบ rm -r): ไฟล์ = ลบ, โฟลเดอร์ = ลบทุกอย่างข้างในด้วย, ลิงก์ = ลบแค่ลิงก์
     pub fn remove_tree(&mut self, path: &str) -> Result<(), FsError> {
-        if !self.is_dir(path) || path.is_empty() {
+        let path = &*self.real(path, false);
+        if path.is_empty() || !self.is_real_dir(path) {
             return self.remove(path);
         }
-        let prefix = alloc::format!("{}/", path);
         // ต้องแก้ได้ทุกโฟลเดอร์ข้างใน (ไม่งั้นลบไปครึ่งหนึ่งแล้วติด): ตรวจให้ครบก่อนเริ่มลบ
         self.check_unlink(path)?;
-        for d in self.dirs.iter().filter(|d| d.path == path || d.path.starts_with(prefix.as_str())) {
-            if !d.meta.allows(&cred(), R | W | X) && self.count_in(&d.path) > 0 {
+        let me = cred();
+        for inside in self.tree(path) {
+            let Some(n) = self.find(&inside).and_then(|id| self.nodes.get(&id)) else { continue };
+            if matches!(&n.body, Body::Dir(list) if !list.is_empty()) && !n.meta.allows(&me, R | W | X) {
                 return Err(FsError::Denied);
             }
         }
-        // retain = เก็บเฉพาะตัวที่ไม่ได้อยู่ใต้โฟลเดอร์นี้
-        self.files.retain(|f| !f.name.starts_with(prefix.as_str()));
-        self.dirs.retain(|d| d.path != path && !d.path.starts_with(prefix.as_str()));
-        self.changed();
+        if let Some(id) = self.take_name(path) {
+            self.let_go(id);
+        }
         Ok(())
     }
 
-    // คัดลอก (ไฟล์ หรือโฟลเดอร์ทั้งก้อน) ไปเป็นชื่อใหม่ ปลายทางต้องยังไม่มี
+    // คัดลอก (ไฟล์ หรือโฟลเดอร์ทั้งก้อน) ไปเป็นชื่อใหม่ ปลายทางต้องยังไม่มี เรียก warm ก่อนถ้าอาจเป็นของใหญ่
     pub fn copy(&mut self, from: &str, to: &str) -> Result<(), FsError> {
         if self.exists(to) {
             return Err(FsError::Exists);
         }
-        if let Some(i) = self.find(from) {
-            self.check(from, R)?;
-            self.check_path(to)?;
-            self.check_parent(to)?;
-            let data = self.files[i].data.clone(); // clone ของ Arc: ใช้ข้อมูลก้อนเดียวกันจนกว่าจะมีใครแก้
-            if !self.has_room(data.len()) {
-                return Err(FsError::DiskFull);
-            }
-            // สำเนาเป็นของคนก๊อป สิทธิ์ตามต้นฉบับ (แต่ไม่ให้คนอื่นเขียน)
-            let meta = Meta::new(&cred(), self.files[i].meta.mode & 0o755);
-            self.files.push(File { name: String::from(to), data, meta });
-            self.changed();
-            return Ok(());
-        }
-        if !self.is_dir(from) || from.is_empty() {
+        let from = &*self.real(from, true);
+        let to = &*self.real(to, false);
+        if from.is_empty() || !self.exists(from) {
             return Err(FsError::NotFound);
         }
-        let prefix = alloc::format!("{}/", from);
-        if to.starts_with(prefix.as_str()) {
+        self.check_path(to)?;
+        self.check_parent(to)?;
+        if to.starts_with(&alloc::format!("{}/", from)) {
             return Err(FsError::InvalidName); // ก๊อปโฟลเดอร์ลงในตัวเองไม่ได้ (จะวนไม่จบ)
         }
-        // อ่านได้ครบทุกอย่างข้างในไหม
-        for path in self.tree(from) {
-            self.check(&path, if self.has_dir(&path) { R | X } else { R })?;
+        // อ่านได้ครบทุกอย่างข้างในไหม และที่พอไหม (ตรวจก่อนเริ่ม จะได้ไม่ค้างครึ่งทาง)
+        let all = self.tree(from);
+        let mut need = 0;
+        for path in &all {
+            let id = self.find(path).ok_or(FsError::NotFound)?;
+            match &self.nodes[&id].body {
+                Body::Link(_) => {}
+                Body::Dir(_) => self.check(path, R | X)?,
+                _ => self.check(path, R)?,
+            }
+            need += self.file(id).map_or(1024, |c| c.size + 4096 + 1024);
         }
-        self.mkdir(to)?;
-        // โฟลเดอร์ย่อย: เรียงตามความยาว แม่ (สั้นกว่า) ถูกสร้างก่อนลูกเสมอ
-        let mut dirs: Vec<String> = self.dirs.iter().map(|d| &d.path).filter(|d| d.starts_with(prefix.as_str())).cloned().collect();
-        dirs.sort_by_key(|d| d.len());
-        for d in dirs {
-            let new = alloc::format!("{}/{}", to, &d[prefix.len()..]);
-            self.mkdir(&new)?;
+        if all.iter().any(|p| p.len() - from.len() + to.len() > MAX_PATH) {
+            return Err(FsError::InvalidName);
         }
-        let me = cred();
-        let files: Vec<(String, Arc<Vec<u8>>, u16)> = self
-            .files
-            .iter()
-            .filter(|f| f.name.starts_with(prefix.as_str()))
-            .map(|f| (alloc::format!("{}/{}", to, &f.name[prefix.len()..]), f.data.clone(), f.meta.mode & 0o755))
-            .collect();
-        if !self.has_room(files.iter().map(|(n, d, _)| d.len() + 2 * n.len() + 40).sum()) {
+        // เนื้อไฟล์ใช้ก้อนเดียวกันใน RAM จนกว่าจะมีใครแก้ (Arc) จึงนับแค่ที่บนดิสก์
+        if !self.disk_room(need) {
             return Err(FsError::DiskFull);
         }
-        for (name, data, mode) in files {
-            if name.len() > MAX_PATH {
-                return Err(FsError::InvalidName);
+        let me = cred();
+        for path in all {
+            let id = self.find(&path).ok_or(FsError::NotFound)?;
+            let mode = self.nodes[&id].meta.mode & 0o755; // สำเนาเป็นของคนก๊อป สิทธิ์ตามต้นฉบับ (แต่ไม่ให้คนอื่นเขียน)
+            let body = match &self.nodes[&id].body {
+                Body::Dir(_) => Body::Dir(BTreeMap::new()),
+                Body::Link(target) => Body::Link(target.clone()),
+                Body::File(_) => Body::File(Content::new(self.content(id)?)),
+                Body::Other(_) => continue,
+            };
+            if let Body::File(c) = &body {
+                self.pending += c.size as u64 + 4096;
             }
-            self.files.push(File { name, data, meta: Meta::new(&me, mode) });
+            let new = self.add_node(Meta::new(&me, mode), body);
+            self.put_name(&alloc::format!("{}{}", to, &path[from.len()..]), new);
         }
-        self.changed();
+        Ok(())
+    }
+
+    // ชื่อใหม่ของไฟล์เดิม (hard link): สองชื่อ ข้อมูลก้อนเดียว ลบชื่อหนึ่งอีกชื่อยังใช้ได้
+    pub fn link(&mut self, old: &str, new: &str) -> Result<(), FsError> {
+        let (old, new) = (&*self.real(old, false), &*self.real(new, false));
+        if mounted(old).is_some() || mounted(new).is_some() {
+            return Err(FsError::CrossDisk);
+        }
+        if !self.exists(old) {
+            return Err(FsError::NotFound);
+        }
+        if self.exists(new) {
+            return Err(FsError::Exists);
+        }
+        self.check_path(new)?;
+        self.check_parent(new)?;
+        let id = self.find(old).ok_or(FsError::NotFound)?;
+        if self.is_folder(id) {
+            return Err(FsError::IsFolder); // โฟลเดอร์มีสองแม่ = ต้นไม้กลายเป็นวง
+        }
+        self.put_name(new, id);
+        Ok(())
+    }
+
+    // ทางลัด (symlink): ไฟล์ที่ข้างในเป็นแค่ path ปลายทาง (ปลายทางยังไม่มีก็สร้างได้)
+    pub fn symlink(&mut self, target: &str, new: &str) -> Result<(), FsError> {
+        let new = &*self.real(new, false);
+        if mounted(new).is_some() {
+            return Err(FsError::ReadOnly); // FAT ไม่มีลิงก์
+        }
+        if target.is_empty() || target.len() > MAX_PATH || target.contains('\0') {
+            return Err(FsError::InvalidName);
+        }
+        if self.exists(new) {
+            return Err(FsError::Exists);
+        }
+        self.check_path(new)?;
+        self.check_parent(new)?;
+        let id = self.add_node(Meta::new(&cred(), 0o777), Body::Link(String::from(target)));
+        self.put_name(new, id);
         Ok(())
     }
 
@@ -759,7 +1313,7 @@ impl RamFs {
     // ที่มาเดิมของของในถัง (ไม่รู้ = None)
     fn origin_of(&self, name: &str, bin: &str) -> Option<String> {
         let data = self.read(&join(bin, ORIGINS)).ok()?;
-        let text = core::str::from_utf8(data).ok()?;
+        let text = core::str::from_utf8(&data).ok()?;
         // rev() = ไล่จากท้าย เอาบันทึกล่าสุดของชื่อนี้
         text.lines().rev().filter_map(|l| l.split_once('\t')).find(|(n, _)| *n == name).map(|(_, o)| String::from(o))
     }
@@ -778,7 +1332,7 @@ impl RamFs {
         // เอาบรรทัดของชื่อนี้ออกจากบันทึก
         let origins = join(bin, ORIGINS);
         if let Ok(data) = self.read(&origins) {
-            let text = String::from_utf8_lossy(data).into_owned();
+            let text = String::from_utf8_lossy(&data).into_owned();
             let kept: String = text
                 .lines()
                 .filter(|l| l.split_once('\t').map_or(true, |(n, _)| n != name))
@@ -795,168 +1349,295 @@ impl RamFs {
 
     // สร้างโฟลเดอร์ (แม่ต้องมีอยู่แล้ว แบบ mkdir ของ Unix)
     pub fn mkdir(&mut self, path: &str) -> Result<(), FsError> {
+        let path = &*self.real(path, false);
         if !self.reachable(path, &cred()) {
             return Err(FsError::Denied);
         }
-        if self.exists(path) {
+        if path.is_empty() || self.exists(path) {
             return Err(FsError::Exists);
         }
         self.check_path(path)?;
         self.check_parent(path)?;
-        self.dirs.push(Dir { path: String::from(path), meta: Meta::new(&cred(), 0o755) });
-        self.changed();
+        if !self.has_room(0) {
+            return Err(FsError::DiskFull);
+        }
+        self.pending += 4096;
+        let id = self.add_node(Meta::new(&cred(), 0o755), Body::Dir(BTreeMap::new()));
+        self.put_name(path, id);
         Ok(())
     }
 
     // ลบโฟลเดอร์ว่าง (มีของข้างในลบไม่ได้ กันลบทีเดียวหายหมด)
     pub fn rmdir(&mut self, path: &str) -> Result<(), FsError> {
-        let i = self.dirs.iter().position(|d| d.path == path).ok_or(FsError::NotFound)?;
+        let path = &*self.real(path, false);
+        if path.is_empty() || !self.is_real_dir(path) {
+            return Err(FsError::NotFound);
+        }
         self.check_unlink(path)?;
         if self.count_in(path) > 0 {
             return Err(FsError::NotEmpty);
         }
-        self.dirs.remove(i);
-        self.changed();
+        if let Some(id) = self.take_name(path) {
+            self.let_go(id);
+        }
         Ok(())
     }
 
-    // เปลี่ยนชื่อหรือย้าย (ไฟล์หรือโฟลเดอร์) ย้ายโฟลเดอร์ = ของข้างในย้ายตามทั้งหมด
+    // เปลี่ยนชื่อหรือย้าย (ไฟล์หรือโฟลเดอร์) ปลายทางต้องยังไม่มี
+    // ย้ายโฟลเดอร์ใหญ่แค่ไหนก็เร็วเท่ากัน: เปลี่ยนแค่ชื่อเดียวในโฟลเดอร์แม่
     pub fn rename(&mut self, old: &str, new: &str) -> Result<(), FsError> {
-        if old == new {
-            return if self.exists(old) { Ok(()) } else { Err(FsError::NotFound) };
+        if self.real(old, false) != self.real(new, false) && self.exists(new) {
+            return Err(FsError::Exists);
         }
-        if !self.exists(old) || old.is_empty() {
+        self.replace(old, new)
+    }
+
+    // rename แบบของ Unix: ถ้าปลายทางมีอยู่แล้ว แทนที่ทันทีในจังหวะเดียว (คนอ่านเห็นไฟล์เก่าหรือไฟล์ใหม่ ไม่มีช่วงที่หายไป)
+    pub fn replace(&mut self, old: &str, new: &str) -> Result<(), FsError> {
+        let (old, new) = (&*self.real(old, false), &*self.real(new, false));
+        if old.is_empty() || !self.exists(old) {
             return Err(FsError::NotFound);
         }
-        if self.exists(new) {
-            return Err(FsError::Exists);
+        if old == new {
+            return Ok(());
+        }
+        let id = self.find(old).ok_or(FsError::NotFound)?;
+        let there = self.find(new);
+        if there == Some(id) {
+            return Ok(()); // สองชื่อของไฟล์เดียวกัน
         }
         self.check_path(new)?;
         self.check_unlink(old)?; // ออกจากที่เดิม
         self.check_parent(new)?; // เข้าที่ใหม่
-        if let Some(i) = self.find(old) {
-            self.files[i].name = String::from(new);
-        } else {
-            let prefix = alloc::format!("{}/", old);
-            if new.starts_with(prefix.as_str()) {
+        if self.is_folder(id) {
+            if new.starts_with(&alloc::format!("{}/", old)) {
                 return Err(FsError::InvalidName); // ย้ายโฟลเดอร์เข้าไปในตัวเองไม่ได้
             }
             if parent(old) != parent(new) {
                 self.check(old, W)?; // ย้ายโฟลเดอร์ไปอยู่ที่อื่น = แก้ตัวโฟลเดอร์ด้วย (กติกาของ Unix)
             }
-            // ของข้างในทุกชิ้นต้องไม่ยาวเกินหลังย้าย (บนดิสก์เก็บความยาว path ใน 1 ไบต์)
-            if self.tree(old).iter().any(|p| p.len() - old.len() + new.len() > MAX_PATH) {
-                return Err(FsError::InvalidName);
-            }
-            // เปลี่ยนต้นของ path ทุกตัวที่อยู่ข้างใน: "old/x" → "new/x"
-            let moved = |path: &mut String| {
-                if path == old {
-                    *path = String::from(new);
-                } else if let Some(rest) = path.strip_prefix(prefix.as_str()) {
-                    *path = alloc::format!("{}/{}", new, rest);
-                }
-            };
-            for d in self.dirs.iter_mut() {
-                moved(&mut d.path);
-            }
-            for f in self.files.iter_mut() {
-                moved(&mut f.name);
-            }
         }
-        self.changed();
+        if let Some(there) = there {
+            self.check_unlink(new)?;
+            match (self.is_folder(id), self.is_folder(there)) {
+                (false, true) => return Err(FsError::IsFolder),
+                (true, false) => return Err(FsError::Exists),
+                (true, true) if !self.is_empty_dir(there) => return Err(FsError::NotEmpty),
+                _ => {}
+            }
+            self.take_name(new);
+            self.let_go(there);
+        }
+        self.take_name(old);
+        self.put_name(new, id);
         Ok(())
     }
 
-    // ของในโฟลเดอร์นี้ (ชั้นเดียว) โฟลเดอร์ก่อน แล้วเรียงตามชื่อ
-    // ไฟล์/โฟลเดอร์ใต้ dir ที่ชื่อมีคำนี้ (ไม่สนตัวใหญ่เล็ก ไม่เอาของที่ซ่อน) คืน (path, เป็นโฟลเดอร์ไหม) ไม่เกิน most
-    pub fn search(&self, dir: &str, word: &str, most: usize) -> Vec<(String, bool)> {
-        let word = word.to_lowercase();
-        let start = if dir.is_empty() { String::new() } else { alloc::format!("{}/", dir) };
-        let dirs = self.dirs.iter().map(|d| (d.path.as_str(), true));
-        let files = self.files.iter().map(|f| (f.name.as_str(), false));
-        dirs.chain(files)
-            .filter(|(path, _)| {
-                let Some(rest) = path.strip_prefix(start.as_str()) else { return false };
-                base_name(path).to_lowercase().contains(&word) && !rest.split('/').any(is_hidden) && self.check(parent(path), R | X).is_ok()
-            })
-            .take(most)
-            .map(|(path, is_dir)| (String::from(path), is_dir))
-            .collect()
-    }
-
-    pub fn list_dir(&self, dir: &str) -> Vec<Entry> {
-        let mut out: Vec<Entry> = Vec::new();
-        match mounted(dir) {
-            Some(Mount::List) => {
-                return crate::fat::names().into_iter().map(|name| Entry::on_fat(name, true, 0)).collect();
+    // ดิสก์จากรุ่นที่ยังไม่มีผู้ใช้: ไฟล์ทุกอย่างอยู่ที่ราก ย้ายเข้าบ้านของบัญชีแรกและให้เป็นเจ้าของ
+    // (เรียกโดย root) คืนจำนวนของที่ย้ายไม่ได้
+    pub fn adopt(&mut self, home: &str, uid: u32, gid: u32) -> usize {
+        const SYSTEM: [&str; 7] = ["etc", "home", "root", "tmp", MOUNT_DIR, "network.cfg", "lost+found"];
+        let old: Vec<String> = match self.nodes.get(&TOP).map(|n| &n.body) {
+            Some(Body::Dir(list)) => list.keys().filter(|n| !SYSTEM.contains(&n.as_str())).cloned().collect(),
+            _ => Vec::new(),
+        };
+        let mut kept = 0;
+        for name in old {
+            let new = join(home, &name);
+            if self.rename(&name, &new).is_err() {
+                kept += 1;
+                continue;
             }
-            Some(Mount::In(v, inner)) => return crate::fat::with(v, |vol| vol.list(&inner)).unwrap_or_default(),
-            None => {}
+            for path in self.tree(&new) {
+                let program = self.read(&path).is_ok_and(|data| data.starts_with(b"\x7fELF"));
+                let _ = self.chown(&path, uid, gid);
+                if program {
+                    let _ = self.chmod(&path, 0o755); // รุ่นเก่ารันไฟล์ไหนก็ได้ ให้ยังรันได้เหมือนเดิม
+                }
+            }
         }
-        if self.check(dir, R | X).is_err() {
-            return out; // ดูไม่ได้ (อยากรู้ว่าว่างจริงหรือถูกห้าม ถาม check ก่อน)
+        // ถังขยะจำที่มาเดิมเป็น path เก่า: เติมบ้านนำหน้า ให้กู้คืนได้ถูกที่
+        let origins = join(&join(home, TRASH), ORIGINS);
+        if let Ok(data) = self.read(&origins) {
+            let text = String::from_utf8_lossy(&data).into_owned();
+            let fixed: String = text.lines().filter_map(|l| l.split_once('\t')).map(|(n, o)| alloc::format!("{}\t{}\n", n, join(home, o))).collect();
+            let _ = self.write(&origins, fixed.as_bytes(), false);
         }
-        // ดิสก์ FAT ที่เจอ (USB stick ฯลฯ) อยู่ในโฟลเดอร์ mnt ที่รากเสมอ
-        if dir.is_empty() && !crate::fat::names().is_empty() && !self.has_dir(MOUNT_DIR) {
-            out.push(Entry::on_fat(String::from(MOUNT_DIR), true, crate::fat::names().len()));
+        kept
+    }
+
+    // ใส่ไฟล์ตัวอย่าง (ใช้ตอนไม่มีดิสก์ หรือดิสก์ใหม่) ต้องเรียกหลังเปิด heap แล้ว
+    pub fn seed(&mut self) {
+        self.reset();
+        let _ = self.mkdir("docs");
+        let _ = self.write("docs/folders.txt", b"Folders work like on Unix:\n  cd docs, cd .., mkdir NAME, mv FILE FOLDER\n", false);
+        let _ = self.write(
+            "readme.txt",
+            b"Welcome to My Rust OS!\n\
+              Files are saved on the disk (ext4, the file system of Linux), so they stay after a restart.\n\
+              Try: ls -l, cat todo.txt, echo hello > note.txt, edit note.txt, df\n",
+            false,
+        );
+        let _ = self.write(
+            "todo.txt",
+            b"Ideas for this OS:\n- user programs in their own memory space\n- folders\n\
+              - networking\n- sound\n",
+            false,
+        );
+    }
+
+    // ---------- ดิสก์แบบเดิมของ OS รุ่นก่อน (ทั้งระบบไฟล์เป็นก้อนเดียว) ----------
+    // [จำนวน 4 ไบต์] แล้วต่อด้วยแต่ละไฟล์: [ความยาวชื่อ 1 ไบต์][path][ความยาวข้อมูล 4 ไบต์][ข้อมูล]
+    // โฟลเดอร์ชื่อลงท้ายด้วย / และไฟล์ .perms จดสิทธิ์ของทุกอย่าง บรรทัดละ "mode uid gid path"
+    // take(n) = ขอ n ไบต์ถัดไปจากดิสก์ ข้อมูลไม่พอได้ None คืน false = รูปแบบไม่ถูกต้อง
+    pub fn load_old(&mut self, mut take: impl FnMut(usize) -> Option<Vec<u8>>) -> bool {
+        self.reset();
+        let mut dirs: Vec<String> = Vec::new();
+        let mut files: Vec<(String, Data)> = Vec::new();
+        let mut perms = Vec::new();
+        // บล็อกที่คืน Option: ใช้ ? ข้างในได้ (ถ้าข้อมูลขาดตรงไหน ทั้งบล็อกได้ None)
+        let parsed = (|| -> Option<()> {
+            let count = u32::from_le_bytes(take(4)?.try_into().ok()?);
+            for _ in 0..count {
+                let name_len = take(1)?[0] as usize;
+                let name = String::from_utf8(take(name_len)?).ok()?;
+                let size = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+                let data = take(size)?;
+                match name.strip_suffix('/') {
+                    Some(dir) => dirs.push(String::from(dir)),
+                    None if name == ".perms" => perms = data,
+                    None => files.push((name, Arc::new(data))),
+                }
+            }
+            Some(())
+        })();
+        if parsed.is_none() {
+            return false;
         }
-        let me = cred();
-        for d in self.dirs.iter().filter(|d| parent(&d.path) == dir) {
-            // ขนาดของโฟลเดอร์ = จำนวนของข้างในที่มองเห็น (ไม่นับไฟล์ซ่อน) โฟลเดอร์ที่เราดูไม่ได้ = 0
-            let shown = if d.meta.allows(&me, R) { self.list_names(&d.path).filter(|n| !is_hidden(n)).count() } else { 0 };
-            out.push(Entry { name: String::from(base_name(&d.path)), is_dir: true, size: shown, meta: d.meta });
+        // ของที่ไม่มีในรายการสิทธิ์ (ดิสก์รุ่นเก่ามาก) เป็นของ root แบบทุกคนอ่านได้
+        let text = String::from_utf8_lossy(&perms);
+        let mut saved: BTreeMap<&str, Meta> = BTreeMap::new();
+        for line in text.lines() {
+            let mut f = line.splitn(4, ' ');
+            if let (Some(mode), Some(uid), Some(gid), Some(path)) = (f.next(), f.next(), f.next(), f.next()) {
+                if let (Ok(mode), Ok(uid), Ok(gid)) = (u16::from_str_radix(mode, 8), uid.parse(), gid.parse()) {
+                    saved.insert(path, Meta { uid, gid, mode: mode & 0o1777 });
+                }
+            }
         }
-        for f in self.files.iter().filter(|f| parent(&f.name) == dir) {
-            out.push(Entry { name: String::from(base_name(&f.name)), is_dir: false, size: f.data.len(), meta: f.meta });
+        dirs.sort_by_key(|d| d.len()); // แม่ (สั้นกว่า) ก่อนลูกเสมอ
+        for path in dirs {
+            let id = self.add_node(saved.get(path.as_str()).copied().unwrap_or(Meta::DIR), Body::Dir(BTreeMap::new()));
+            self.put_name(&path, id);
         }
-        // sort_by: เทียบ (ไม่ใช่โฟลเดอร์, ชื่อ) โฟลเดอร์ (false) มาก่อนไฟล์ (true)
-        out.sort_by(|a, b| (!a.is_dir, &a.name).cmp(&(!b.is_dir, &b.name)));
-        out
-    }
-
-    // จำนวนของที่อยู่ในโฟลเดอร์นี้โดยตรง
-    // ชื่อ (ท่อนสุดท้าย) ของทุกอย่างในโฟลเดอร์นี้โดยตรง
-    // chain = ต่อ iterator สองตัวเป็นตัวเดียว (โฟลเดอร์แล้วต่อด้วยไฟล์)
-    fn list_names<'a>(&'a self, dir: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.dirs
-            .iter()
-            .map(|d| d.path.as_str())
-            .chain(self.files.iter().map(|f| f.name.as_str()))
-            .filter(move |p| parent(p) == dir)
-            .map(base_name)
-    }
-
-    pub fn count_in(&self, dir: &str) -> usize {
-        self.dirs.iter().filter(|d| parent(&d.path) == dir).count() + self.files.iter().filter(|f| parent(&f.name) == dir).count()
-    }
-
-    // จดว่ามีอะไรเปลี่ยน: ต้องบันทึกลงดิสก์ + เลขรุ่นเพิ่ม
-    fn changed(&mut self) {
-        self.dirty = true;
-        self.version += 1;
-    }
-
-    pub fn version(&self) -> u64 {
-        self.version
-    }
-
-    // มีไฟล์หรือโฟลเดอร์ชื่อนี้ไหม
-    pub fn exists(&self, name: &str) -> bool {
-        if let Some(Mount::In(v, inner)) = mounted(name) {
-            return crate::fat::with(v, |vol| vol.list(crate::fs::parent(&inner)))
-                .map_or(false, |list| list.iter().any(|e| e.name.eq_ignore_ascii_case(base_name(&inner))));
+        for (path, data) in files {
+            self.pending += data.len() as u64 + 4096;
+            let id = self.add_node(saved.get(path.as_str()).copied().unwrap_or(Meta::FILE), Body::File(Content::new(data)));
+            self.put_name(&path, id);
         }
-        (self.find(name).is_some() || (!name.is_empty() && self.has_dir(name))) && self.reachable(name, &cred())
+        let top = saved.get(".").copied().unwrap_or(Meta::DIR);
+        self.edit(TOP, |n| n.meta = top);
+        true
     }
 
-    pub fn count(&self) -> usize {
-        self.files.len()
+    // ทุกอย่างในอีกระบบไฟล์ (ที่เพิ่งอ่านกลับจากดิสก์) ตรงกับของเราทุกไบต์ไหม
+    fn same_as(&self, other: &RamFs) -> bool {
+        let without = |fs: &RamFs| fs.tree("").into_iter().filter(|p| p != "lost+found").collect::<Vec<_>>();
+        let (mut a, mut b) = (without(self), without(other));
+        a.sort();
+        b.sort();
+        a == b
+            && a.iter().all(|path| {
+                let (Some(x), Some(y)) = (self.find(path), other.find(path)) else { return false };
+                let (n, m) = (&self.nodes[&x], &other.nodes[&y]);
+                n.meta == m.meta
+                    && match (&n.body, &m.body) {
+                        (Body::Dir(_), Body::Dir(_)) => true,
+                        (Body::Link(p), Body::Link(q)) => p == q,
+                        (Body::File(p), Body::File(q)) => p.size == q.size && self.content(x).is_ok_and(|have| other.load(q.size, &q.extents).is_ok_and(|read| *have == read)),
+                        _ => false,
+                    }
+            })
     }
+}
 
-    // ขนาดรวมของทุกไฟล์
-    pub fn total_bytes(&self) -> usize {
-        self.files.iter().map(|f| f.data.len()).sum()
+// เปิดดิสก์ตอนบูต: มีข้อมูลเดิมก็โหลดโครงสร้างกลับมา ไม่มี (ดิสก์ใหม่) ก็ใส่ไฟล์ตัวอย่างแล้วบันทึก
+pub fn open_disk() {
+    use crate::storage::Mounted;
+    match crate::storage::mount() {
+        Mounted::Loaded => {
+            let start = crate::pic::ticks();
+            let loaded = crate::storage::with_volume(|v| FS.lock().attach(v));
+            match loaded {
+                Some(Ok(())) => serial_println!("disk: {} files, {} MB used ({} ms)", FS.lock().count(), crate::storage::info().map_or(0, |d| d.used >> 20), (crate::pic::ticks() - start) * 1000 / crate::pic::TIMER_HZ),
+                other => {
+                    serial_println!("disk: can't read the files: {:?} - not touching the disk, files live in RAM only", other);
+                    crate::storage::give_up("the disk is damaged, run e2fsck on it in Linux");
+                    FS.lock().seed();
+                }
+            }
+        }
+        Mounted::Old(mut data, conversion) => {
+            if !FS.lock().load_old(|n| data.take(n)) {
+                serial_println!("disk: the old files are damaged, not touching the disk");
+                crate::storage::give_up("the old files on the disk are damaged");
+                FS.lock().seed();
+                return;
+            }
+            drop(data);
+            convert(conversion);
+        }
+        Mounted::Fresh => {
+            serial_println!("disk: new disk, creating sample files");
+            FS.lock().seed();
+            add_lost_found();
+        }
+        Mounted::Unusable(why) => {
+            serial_println!("disk: {} - files live in RAM only", why);
+            FS.lock().seed();
+        }
     }
+}
+
+// ดิสก์แบบเดิม → ext4 ในที่เดิม: ไฟล์เดิมยังอยู่ครบในครึ่งหลังของดิสก์จนกว่าจะอ่านของใหม่กลับมาแล้วตรงทุกไบต์
+// ไฟดับตอนไหนก็ได้ เปิดใหม่จะเริ่มแปลงใหม่จากของเดิม
+fn convert(conversion: crate::storage::Conversion) {
+    let (files, need) = { let fs = FS.lock(); (fs.count(), fs.pending) };
+    serial_println!("disk: changing {} files to ext4...", files);
+    let problem = match conversion.begin(need) {
+        Err(why) => Some(why),
+        Ok(()) => {
+            add_lost_found();
+            let mut check = RamFs::empty();
+            let good = save() && crate::storage::with_volume_again(|v| check.attach(v)).is_some_and(|r| r.is_ok()) && FS.lock().same_as(&check);
+            if good && conversion.finish() { None } else { Some("could not change the disk to ext4") }
+        }
+    };
+    match problem {
+        None => serial_println!("disk: now ext4, all {} files are the same as before", files),
+        Some(why) => {
+            serial_println!("disk: {} - the old files on the disk are untouched, new changes stay in RAM only", why);
+            crate::storage::give_up(why);
+        }
+    }
+}
+
+// ดิสก์ที่เพิ่ง format มีโฟลเดอร์ lost+found อยู่แล้ว: ใส่ในต้นไม้ของเราด้วย (จำนวนโฟลเดอร์ย่อยของรากจะได้ตรง)
+fn add_lost_found() {
+    let Some(Ok(Some((ino, attr)))) = crate::storage::with_volume(|v| Ok::<_, ext4::Error>(match v.lookup(ext4::ROOT, "lost+found")? {
+        Some(ino) => Some((ino, v.attr(ino)?)),
+        None => None,
+    })) else { return };
+    let mut fs = FS.lock();
+    fs.nodes.insert(ino as Id, RamFs::node_of(ino, &attr, Body::Dir(BTreeMap::new())));
+    if let Some(Node { body: Body::Dir(list), .. }) = fs.nodes.get_mut(&TOP) {
+        list.insert(String::from("lost+found"), ino as Id);
+    }
+    fs.changed(TOP);
+}
+
+fn now() -> u32 {
+    crate::tls::unix_now() as u32
 }
 
 // ---------- ดิสก์ FAT ที่ต่อไว้ใต้ /mnt (ดู fat.rs) ----------
@@ -964,7 +1645,8 @@ impl RamFs {
 // ส่วนอื่นของ OS ใช้ฟังก์ชันด้านล่าง (read_any, write_any, ...) ซึ่งเลือกให้เองว่าไป RAM หรือดิสก์
 
 pub const MOUNT_DIR: &str = "mnt";
-pub const MAX_FILE: usize = 64 * 1024 * 1024; // อ่านทั้งไฟล์เข้า RAM ได้ไม่เกินนี้
+// ไฟล์เดียวใหญ่สุด: ไฟล์ที่เปิดอยู่ทั้งไฟล์ต้องอยู่ใน RAM ได้ (RAM ว่างไม่พอก็ได้ error แม้ไม่ถึงเลขนี้)
+pub const MAX_FILE: usize = 1024 * 1024 * 1024;
 
 pub enum Mount {
     List,              // "mnt" เอง: รายชื่อดิสก์
@@ -990,37 +1672,121 @@ fn notify_changed() {
     FS.lock().touch();
 }
 
-// อ่านไฟล์ทั้งไฟล์ (ได้สำเนาของเราเอง) ไม่ถือกุญแจ FS ระหว่างอ่านดิสก์
-pub fn read_any(path: &str) -> Result<Vec<u8>, FsError> {
+// path หลังแทนทางลัด (symlink) ด้วยของจริงแล้ว: ทางลัดอาจพาไปดิสก์อื่น จึงต้องทำก่อนเลือกดิสก์
+fn real(path: &str, last: bool) -> Cow<'_, str> {
+    FS.lock().real(path, last)
+}
+
+// เนื้อทั้งไฟล์ เป็นตัวชี้ร่วมกับที่จำไว้ใน RAM (ไม่ก๊อป) ไม่ถือกุญแจ FS ระหว่างอ่านดิสก์: หน้าจอไม่ต้องรอ
+pub fn open_any(path: &str) -> Result<Data, FsError> {
+    let path = &*real(path, true);
     match mounted(path) {
-        Some(Mount::List) => Err(FsError::IsFolder),
-        Some(Mount::In(v, inner)) => crate::fat::read_file(v, &inner),
-        None => {
+        Some(Mount::List) => return Err(FsError::IsFolder),
+        Some(Mount::In(v, inner)) => return crate::fat::read_file(v, &inner).map(Arc::new),
+        None => {}
+    }
+    loop {
+        let (id, size, extents) = {
             let fs = FS.lock();
-            let data = fs.read(path)?;
-            // ก๊อปไฟล์ใหญ่ตอน RAM ใกล้หมด = ทั้งเครื่องล่ม ให้คนขอได้ error แทน
-            if data.len() > RESERVE / 16 && crate::heap::free_bytes() < data.len() + RESERVE {
+            fs.check(path, R)?;
+            let id = fs.find(path).ok_or(FsError::NotFound)?;
+            let c = fs.file(id)?;
+            if c.data.borrow().is_some() || c.size <= SMALL {
+                return fs.content(id); // อยู่ใน RAM แล้ว หรือเล็กจนอ่านเลยเร็วกว่า
+            }
+            if !fs.make_room(c.size) {
                 return Err(FsError::TooBig);
             }
-            Ok(Vec::from(data))
+            (id, c.size, c.extents.clone())
+        };
+        let mut data = alloc::vec![0u8; size];
+        for (i, part) in data.chunks_mut(1 << 20).enumerate() {
+            if crate::tasks::should_stop() {
+                return Err(FsError::Stopped);
+            }
+            crate::storage::read(&extents, (i as u64) << 20, part).map_err(|_| FsError::DiskIo)?;
+        }
+        let data = Arc::new(data);
+        // ไฟล์ถูกแก้ระหว่างที่เราอ่าน: block ที่อ่านมาอาจเป็นของคนอื่นไปแล้ว อ่านใหม่
+        if FS.lock().keep(id, &extents, &data) {
+            return Ok(data);
+        }
+    }
+}
+
+// เหมือน open_any แต่ได้สำเนาของเราเอง เอาไปแก้ต่อได้
+pub fn read_any(path: &str) -> Result<Vec<u8>, FsError> {
+    let data = open_any(path)?;
+    // ก๊อปไฟล์ใหญ่ตอน RAM ใกล้หมด = ทั้งเครื่องล่ม ให้คนขอได้ error แทน
+    if data.len() > RESERVE / 16 && !FS.lock().make_room(data.len()) {
+        return Err(FsError::TooBig);
+    }
+    Ok(Arc::try_unwrap(data).unwrap_or_else(|shared| shared.to_vec()))
+}
+
+// ขอแก้เนื้อที่อาจมีคนอื่นถืออยู่ด้วย: ถ้ามี จะได้สำเนามาแก้แทน (ไฟล์ใหญ่ต้องมี RAM พอสำหรับสำเนา)
+pub fn own(data: &mut Data) -> Result<&mut Vec<u8>, FsError> {
+    if data.len() > RESERVE / 16 && Arc::strong_count(data) > 1 && !FS.lock().make_room(data.len()) {
+        return Err(FsError::TooBig);
+    }
+    Ok(Arc::make_mut(data))
+}
+
+// ไฟล์ใต้ path รวมกันกี่ไบต์ (ของใหญ่ให้ทำในงานเบื้องหลัง หน้าจอจะได้ไม่ค้าง)
+pub fn size_of(path: &str) -> usize {
+    let fs = FS.lock();
+    let path = &*fs.real(path, true);
+    fs.tree(path).iter().filter_map(|p| fs.find(p)).filter_map(|id| fs.file(id).ok()).map(|c| c.size).sum()
+}
+pub const QUICK: usize = 8 << 20; // ก๊อปไม่เกินนี้ทำทันทีได้
+
+// อ่านทุกไฟล์ใต้ path เข้า RAM ไว้ก่อน (ก่อนสั่ง RamFs::copy ซึ่งถือกุญแจ FS ตลอดที่ทำ)
+pub fn warm(path: &str) {
+    let all = FS.lock().tree(path);
+    for path in all {
+        if !crate::tasks::should_stop() && FS.lock().stat(&path).is_ok_and(|e| !e.is_dir && e.size > 0) {
+            let _ = open_any(&path);
         }
     }
 }
 
 // เขียนทับทั้งไฟล์ (สร้างถ้ายังไม่มี)
 pub fn write_any(path: &str, data: &[u8]) -> Result<(), FsError> {
-    match mounted(path) {
-        Some(Mount::List) => Err(FsError::IsFolder),
-        Some(Mount::In(v, inner)) => {
+    if let Some(result) = write_fat(path, data) {
+        return result;
+    }
+    if !FS.lock().make_room(data.len()) {
+        return Err(FsError::TooBig);
+    }
+    store_any(path, Arc::new(data.to_vec()))
+}
+
+// เหมือน write_any แต่รับข้อมูลที่อยู่ใน RAM อยู่แล้ว ไม่ต้องก๊อป
+pub fn store_any(path: &str, data: Data) -> Result<(), FsError> {
+    if let Some(result) = write_fat(path, &data) {
+        return result;
+    }
+    let result = FS.lock().store(path, data.clone());
+    match result {
+        // ที่ว่างจากไฟล์ที่เพิ่งลบยังไม่ถูกคืนบนดิสก์: บันทึกให้เสร็จก่อนแล้วลองอีกครั้ง
+        Err(FsError::DiskFull) if save() => FS.lock().store(path, data),
+        other => other,
+    }
+}
+
+fn write_fat(path: &str, data: &[u8]) -> Option<Result<(), FsError>> {
+    match mounted(&real(path, true))? {
+        Mount::List => Some(Err(FsError::IsFolder)),
+        Mount::In(v, inner) => {
             let result = crate::fat::write_file(v, &inner, data);
             notify_changed();
-            result
+            Some(result)
         }
-        None => FS.lock().write(path, data, false),
     }
 }
 
 pub fn mkdir_any(path: &str) -> Result<(), FsError> {
+    let path = &*real(path, false);
     match mounted(path) {
         Some(Mount::List) => Err(FsError::Exists),
         Some(Mount::In(v, inner)) => {
@@ -1034,6 +1800,7 @@ pub fn mkdir_any(path: &str) -> Result<(), FsError> {
 
 // ลบไฟล์หรือโฟลเดอร์ว่าง (บนดิสก์ FAT ลบจริง ไม่มีถังขยะ)
 pub fn remove_any(path: &str) -> Result<(), FsError> {
+    let path = &*real(path, false);
     match mounted(path) {
         Some(Mount::List) => Err(FsError::ReadOnly),
         Some(Mount::In(v, inner)) => {
@@ -1046,13 +1813,14 @@ pub fn remove_any(path: &str) -> Result<(), FsError> {
         }
         None => {
             let mut fs = FS.lock();
-            if fs.is_dir(path) { fs.rmdir(path) } else { fs.remove(path) }
+            if fs.is_real_dir(path) { fs.rmdir(path) } else { fs.remove(path) }
         }
     }
 }
 
 // เปลี่ยนชื่อ/ย้าย: ดิสก์เดียวกันทำตรง ๆ ข้ามดิสก์ต้องใช้ copy_any + remove_tree_any (งานเบื้องหลัง)
 pub fn rename_any(old: &str, new: &str) -> Result<(), FsError> {
+    let (old, new) = (&*real(old, false), &*real(new, false));
     match (mounted(old), mounted(new)) {
         (None, None) => FS.lock().rename(old, new),
         (Some(Mount::In(a, from)), Some(Mount::In(b, to))) if a == b && !from.is_empty() => {
@@ -1071,14 +1839,14 @@ pub fn cross_disk(a: &str, b: &str) -> bool {
         Some(Mount::List) => Some(usize::MAX),
         None => None,
     };
-    disk(a) != disk(b)
+    disk(&real(a, false)) != disk(&real(b, false))
 }
 
 // ลบทั้งโฟลเดอร์ (ของข้างในก่อน แล้วค่อยตัวโฟลเดอร์)
 pub fn remove_tree_any(path: &str) -> Result<usize, FsError> {
+    let path = &*real(path, false);
     if mounted(path).is_none() {
-        let mut fs = FS.lock();
-        return if fs.is_dir(path) { fs.remove_tree(path).map(|_| 1) } else { fs.remove(path).map(|_| 1) };
+        return FS.lock().remove_tree(path).map(|_| 1);
     }
     let mut count = 0;
     if FS.lock().is_dir(path) {
@@ -1099,10 +1867,16 @@ pub fn copy_any(from: &str, to: &str) -> Result<usize, FsError> {
     if crate::tasks::should_stop() {
         return Err(FsError::Stopped);
     }
+    // อยู่ดิสก์ของเราทั้งคู่: ใช้เนื้อก้อนเดียวกันใน RAM ไม่ต้องก๊อปจริง
+    if !is_mounted(&real(from, true)) && !is_mounted(&real(to, true)) && !FS.lock().exists(to) {
+        warm(&real(from, true));
+        let mut fs = FS.lock();
+        let count = fs.tree(&fs.real(from, true)).len();
+        return fs.copy(from, to).map(|_| count);
+    }
     let is_dir = FS.lock().is_dir(from);
     if !is_dir {
-        let data = read_any(from)?;
-        write_any(to, &data)?;
+        store_any(to, open_any(from)?)?;
         return Ok(1);
     }
     if to == from || to.starts_with(&alloc::format!("{}/", from)) {
@@ -1114,7 +1888,13 @@ pub fn copy_any(from: &str, to: &str) -> Result<usize, FsError> {
     let mut count = 0;
     let entries = FS.lock().list_dir(from);
     for e in entries {
-        count += copy_any(&join(from, &e.name), &join(to, &e.name))?;
+        let (from, to) = (join(from, &e.name), join(to, &e.name));
+        match &e.link {
+            // ทางลัดข้างในโฟลเดอร์: ก๊อปเป็นทางลัด (ตามไปอาจวนไม่จบ) FAT ไม่มีทางลัด ก๊อปเนื้อไฟล์แทน
+            Some(target) if FS.lock().symlink(target, &to).is_ok() => count += 1,
+            Some(_) if e.is_dir => {}
+            _ => count += copy_any(&from, &to)?,
+        }
     }
     Ok(count)
 }

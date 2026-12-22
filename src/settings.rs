@@ -745,10 +745,11 @@ impl Settings {
                 c.fill_rect(Rect::new(bar.x, bar.y, w.clamp(2, bar.w), bar.h), ACCENT);
                 let text = format!("{} used of {}  ({}%)", size(d.used), size(d.capacity), d.used * 100 / d.capacity.max(1));
                 c.draw_text(b.x, y + 46, &text, DIM.now());
-                c.draw_text(b.x, y + 66, "A second copy is kept in case the power fails", DIM.now());
+                c.draw_text(b.x, y + 66, "ext4 with a journal: your files survive a power cut", DIM.now());
             }
-            None if crate::storage::foreign_disk() => {
-                c.draw_text(b.x, y, "The disk belongs to another system and is left alone", TEXT.now());
+            None if crate::storage::problem().is_some() => {
+                let why = crate::storage::problem().unwrap_or("");
+                c.draw_text(b.x, y, &crate::desktop::fit_text(&format!("Not saved: {}", why), b.w), TEXT.now());
                 c.draw_text(b.x, y + 20, "Files are in RAM only and are lost on restart", BAD.now());
             }
             None => {

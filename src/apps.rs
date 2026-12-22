@@ -246,7 +246,7 @@ pub fn commands() -> Vec<(String, String)> {
         let folder = fs::join(&dir, &app.id);
         let fs = FS.lock();
         let Ok(list) = fs.read(&fs::join(&folder, "commands")) else { continue };
-        for line in String::from_utf8_lossy(list).lines() {
+        for line in String::from_utf8_lossy(&list).lines() {
             let Some((program, names)) = line.split_once(": ") else { continue };
             out.extend(names.split(' ').map(|n| (String::from(n), fs::join(&folder, program))));
         }
@@ -265,7 +265,7 @@ pub fn environment() -> (Vec<String>, Vec<String>) {
         let fs = FS.lock();
         let Ok(list) = fs.read(&fs::join(&folder, "commands")) else { continue };
         let here = format!("/{}", folder);
-        for var in String::from_utf8_lossy(list).lines().filter_map(|l| l.strip_prefix("env ")).map(|v| v.replace("$HERE", &here).replace("$HOME", &home)) {
+        for var in String::from_utf8_lossy(&list).lines().filter_map(|l| l.strip_prefix("env ")).map(|v| v.replace("$HERE", &here).replace("$HOME", &home)) {
             let Some((name, value)) = var.split_once('=') else { continue };
             // สองชุดตั้งชื่อเดียวกัน (LD_LIBRARY_PATH): ต่อกันด้วย : แบบ PATH ไม่ใช่ทับกัน
             match vars.iter_mut().find(|v: &&mut String| v.split_once('=').is_some_and(|(n, _)| n == name)) {
@@ -303,7 +303,7 @@ pub fn installed() -> Vec<AppInfo> {
     let mut out = Vec::new();
     for e in fs.list_dir(&dir).iter().filter(|e| e.name.ends_with(".app")) {
         if let Ok(data) = fs.read(&fs::join(&dir, &e.name)) {
-            out.extend(parse(&String::from_utf8_lossy(data)));
+            out.extend(parse(&String::from_utf8_lossy(&data)));
         }
     }
     out.sort_by(|a: &AppInfo, b: &AppInfo| a.name.cmp(&b.name));
@@ -313,9 +313,8 @@ pub fn installed() -> Vec<AppInfo> {
 // ตัวโปรแกรม พร้อมรัน (ตรวจสิทธิ์ x เหมือนรันไฟล์ทั่วไป)
 pub fn program(id: &str) -> Result<Vec<u8>, fs::FsError> {
     let (program, _) = paths(id);
-    let fs = FS.lock();
-    fs.check(&program, fs::X)?;
-    fs.read(&program).map(Vec::from)
+    FS.lock().check(&program, fs::X)?;
+    fs::read_any(&program)
 }
 
 // ---------- หน้าตาของแอป (ชื่อ + ไอคอน) ให้ Dock, แถบชื่อ, Task Manager ใช้ ----------

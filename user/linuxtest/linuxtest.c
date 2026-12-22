@@ -304,7 +304,26 @@ __attribute__((used)) static void start(u64 *sp) {
     S1(87, "a"); S1(80, ".."); 
     check("rmdir", S1(84, "ltdir") == 0, 0);
     check("missing file gives ENOENT", S3(2, "nothing-here", 0, 0) == -2, 0);
-    S1(87, "lt2.txt");
+    /* shortcuts, second names and dates, as on ext4 */
+    check("hard link: two names, one file", S2(86, "lt2.txt", "lt3.txt") == 0 && S2(4, "lt3.txt", &st) == 0 && st.nlink == 2 && st.size == 11, st.nlink);
+    u64 first = st.ino;
+    check("the other name stays after unlink", S1(87, "lt2.txt") == 0 && S2(4, "lt3.txt", &st) == 0 && st.nlink == 1 && st.ino == first, st.nlink);
+    check("symlink and readlink", S2(88, "lt3.txt", "lt4") == 0 && S3(89, "lt4", buffer, 100) == 7 && buffer[6] == 't' && S3(89, "lt3.txt", buffer, 9) == -22, 0);
+    check("stat follows a symlink, lstat does not", S2(4, "lt4", &st) == 0 && st.ino == first && S2(6, "lt4", &st) == 0 && (st.mode & 0170000) == 0120000 && st.size == 7, st.mode);
+    fd = S3(2, "lt4", 0, 0);
+    check("open through a symlink", S3(0, fd, buffer, 100) == 11 && buffer[6] == 'l' && S3(2, "lt4", 0x20000, 0) == -40, fd);
+    S1(3, fd);
+    S2(88, "loop2", "loop1"), S2(88, "loop1", "loop2");
+    check("symlinks in a circle give ELOOP", S3(2, "loop1", 0, 0) == -40, S3(2, "loop1", 0, 0));
+    S1(87, "loop1"), S1(87, "loop2");
+    long when[4] = { 86400, 0, 1000000000, 0 };
+    check("utimensat sets the dates", S4(280, -100, "lt3.txt", when, 0) == 0 && S2(4, "lt3.txt", &st) == 0 && st.rest[2] == 86400 && st.rest[4] == 1000000000, st.rest[4]);
+    S1(87, "lt4");
+    check("unlink a symlink keeps the file", S2(21, "lt3.txt", 0) == 0 && S2(21, "lt4", 0) == -2, 0);
+    fd = S3(2, "tmp1", 0x42, 0600);
+    S3(1, fd, "x", 1), S1(87, "tmp1"), S3(1, fd, "y", 1);
+    check("a deleted open file still works and leaves nothing", S4(17, fd, buffer, 9, 0) == 2 && S1(3, fd) == 0 && S2(21, "tmp1", 0) == -2, 0);
+    S1(87, "lt3.txt");
     if (S0(102) != 0) check("other people's secrets stay closed", S3(2, "/etc/shadow", 0, 0) == -13, S3(2, "/etc/shadow", 0, 0));
 
     /* pipes, devices, time */
