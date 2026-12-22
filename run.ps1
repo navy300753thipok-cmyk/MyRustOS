@@ -1,6 +1,7 @@
 # run.ps1 - start My Rust OS in QEMU with the disk that keeps your files
 #   -cdrom os.iso      : boot from the OS image (build it with .\build.ps1)
 #   -drive disk.img    : the hard disk where files are saved
+#   -smp N             : N CPU cores (up to 4 of the ones this PC has)
 #   -m 512M            : 512 MB of RAM (NetSurf with big web pages needs it)
 #   -nic user,...      : a network card (RTL8139) connected to the internet through Windows
 #                        (QEMU "user networking": router 10.0.2.2, DNS 10.0.2.3, we get 10.0.2.15)
@@ -14,4 +15,5 @@ if (-not (Test-Path $disk)) {
     $stream.SetLength(8MB)
     $stream.Close()
 }
-& $qemu -accel whpx -accel tcg -cdrom $iso -drive "file=$disk,format=raw,index=0,media=disk" -m 512M -nic user,model=rtl8139
+$cores = [Math]::Min(4, [Environment]::ProcessorCount)
+& $qemu -smp $cores -accel whpx -accel tcg -cdrom $iso -drive "file=$disk,format=raw,index=0,media=disk" -m 512M -nic user,model=rtl8139

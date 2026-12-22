@@ -336,7 +336,7 @@ int pthread_barrier_wait(pthread_barrier_t *b) {
     return last ? PTHREAD_BARRIER_SERIAL_THREAD : 0;
 }
 
-/* ---- spin lock (sleeps when it has to wait: with one CPU, spinning only delays the owner) ---- */
+/* ---- spin lock (looks for a moment, then sleeps: the owner may not be running at all) ---- */
 
 int pthread_spin_init(pthread_spinlock_t *l, int shared) { (void)shared; *l = 0; return 0; }
 int pthread_spin_destroy(pthread_spinlock_t *l) { (void)l; return 0; }

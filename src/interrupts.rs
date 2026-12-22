@@ -81,6 +81,21 @@ ISR 45, 0
 ISR 46, 0
 ISR 47, 0
 ISR 48, 0   // 0x30 = yield: งานขอคืน CPU ให้ scheduler (ดู tasks.rs)
+ISR 49, 0
+ISR 50, 0
+ISR 51, 0
+ISR 52, 0
+ISR 53, 0
+ISR 54, 0
+ISR 55, 0
+ISR 56, 0
+ISR 57, 0
+ISR 58, 0
+ISR 59, 0
+ISR 60, 0
+ISR 61, 0
+ISR 62, 0
+ISR 63, 0
 .global isr_stub_128
 ISR 128, 0  // 0x80 = system call จากโปรแกรมผู้ใช้ (ดู process.rs)
 
@@ -130,19 +145,19 @@ isr_common:
     add rsp, 16             // ทิ้งหมายเลข interrupt และ error code
     iretq                   // กลับไปทำงานต่อจุดเดิม (CPU คืน RIP, CS, RFLAGS, RSP, SS ให้)
 
-// ตาราง address ของ stub ทั้ง 49 ตัว ให้โค้ด Rust ใช้ใส่ IDT
+// ตาราง address ของ stub ทั้ง 64 ตัว ให้โค้ด Rust ใช้ใส่ IDT
 .section .rodata
 .global isr_table
 .balign 8
 isr_table:
-.irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48
+.irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
     .quad isr_stub_\n
 .endr
 .section .text
 "#
 );
 
-const STUB_COUNT: usize = 49;
+const STUB_COUNT: usize = 64; // 0-31 exception, 32-47 อุปกรณ์ผ่าน PIC, 48 = ยก CPU, 49-63 = Local APIC (apic.rs)
 
 // extern = "มีของชิ้นนี้อยู่ที่อื่น (ใน assembly) ตัวลิงก์จะหาให้"
 extern "C" {
@@ -229,7 +244,14 @@ pub fn init() {
         let mut syscall = IdtEntry::new(isr_stub_128 as *const () as u64, IST_INTERRUPTS);
         syscall.type_attr = 0xEE;
         (*idt)[SYSCALL_VECTOR as usize] = syscall;
-        let pointer = TablePointer { limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16, base: idt as u64 };
+    }
+    load();
+}
+
+// ให้คอร์ที่เรียกใช้ตาราง interrupt นี้ (ตารางเดียวใช้ร่วมทุกคอร์)
+pub fn load() {
+    unsafe {
+        let pointer = TablePointer { limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16, base: &raw const IDT as u64 };
         asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
     }
 }
@@ -301,6 +323,21 @@ extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame, fx: *mut u8) {
                 _ => {}
             }
         }
+        // ---------- จาก Local APIC (มีเมื่อใช้หลายคอร์) ----------
+        crate::apic::TIMER_VECTOR => {
+            crate::apic::end_of_interrupt();
+            if frame.cs & 3 == 3 || tasks::current_is_user() {
+                crate::profile::sample(frame.rip);
+            }
+            tasks::on_interrupt(frame, fx, Event::Timer);
+        }
+        crate::apic::KICK_VECTOR => {
+            crate::apic::end_of_interrupt();
+            tasks::on_interrupt(frame, fx, Event::Kick);
+        }
+        crate::apic::HALT_VECTOR => loop {
+            unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
+        },
         tasks::YIELD_VECTOR => tasks::on_interrupt(frame, fx, Event::Yield),
         SYSCALL_VECTOR => crate::process::trap(frame, fx),
         _ => {}

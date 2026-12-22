@@ -103,6 +103,31 @@ pub fn modules(info_addr: usize, mut visit: impl FnMut(usize, usize)) {
     });
 }
 
+// แท็ก 15 (หรือ 14 แบบเก่า): สำเนา RSDP ของ ACPI ที่ตัวบูตหามาให้ (acpi.rs ใช้) คืนที่อยู่ของสำเนา
+pub fn rsdp(info_addr: usize) -> Option<usize> {
+    let mut found = None;
+    for_each_tag(info_addr, |kind, tag, _size| {
+        if kind == 15 || (kind == 14 && found.is_none()) {
+            found = Some(tag + 8);
+        }
+        kind == 15
+    });
+    found
+}
+
+// แท็ก 1 = ข้อความที่ต่อท้ายชื่อเคอร์เนลในเมนูบูต มีคำนี้ไหม (เช่น "cores=1")
+pub fn has_option(info_addr: usize, option: &str) -> bool {
+    let mut found = false;
+    for_each_tag(info_addr, |kind, tag, size| {
+        if kind == 1 && size > 8 {
+            let text = unsafe { core::slice::from_raw_parts((tag + 8) as *const u8, size - 8) };
+            found = text.windows(option.len()).any(|w| w == option.as_bytes());
+        }
+        found
+    });
+    found
+}
+
 // ไล่ดูแท็กจนเจอแท็ก framebuffer
 pub fn find_framebuffer(info_addr: usize) -> Option<FramebufferInfo> {
     let mut found = None;

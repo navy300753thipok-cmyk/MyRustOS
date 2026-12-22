@@ -44,6 +44,20 @@ struct SystemTable {
     error_out: *mut c_void,
     runtime_services: *mut c_void,
     boot_services: *mut BootServices,
+    table_entries: usize, // ตารางของ firmware (เราหาแค่ ACPI)
+    tables: *const ConfigurationTable,
+}
+
+#[repr(C)]
+struct ConfigurationTable {
+    guid: Guid,
+    table: *const u8,
+}
+
+#[repr(C)]
+struct TextInput {
+    reset: usize,
+    read_key: extern "efiapi" fn(*mut TextInput, *mut [u16; 2]) -> Status, // [รหัสแป้นพิเศษ, ตัวอักษร]
 }
 
 #[repr(C)]
@@ -69,9 +83,20 @@ const SET_WATCHDOG_TIMER: usize = 29;
 const LOCATE_PROTOCOL: usize = 37;
 
 #[repr(C)]
+#[derive(PartialEq)]
 struct Guid(u32, u16, u16, [u8; 8]);
 
 const GOP_GUID: Guid = Guid(0x9042_a9de, 0x23dc, 0x4a38, [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a]);
+
+// RSDP = จุดเริ่มของตาราง ACPI (เคอร์เนลใช้หาจำนวนคอร์ของ CPU) รุ่นใหม่ / รุ่นเก่า
+const ACPI2_GUID: Guid = Guid(0x8868_e871, 0xe4f1, 0x11d3, [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81]);
+const ACPI1_GUID: Guid = Guid(0xeb9d_2d30, 0x2d88, 0x11d3, [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d]);
+
+fn find_rsdp(st: *mut SystemTable) -> Option<(*const u8, usize)> {
+    let tables = unsafe { core::slice::from_raw_parts((*st).tables, (*st).table_entries) };
+    let find = |guid: &Guid| tables.iter().find(|t| t.guid == *guid).map(|t| t.table);
+    find(&ACPI2_GUID).map(|t| (t, 36)).or_else(|| find(&ACPI1_GUID).map(|t| (t, 20)))
+}
 
 #[repr(C)]
 struct Gop {
@@ -128,6 +153,25 @@ fn print(st: *mut SystemTable, text: &str) {
         let out = (*st).console_out;
         ((*out).output_string)(out, buffer.as_ptr());
     }
+}
+
+// ทางถอย: ถ้าเครื่องมีปัญหากับการใช้หลายคอร์ กด 1 ตอนบูตเพื่อใช้คอร์เดียว
+fn wants_one_core(st: *mut SystemTable) -> bool {
+    print(st, "Press 1 now to use only one CPU core.\n");
+    let stall = boot_fn!(st, STALL, extern "efiapi" fn(usize) -> Status);
+    let input = unsafe { (*st).console_in } as *mut TextInput;
+    if input.is_null() {
+        return false;
+    }
+    for _ in 0..20 {
+        let mut key = [0u16; 2];
+        if unsafe { ((*input).read_key)(input, &mut key) } == SUCCESS && key[1] == '1' as u16 {
+            print(st, "Using one core.\n");
+            return true;
+        }
+        stall(50_000);
+    }
+    false
 }
 
 fn fail(st: *mut SystemTable, text: &str) -> Status {
@@ -253,6 +297,9 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
         PLAN = Plan { entry, info_address, staging, page_tables: tables, stack_top: stack + 16 * 4096, info_length: 0 };
     }
 
+    let one_core = wants_one_core(st);
+    let rsdp = find_rsdp(st);
+
     // 2) จอ: หา GOP แล้วเลือกโหมด 1024x768 (ถ้ามี) ไม่งั้นโหมดใหญ่สุดที่ไม่เกิน 1920x1200
     let locate = boot_fn!(st, LOCATE_PROTOCOL, extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status);
     let mut gop: *mut c_void = null_mut();
@@ -365,6 +412,23 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
             put8(at + 16 + i, *b);
         }
         at += 32;
+
+        // แท็ก 1: ตัวเลือกของเคอร์เนล
+        if one_core {
+            put32(at, 1);
+            put32(at + 4, 8 + 8);
+            for (i, b) in b"cores=1\0".iter().enumerate() {
+                put8(at + 8 + i, *b);
+            }
+            at += 16;
+        }
+        // แท็ก 15 (หรือ 14 = รุ่นเก่า): สำเนา RSDP
+        if let Some((table, length)) = rsdp {
+            put32(at, if length == 36 { 15 } else { 14 });
+            put32(at + 4, 8 + length as u32);
+            core::ptr::copy_nonoverlapping(table, base.add(at + 8), length);
+            at += (8 + length + 7) & !7;
+        }
 
         // แท็ก 6: แผนที่หน่วยความจำ (รวมช่องที่ติดกันและชนิดเดียวกันเป็นช่องเดียว)
         let tag = at;

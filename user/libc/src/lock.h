@@ -28,6 +28,12 @@ static inline struct __thread_data *__self(void) {
 
 /* futex lock: 0 free, 1 taken, 2 taken and somebody sleeps. No system call unless threads really collide. */
 static inline void __lock_wait(volatile int *l, int c) {
+    /* the owner may be running on another core and about to finish: look for a moment before sleeping */
+    for (int i = 0; i < 100 && c == 1; i++) {
+        __builtin_ia32_pause();
+        c = 0;
+        if (__atomic_compare_exchange_n(l, &c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    }
     if (c != 2) c = __atomic_exchange_n(l, 2, __ATOMIC_ACQUIRE);
     while (c != 0) {
         __syscall(SYS_FUTEX_WAIT, (long)l, 2, -1, 0);

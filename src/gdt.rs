@@ -13,6 +13,19 @@
 
 use core::arch::asm;
 
+// แต่ละคอร์มี TSS + stack ของ interrupt ของตัวเอง (สองคอร์เกิด interrupt พร้อมกันได้ ใช้ stack เดียวกัน = พัง)
+// GDT ใช้ร่วมกัน: คอร์แรกใช้ช่อง TSS เดิม (0x10) คอร์ที่เหลือต่อท้ายตั้งแต่ 0x30
+// แถมได้วิธีรู้ว่า "ตอนนี้อยู่คอร์ไหน": คำสั่ง str อ่านว่าคอร์นี้โหลด TSS ช่องไหนไว้ โปรแกรม ring 3 แก้ค่านี้ไม่ได้
+pub const MAX_CPUS: usize = 32;
+const EXTRA_TSS: u16 = 0x30;
+
+// หมายเลขคอร์ 0..MAX_CPUS เชื่อได้เฉพาะตอนปิด interrupt (เปิดอยู่ = อาจถูกย้ายไปคอร์อื่นหลังถามเสร็จ)
+pub fn cpu_id() -> usize {
+    let selector: u16;
+    unsafe { asm!("str {0:x}", out(reg) selector, options(nomem, nostack, preserves_flags)) };
+    if selector < EXTRA_TSS { 0 } else { ((selector - EXTRA_TSS) / 16) as usize + 1 }
+}
+
 // ตำแหน่งใน IST (CPU นับเริ่มที่ 1, 0 = ไม่สลับ stack)
 pub const IST_INTERRUPTS: u8 = 1;
 pub const IST_DOUBLE_FAULT: u8 = 2;
@@ -45,18 +58,55 @@ struct TaskStateSegment {
 // static mut = ตัวแปร global ที่แก้ได้ การเข้าถึงต้องอยู่ใน unsafe เพราะ Rust เช็กไม่ได้ว่าใครใช้พร้อมกัน
 // ที่นี่ปลอดภัยเพราะเขียนแค่ครั้งเดียวตอนบูต ก่อนเปิด interrupt
 // เข้าถึงผ่าน &raw const / &raw mut (ได้ pointer ดิบ) แทนการยืม & ซึ่ง Rust เตือนว่าเสี่ยงกับ static mut
-static mut TSS: TaskStateSegment = TaskStateSegment {
+static mut TSS: [TaskStateSegment; MAX_CPUS] = [const { TaskStateSegment {
     reserved0: 0,
     rsp: [0; 3],
     reserved1: 0,
     ist: [0; 7],
     reserved2: 0,
     reserved3: 0,
-    iomap_base: 104, // = ขนาด TSS แปลว่าไม่มีตารางสิทธิ์ I/O port
-};
+    iomap_base: 0, // เติมใน describe_tss
+} }; MAX_CPUS];
 
-// GDT 6 ช่อง: ว่าง, โค้ด 64 บิต, TSS (16 ไบต์ กินสองช่อง), ข้อมูลของ user, โค้ดของ user
-static mut GDT: [u64; 6] = [0; 6];
+// GDT: ว่าง, โค้ด 64 บิต, TSS คอร์แรก (16 ไบต์ กินสองช่อง), ข้อมูลของ user, โค้ดของ user, แล้ว TSS ของคอร์ที่เหลือ
+const GDT_SIZE: usize = 6 + 2 * (MAX_CPUS - 1);
+static mut GDT: [u64; GDT_SIZE] = [0; GDT_SIZE];
+
+// เติม TSS ของคอร์ cpu แล้วคืน descriptor สองช่องที่ชี้ไปหามัน
+fn describe_tss(cpu: usize, interrupt_top: u64, double_fault_top: u64) -> (u64, u64) {
+    unsafe {
+        let tss = &raw mut TSS[cpu]; // &raw mut = pointer ดิบไปที่ static (ไม่ใช่การยืม)
+        (*tss).ist[IST_INTERRUPTS as usize - 1] = interrupt_top;
+        (*tss).ist[IST_DOUBLE_FAULT as usize - 1] = double_fault_top;
+        (*tss).iomap_base = 104; // = ขนาด TSS แปลว่าไม่มีตารางสิทธิ์ I/O port
+        // descriptor ของ TSS: กระจาย address และขนาดลงบิตต่าง ๆ ตามสเปก (รูปแบบเก่าตั้งแต่ยุค 286)
+        let base = tss as u64;
+        let limit = (core::mem::size_of::<TaskStateSegment>() - 1) as u64;
+        let low = (limit & 0xFFFF)
+            | ((base & 0xFF_FFFF) << 16)
+            | (0x89 << 40) // present + ชนิด "64-bit TSS ที่ว่างอยู่"
+            | (((limit >> 16) & 0xF) << 48)
+            | (((base >> 24) & 0xFF) << 56);
+        (low, base >> 32)
+    }
+}
+
+// คอร์แรกเตรียม TSS + stack ให้คอร์ใหม่ก่อนปลุก (คอร์ใหม่ยังขอ heap เองไม่ได้)
+pub fn prepare_cpu(cpu: usize) {
+    let top = |size: usize| (alloc::vec![0u8; size].leak().as_ptr() as u64 + size as u64) & !15;
+    let (low, high) = describe_tss(cpu, top(64 * 1024), top(16 * 1024));
+    let slot = (EXTRA_TSS / 8) as usize + 2 * (cpu - 1);
+    unsafe {
+        let gdt = &raw mut GDT;
+        (*gdt)[slot] = low;
+        (*gdt)[slot + 1] = high;
+    }
+}
+
+// คอร์ใหม่โหลด GDT ร่วม + TSS ของตัวเอง
+pub fn load_cpu(cpu: usize) {
+    load_table(EXTRA_TSS + 16 * (cpu as u16 - 1));
+}
 
 // รูปแบบที่คำสั่ง lgdt/lidt ต้องการ: ขนาดตาราง - 1 แล้วตามด้วย address
 #[repr(C, packed)]
@@ -70,30 +120,27 @@ pub fn init() {
         // address ของปลายบนสุด stack (stack โตลงล่าง จึงเริ่มจากปลายบน)
         let interrupt_top = &raw const INTERRUPT_STACK as u64 + 64 * 1024;
         let double_fault_top = &raw const DOUBLE_FAULT_STACK as u64 + 16 * 1024;
-        let tss = &raw mut TSS; // &raw mut = pointer ดิบไปที่ static (ไม่ใช่การยืม)
-        (*tss).ist[IST_INTERRUPTS as usize - 1] = interrupt_top;
-        (*tss).ist[IST_DOUBLE_FAULT as usize - 1] = double_fault_top;
+        let (tss_low, tss_high) = describe_tss(0, interrupt_top, double_fault_top);
 
         // descriptor ของโค้ด 64 บิต: present, ring 0, executable, readable, long mode
         let code = (1u64 << 41) | (1 << 43) | (1 << 44) | (1 << 47) | (1 << 53);
-
-        // descriptor ของ TSS: กระจาย address และขนาดลงบิตต่าง ๆ ตามสเปก (รูปแบบเก่าตั้งแต่ยุค 286)
-        let base = tss as u64;
-        let limit = (core::mem::size_of::<TaskStateSegment>() - 1) as u64;
-        let tss_low = (limit & 0xFFFF)
-            | ((base & 0xFF_FFFF) << 16)
-            | (0x89 << 40) // present + ชนิด "64-bit TSS ที่ว่างอยู่"
-            | (((limit >> 16) & 0xF) << 48)
-            | (((base >> 24) & 0xFF) << 56);
-        let tss_high = base >> 32;
 
         let gdt = &raw mut GDT;
         // ของ user: DPL (บิต 45-46) = 3 โปรแกรม ring 3 จึงใช้ได้ (data: present + writable + ไม่ใช่ระบบ)
         let user_data = (1u64 << 41) | (1 << 44) | (3 << 45) | (1 << 47);
         let user_code = code | (3 << 45);
-        *gdt = [0, code, tss_low, tss_high, user_data, user_code];
+        for (i, value) in [0, code, tss_low, tss_high, user_data, user_code].into_iter().enumerate() {
+            (*gdt)[i] = value;
+        }
+    }
+    load_table(TSS_SELECTOR);
+}
 
-        let pointer = TablePointer { limit: (core::mem::size_of::<[u64; 6]>() - 1) as u16, base: gdt as u64 };
+// ให้คอร์ที่เรียกใช้ GDT ของเรา และ TSS ช่อง tss_selector
+fn load_table(tss_selector: u16) {
+    unsafe {
+        let gdt = &raw const GDT;
+        let pointer = TablePointer { limit: (GDT_SIZE * 8 - 1) as u16, base: gdt as u64 };
         asm!("lgdt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
 
         // โหลด CS ใหม่ให้ชี้ GDT ใหม่: เปลี่ยน CS ตรง ๆ ไม่ได้ ต้องใช้ "far return"
@@ -110,6 +157,6 @@ pub fn init() {
         );
 
         // บอก CPU ว่า TSS อยู่ช่องไหนของ GDT
-        asm!("ltr {0:x}", in(reg) TSS_SELECTOR, options(nostack, preserves_flags));
+        asm!("ltr {0:x}", in(reg) tss_selector, options(nostack, preserves_flags));
     }
 }

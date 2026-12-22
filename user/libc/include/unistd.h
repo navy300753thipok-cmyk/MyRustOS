@@ -28,6 +28,8 @@ uid_t geteuid(void);
 long sysconf(int name);
 #define _SC_PAGESIZE 30
 #define _SC_PAGE_SIZE 30
+#define _SC_NPROCESSORS_CONF 83
+#define _SC_NPROCESSORS_ONLN 84
 int fsync(int fd);
 ssize_t pread(int fd, void *buf, size_t n, off_t at);
 ssize_t pwrite(int fd, const void *buf, size_t n, off_t at);

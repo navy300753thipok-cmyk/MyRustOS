@@ -30,8 +30,19 @@ impl Write for SerialWriter {
     }
 }
 
+static LOCK: crate::spin::SpinLock<()> = crate::spin::SpinLock::new(());
+
 pub fn _print(args: fmt::Arguments) {
-    // serial ไม่มีสถานะต้องจำ (ไม่มีแถว ไม่มีคอลัมน์) จึงยังไม่ต้องล็อก
-    // แต่ถ้าสองที่ส่งพร้อมกัน ตัวอักษรอาจสลับกันได้ ค่อยเพิ่มกุญแจตอนทำ interrupt ถ้าจำเป็น
+    // หลายคอร์พิมพ์พร้อมกันได้: รอคิวกัน ข้อความจะได้ไม่ปนกัน
+    // แต่รอไม่ตลอดไป เพราะ panic อาจเกิดขณะมีคนถือกุญแจนี้อยู่ แล้วเราต้องยังพิมพ์สาเหตุออกไปได้
+    let mut guard = None;
+    for _ in 0..20_000 {
+        guard = LOCK.try_lock();
+        if guard.is_some() {
+            break;
+        }
+        crate::tasks::relax();
+    }
     let _ = SerialWriter.write_fmt(args);
+    drop(guard);
 }

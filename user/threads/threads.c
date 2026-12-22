@@ -3,7 +3,8 @@
    threads crash    one thread reads address 0: the whole program must end, the OS must not
    threads badptr   one thread gives the kernel a bad address: same
    threads exit     a thread calls exit(5) while others work and sleep
-   threads hang     never ends (try Ctrl+C) */
+   threads hang     never ends (try Ctrl+C)
+   threads speed    the same work with 1, 2, 4 ... threads: shows what more CPU cores bring */
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
@@ -12,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <myos.h>
 
 #define N 8
@@ -184,7 +186,39 @@ static void *crasher(void *a) { myos_sleep_ms(300); return (void *)(long)*(volat
 static void *bad_pointer(void *a) { myos_sleep_ms(300); return (void *)write(1, (void *)0x400030000000, 100); }
 static void *exiter(void *a) { (void)a; myos_sleep_ms(300); exit(5); }
 
+static int parts;
+static long steps = 10000000;
+static double part_sum[64];
+static void *work(void *a) {
+    double sum = 0;
+    for (long i = (long)a; i < steps; i += parts) sum += 1.0 / ((double)i * i + 1);
+    part_sum[(long)a] = sum;
+    return 0;
+}
+static int speed(void) {
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    unsigned long one = 0;
+    printf("%ld CPU cores\n", cores);
+    /* our clock moves in 10 ms steps: make the work long enough (over half a second) to measure */
+    for (parts = 1; one < 600; steps *= 2) {
+        unsigned long start = myos_uptime_ms();
+        run(work, 1);
+        one = myos_uptime_ms() - start;
+    }
+    for (parts = 1; parts <= 2 * cores && parts <= 32; parts *= 2) {
+        unsigned long start = myos_uptime_ms();
+        run(work, parts);
+        unsigned long ms = myos_uptime_ms() - start;
+        double sum = 0;
+        for (int i = 0; i < parts; i++) sum += part_sum[i];
+        if (parts == 1) one = ms;
+        printf("%2d threads: %5lu ms  %.2fx  (sum %.9f)\n", parts, ms, (double)one / (ms ? ms : 1), sum);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "speed")) return speed();
     if (argc > 1) {
         void *(*last)(void *) = !strcmp(argv[1], "crash") ? crasher : !strcmp(argv[1], "badptr") ? bad_pointer
                               : !strcmp(argv[1], "exit") ? exiter : sleeper;

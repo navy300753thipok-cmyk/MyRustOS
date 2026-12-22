@@ -746,6 +746,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             tasks::yield_now();
             0
         }
+        40 => tasks::cores() as i64,
         _ => -1, // ไม่รู้จักบริการนี้
     }
 }

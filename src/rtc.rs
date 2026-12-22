@@ -73,7 +73,11 @@ fn from_bcd(value: u8) -> u8 {
     (value >> 4) * 10 + (value & 0x0F)
 }
 
+// อ่านหนึ่งค่า = เขียนเลขช่องแล้วอ่านผล สองคอร์ทำพร้อมกันจะได้ค่าของช่องผิด จึงต้องทีละคน
+static LOCK: crate::spin::SpinLock<()> = crate::spin::SpinLock::new(());
+
 pub fn now() -> DateTime {
+    let _guard = LOCK.lock();
     // อ่านจนได้สองรอบติดกันที่ตรงกัน
     let mut raw = read_raw();
     loop {

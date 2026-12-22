@@ -15,7 +15,10 @@ extern crate alloc;
 mod vga;
 #[macro_use]
 mod serial;
+mod acpi;
 mod ahci;
+mod apic;
+mod smp;
 mod ata;
 mod disk;
 mod usb;
@@ -172,6 +175,14 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     });
     // งานระบบ "net": หาการ์ดแลน ขอ IP (DHCP) แล้วคอยรับข้อมูลจากเครือข่ายไปตลอด
     tasks::spawn("net", false, net::run);
+    // งาน "smp": ปลุกคอร์อื่นของ CPU (เลือกเมนู "one core" ตอนบูตเพื่อข้าม ถ้าเครื่องไหนมีปัญหา)
+    let cores = if multiboot::has_option(multiboot_info, "cores=1") { alloc::vec::Vec::new() } else { acpi::cpus(multiboot_info) };
+    serial_println!("smp: firmware lists {} core(s)", cores.len());
+    if cores.len() > 1 {
+        if let Some(task) = tasks::spawn("smp", false, || smp::start(cores)) {
+            tasks::release(task);
+        }
+    }
     serial_println!("tasks: scheduler ready");
 
     // ---------- โหมดกราฟิก ----------
@@ -412,6 +423,7 @@ fn panic(info: &PanicInfo) -> ! {
     // panic ในงานเบื้องหลัง: ปิดแค่งานนั้น (ฟังก์ชันนี้ไม่กลับมาถ้าเป็นงานแบบนั้น)
     tasks::crash_from_panic(format_args!("panic: {}", info.message()));
     unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    apic::halt_others(); // คอร์อื่นหยุดด้วย ไม่งั้นเขียนทับข้อความบนจอ และทำงานต่อด้วยข้อมูลที่อาจเสียแล้ว
     serial_println!("KERNEL PANIC: {}", info);
     if let Some(screen) = framebuffer::panic_screen() {
         let mut message: StrBuf<512> = StrBuf::new();

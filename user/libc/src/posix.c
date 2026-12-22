@@ -173,7 +173,10 @@ int select(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *timeout) {
 pid_t getpid(void) { return (pid_t)__syscall(SYS_GETPID, 0, 0, 0, 0); }
 uid_t getuid(void) { return 0; }
 uid_t geteuid(void) { return 0; }
-long sysconf(int name) { return name == _SC_PAGESIZE ? 4096 : -1; }
+long sysconf(int name) {
+    if (name == _SC_NPROCESSORS_ONLN || name == _SC_NPROCESSORS_CONF) return __syscall(SYS_CORES, 0, 0, 0, 0);
+    return name == _SC_PAGESIZE ? 4096 : -1;
+}
 int setenv(const char *name, const char *value, int overwrite) { (void)name; (void)value; (void)overwrite; return 0; }
 int unsetenv(const char *name) { (void)name; return 0; }
 long random(void) { return rand(); }

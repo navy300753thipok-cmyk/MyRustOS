@@ -91,6 +91,7 @@ const HELP: &str = "Commands:
   calc [EXPR]       calculate, e.g. calc (2+3)*4/3  (no EXPR = open app)
 Background jobs (run while you keep working):
   primes N, sleep N, spin, crashjob, panicjob
+  cores             how busy each CPU core is
   ps, kill PID, top  list tasks / stop one / open System Monitor
 Disks: mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
 Sound (PC speaker): beep [HZ] [MS], play [NOTES]  e.g. play C D E F G:2 - C5
@@ -105,7 +106,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "snake", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "netsettings", "primes", "sleep", "spin", "beep", "play", "mount",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "snake", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "netsettings", "primes", "sleep", "spin", "beep", "play", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "mines", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
@@ -978,6 +979,12 @@ impl Terminal {
                     let _ = writeln!(self, "MyRustOS myos 0.1.0 x86_64");
                 } else {
                     let _ = writeln!(self, "MyRustOS");
+                }
+            }
+            "cores" => {
+                for (i, load) in tasks::core_load().into_iter().enumerate() {
+                    let bar = "#".repeat(load as usize / 5);
+                    let _ = writeln!(self, "core {:2}  {:3}%  {}", i, load, bar);
                 }
             }
             "whoami" => {

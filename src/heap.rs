@@ -306,3 +306,9 @@ pub fn self_test() -> bool {
     let after = stats();
     after.used == before.used && after.free_blocks == before.free_blocks && after.allocations == before.allocations
 }
+
+// ช่วงนี้เป็น RAM ที่ใช้ได้ทั้งช่วงไหม (ตามแผนที่ของตัวบูต)
+pub fn is_ram(base: u64, length: u64) -> bool {
+    let regions = REGIONS.lock();
+    regions.0[..regions.1].iter().any(|r| r.kind == 1 && base >= r.base && base + length <= r.base + r.length)
+}
