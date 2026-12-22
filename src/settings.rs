@@ -86,6 +86,7 @@ pub struct Settings {
     message: Option<(bool, String)>, // (สำเร็จไหม, ข้อความ)
     sample: String,                  // ช่องลองพิมพ์ในหน้าภาษา
     wallpaper: usize,
+    up: u64, // วินาทีที่เปิดเครื่องมา (หน้า About)
     width: i32,
     height: i32,
 }
@@ -103,6 +104,7 @@ impl Settings {
             message: None,
             sample: String::new(),
             wallpaper: wallpaper::load(),
+            up: 0,
             width: PIXEL_WIDTH,
             height: PIXEL_HEIGHT,
         };
@@ -130,7 +132,9 @@ impl Settings {
 
     // เรียกทุกรอบ: true = ต้องวาดใหม่
     pub fn update(&mut self, now: u64) -> bool {
-        let network = self.network.update(now) && self.page == Page::Network;
+        let up = now / crate::pic::TIMER_HZ;
+        let clock = core::mem::replace(&mut self.up, up) != up && self.page == Page::About;
+        let network = (self.network.update(now) && self.page == Page::Network) || clock;
         let Some(result) = self.waiting.as_ref().and_then(|a| a.lock().take()) else { return network };
         self.waiting = None;
         match result {
@@ -484,7 +488,7 @@ impl Settings {
         c.draw_text(b.x + 72, b.y + 58, "My Rust OS 0.1", TEXT);
         c.draw_text(b.x + 72, b.y + 78, "A Unix-like hobby OS written in Rust", DIM);
         let heap = crate::heap::stats();
-        let up = crate::pic::ticks() / crate::pic::TIMER_HZ;
+        let up = self.up;
         let (sw, sh) = crate::framebuffer::screen_size();
         let lines = [
             ("Processor", format!("{} core{}, x86_64", tasks::cores(), if tasks::cores() == 1 { "" } else { "s" })),

@@ -62,3 +62,49 @@ pub fn map_device(address: u64, size: u64) {
     // โหลด CR3 ใหม่ = ล้างความจำตารางหน้าเก่าใน CPU (TLB)
     unsafe { core::arch::asm!("mov rax, cr3", "mov cr3, rax", out("rax") _) };
 }
+
+// ---------- write-combining สำหรับหน่วยความจำจอ ----------
+// หน่วยความจำของอุปกรณ์ปกติเป็นแบบ "ห้าม cache": CPU ต้องส่งทุกคำสั่งเขียนออกไปทีละชิ้นแล้วรอ ช้ามาก
+// write-combining (WC) = ให้ CPU สะสมการเขียนที่ติดกันไว้จนเต็ม 64 ไบต์แล้วส่งทีเดียว เหมาะกับจอเพราะเราแค่เขียน ไม่อ่าน
+// บอก CPU ผ่านตาราง PAT (Page Attribute Table) 8 ช่อง: ช่อง 4 เดิมซ้ำกับช่อง 0 เราเปลี่ยนเป็น WC
+// แล้วตั้งบิต 12 ในหน้าใหญ่ 2 MiB ที่เป็นจอ ให้ใช้ช่อง 4
+
+const PAT_REGISTER: u32 = 0x277;
+const HUGE_PAT: u64 = 1 << 12;
+
+fn has_pat() -> bool {
+    core::arch::x86_64::__cpuid(1).edx & (1 << 16) != 0
+}
+
+// ทุกคอร์ต้องตั้งเหมือนกัน (smp.rs เรียกบนคอร์ใหม่)
+pub fn setup_pat() {
+    if has_pat() {
+        let value = crate::apic::read_msr(PAT_REGISTER);
+        crate::apic::write_msr(PAT_REGISTER, value & !(0xFF << 32) | 1 << 32); // 1 = write-combining
+    }
+}
+
+// เปิด/ปิด WC ให้ช่วงนี้ คืน true ถ้าเป็น WC แล้ว (ช่วงต้องเป็นหน่วยความจำจอล้วน ๆ)
+// แตะจอจากคอร์แรกเท่านั้น จึงล้าง TLB แค่คอร์นี้พอ
+pub fn set_write_combining(address: u64, size: u64, on: bool) -> bool {
+    if !has_pat() || address == 0 || address + size > 1 << 32 {
+        return false;
+    }
+    let _guard = LOCK.lock();
+    let first = address & !0x1F_FFFF;
+    // หน้า 2 MiB ที่คาบเกี่ยวกับ RAM ปกติ: ไม่แตะ (WC กับ RAM ทำให้ลำดับการเขียนเพี้ยน)
+    if (first..address + size).step_by(0x20_0000).any(|page| crate::heap::is_ram(page, 4096)) {
+        return false;
+    }
+    for page in (first..address + size).step_by(0x20_0000) {
+        unsafe {
+            let p3 = (*(cr3() as *const u64) & ADDRESS) as *const u64;
+            let p2 = (*p3.add((page >> 30) as usize & 0x1FF) & ADDRESS) as *mut u64;
+            let entry = p2.add((page >> 21) as usize & 0x1FF);
+            *entry = if on { *entry | HUGE_PAT } else { *entry & !HUGE_PAT };
+        }
+    }
+    // wbinvd = เขียนของใน cache กลับแล้วทิ้ง (ของเก่าของช่วงนี้อาจค้างอยู่แบบเดิม)
+    unsafe { core::arch::asm!("wbinvd", "mov rax, cr3", "mov cr3, rax", out("rax") _) };
+    on
+}

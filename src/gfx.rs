@@ -6,7 +6,13 @@
 // - stride = จำนวนพิกเซลต่อหนึ่งแถวในหน่วยความจำ (อาจมากกว่าความกว้างที่มองเห็น)
 // - พิกัดใช้ i32 (ติดลบได้) เพราะหน้าต่างอาจถูกลากจนเลยขอบจอ ส่วนที่อยู่นอกจอจะถูกตัดทิ้ง (clipping)
 
+// - SIMD (Single Instruction, Multiple Data) = คำสั่ง CPU ที่คำนวณหลายค่าพร้อมกัน CPU 64 บิตทุกตัวมีชุด SSE2:
+//   รีจิสเตอร์กว้าง 128 บิต = 4 พิกเซลต่อคำสั่ง ใช้กับงานที่ทำซ้ำทุกจุด (ผสมสี ตัวหนังสือ)
+//   ทุกฟังก์ชันที่เร่งแล้วยังเก็บแบบทีละจุดไว้คู่กัน ใช้กับเศษท้ายแถว และใช้เทียบว่าภาพเหมือนกันทุกจุด (self_test)
+
 use crate::font::{FONT, GLYPH_HEIGHT, GLYPH_WIDTH};
+use core::arch::x86_64::*;
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::font_thai::THAI_FONT;
 
 // รหัสตัวอักษรในฟอนต์ของเรา (glyph) 16 บิต:
@@ -132,24 +138,45 @@ impl Rect {
 // 'a = lifetime: Canvas ยืมก้อนพิกเซลมา จึงมีอายุได้ไม่เกินเจ้าของก้อนนั้น
 pub struct Canvas<'a> {
     pixels: &'a mut [u32],
-    width: usize,
-    height: usize,
     stride: usize,
     format: PixelFormat,
     // พื้นที่ที่อนุญาตให้วาด (clip): ตอนวาดเฉพาะส่วนที่เปลี่ยน ทุกอย่างนอกกรอบนี้ถูกข้ามทันที
     // เช่น ลากขอบหน้าต่างเล็ก ๆ ไม่ต้องเสียเวลาระบายพื้นหลังทั้งจอ = ลื่นขึ้นมาก
     clip: Rect,
+    // ผืนนี้อาจเป็นแค่ "แถบ" หนึ่งของจอ (แบ่งวาดหลายคอร์): pixels เริ่มที่แถว top และวาดออกนอก area ไม่ได้
+    top: usize,
+    area: Rect,
+    fast: bool,
 }
+
+// ปิดได้เฉพาะตอนวัดเวลาเทียบ (คำสั่ง gfxbench)
+pub static FAST: AtomicBool = AtomicBool::new(true);
 
 impl<'a> Canvas<'a> {
     pub fn new(pixels: &'a mut [u32], width: usize, height: usize, stride: usize, format: PixelFormat) -> Canvas<'a> {
-        let clip = Rect::new(0, 0, width as i32, height as i32);
-        Canvas { pixels, width, height, stride, format, clip }
+        Canvas::band(pixels, width, 0, height, stride, format)
+    }
+
+    // แถบแนวนอนของจอ แถว top ถึง top + rows พิกัดที่ใช้วาดยังเป็นพิกัดของทั้งจอเหมือนเดิม
+    // แต่ละคอร์ได้ slice คนละช่วง Rust จึงรับรองได้ว่าไม่มีสองคอร์เขียนจุดเดียวกัน
+    pub fn band(pixels: &'a mut [u32], width: usize, top: usize, rows: usize, stride: usize, format: PixelFormat) -> Canvas<'a> {
+        let area = Rect::new(0, top as i32, width as i32, rows as i32);
+        Canvas { pixels, stride, format, clip: area, top, area, fast: FAST.load(Ordering::Relaxed) }
+    }
+
+    // ตำแหน่งในก้อนพิกเซลของจุด (x, y)
+    fn at(&self, x: i32, y: i32) -> usize {
+        (y as usize - self.top) * self.stride + x as usize
+    }
+
+    // สีเรียงแบบ 0x00RRGGBB เหมือนภาพของเรา (การ์ดจอส่วนใหญ่) ก๊อปค่าได้เลย ไม่ต้องแปลง
+    fn same_layout(&self) -> bool {
+        self.format.red_shift == 16 && self.format.green_shift == 8 && self.format.blue_shift == 0
     }
 
     // จำกัดการวาดให้อยู่ใน r (ตัดกับขอบจอด้วย)
     pub fn set_clip(&mut self, r: Rect) {
-        self.clip = r.intersect(Rect::new(0, 0, self.width as i32, self.height as i32));
+        self.clip = r.intersect(self.area);
     }
 
     pub fn clip(&self) -> Rect {
@@ -169,7 +196,7 @@ impl<'a> Canvas<'a> {
         }
         let value = self.format.encode(color);
         for y in r.y..r.bottom() {
-            let start = y as usize * self.stride + r.x as usize;
+            let start = self.at(r.x, y);
             // .fill() = ใส่ค่าเดียวกันทั้ง slice เร็วกว่าวนใส่ทีละตัวเอง
             self.pixels[start..start + r.w as usize].fill(value);
         }
@@ -184,11 +211,17 @@ impl<'a> Canvas<'a> {
         }
         let a = alpha as i32;
         let mix = |old: u8, new: u8| -> u8 { (old as i32 + (new as i32 - old as i32) * a / 256) as u8 };
+        let format = self.format;
+        // แบบ SIMD คิดทีละไบต์ จึงใช้ได้เมื่อแต่ละสีกินไบต์ของตัวเองพอดี
+        let simd = self.fast && alpha < 256 && [format.red_shift, format.green_shift, format.blue_shift].iter().all(|s| s % 8 == 0);
         for y in r.y..r.bottom() {
-            let start = y as usize * self.stride + r.x as usize;
-            for p in &mut self.pixels[start..start + r.w as usize] {
-                let old = self.format.decode(*p);
-                *p = self.format.encode(Rgb(mix(old.0, color.0), mix(old.1, color.1), mix(old.2, color.2)));
+            let start = self.at(r.x, y);
+            let row = &mut self.pixels[start..start + r.w as usize];
+            // เศษที่ไม่ครบ 4 จุดท้ายแถว (หรือทั้งแถวถ้าไม่ใช้ SIMD) ทำทีละจุด
+            let done = if simd { blend_row(row, format.encode(color), format.encode(Rgb(255, 255, 255)), alpha as i16) } else { 0 };
+            for p in &mut row[done..] {
+                let old = format.decode(*p);
+                *p = format.encode(Rgb(mix(old.0, color.0), mix(old.1, color.1), mix(old.2, color.2)));
             }
         }
     }
@@ -218,15 +251,45 @@ impl<'a> Canvas<'a> {
         if r.is_empty() || src_w == 0 || src_h == 0 || pixels.len() < src_w * src_h {
             return;
         }
-        // การ์ดจอส่วนใหญ่เรียงสีแบบ 0x00RRGGBB เหมือนเรา ก๊อปค่าได้เลย ไม่ต้องแปลง
-        let same = self.format.red_shift == 16 && self.format.green_shift == 8 && self.format.blue_shift == 0;
+        let same = self.same_layout();
+        let fast = self.fast && same;
+        let mut last_row: Option<(usize, usize)> = None; // (แถวต้นทาง, ตำแหน่งแถวที่วาดไปแล้ว)
+        // หารทุกจุดช้ามาก: เดินทีละจุดบวกเศษสะสมแทน (แบบ Bresenham) ได้คำตอบเดียวกับการหารเป๊ะ
+        let (dw, first) = (dest.w as usize, (r.x - dest.x) as usize * src_w);
+        let (step, extra) = (src_w / dw, src_w % dw);
         for y in r.y..r.bottom() {
             let sy = (y - dest.y) as usize * src_h / dest.h as usize;
             let src_row = &pixels[sy * src_w..sy * src_w + src_w];
-            let start = y as usize * self.stride;
+            let start = self.at(r.x, y);
+            let n = r.w as usize;
+            if fast {
+                if let Some((row, from)) = last_row.filter(|l| l.0 == sy) {
+                    // ภาพขยาย: แถวนี้เหมือนแถวก่อน ก๊อปทั้งแถว
+                    self.pixels.copy_within(from..from + n, start);
+                    last_row = Some((row, start));
+                    continue;
+                }
+                last_row = Some((sy, start));
+                if src_w == dw {
+                    let from = (r.x - dest.x) as usize;
+                    self.pixels[start..start + n].copy_from_slice(&src_row[from..from + n]);
+                    continue;
+                }
+                let (mut sx, mut rest) = (first / dw, first % dw);
+                for p in &mut self.pixels[start..start + n] {
+                    *p = src_row[sx];
+                    sx += step;
+                    rest += extra;
+                    if rest >= dw {
+                        rest -= dw;
+                        sx += 1;
+                    }
+                }
+                continue;
+            }
             for x in r.x..r.right() {
                 let p = src_row[(x - dest.x) as usize * src_w / dest.w as usize];
-                self.pixels[start + x as usize] = if same { p } else { self.format.encode(Rgb((p >> 16) as u8, (p >> 8) as u8, p as u8)) };
+                self.pixels[start + (x - r.x) as usize] = if same { p } else { self.format.encode(Rgb((p >> 16) as u8, (p >> 8) as u8, p as u8)) };
             }
         }
     }
@@ -238,10 +301,10 @@ impl<'a> Canvas<'a> {
         if r.is_empty() || pixels.len() < (w * h) as usize {
             return;
         }
-        let same = self.format.red_shift == 16 && self.format.green_shift == 8 && self.format.blue_shift == 0;
+        let same = self.same_layout();
         for row in r.y..r.bottom() {
             let src = ((row - y) * w + (r.x - x)) as usize;
-            let dst = row as usize * self.stride + r.x as usize;
+            let dst = self.at(r.x, row);
             let n = r.w as usize;
             if same {
                 self.pixels[dst..dst + n].copy_from_slice(&pixels[src..src + n]);
@@ -258,7 +321,8 @@ impl<'a> Canvas<'a> {
         let c = self.clip;
         if x >= c.x && y >= c.y && x < c.right() && y < c.bottom() {
             let value = self.format.encode(color);
-            self.pixels[y as usize * self.stride + x as usize] = value;
+            let i = self.at(x, y);
+            self.pixels[i] = value;
         }
     }
 
@@ -288,6 +352,20 @@ impl<'a> Canvas<'a> {
         }
         if let Some(bg) = bg {
             self.fill_rect(Rect::new(x, y, GLYPH_WIDTH as i32, GLYPH_HEIGHT as i32), bg);
+        }
+        let c = self.clip;
+        if self.fast && x >= c.x && x + GLYPH_WIDTH as i32 <= c.right() {
+            // เห็นเต็มความกว้าง: วาดทีละแถว แถวละ 8 จุดพร้อมกัน (เช็กขอบแค่ครั้งเดียวต่อแถว)
+            let value = self.format.encode(fg);
+            for (row, &bits) in glyph_rows(g).iter().enumerate() {
+                let y = y + row as i32;
+                if bits != 0 && y >= c.y && y < c.bottom() {
+                    let i = self.at(x, y);
+                    let line: &mut [u32; 8] = (&mut self.pixels[i..i + 8]).try_into().unwrap();
+                    glyph_row(line, bits, value);
+                }
+            }
+            return;
         }
         for (row, bits) in glyph_rows(g).iter().enumerate() {
             for col in 0..GLYPH_WIDTH {
@@ -371,6 +449,125 @@ impl<'a> Canvas<'a> {
             }
         }
     }
+}
+
+// ---------- SIMD (SSE2) ----------
+// ชื่อคำสั่งอ่านแบบนี้: _mm = 128 บิต, epu8/epi16/epi32 = มองเป็นเลข 8/16/32 บิตกี่ตัว
+
+// ผสมสี new (alpha/256) ลงบนทั้งแถว ทีละ 4 พิกเซล คืนจำนวนจุดที่ทำไปแล้ว
+// สูตรเดิม old + (new - old) * a / 256 ปัดเศษเข้าหาศูนย์ จึงแยกเป็นสองทิศที่ไม่ติดลบ:
+//   ส่วนที่ต้องสว่างขึ้น (new - old) กับส่วนที่ต้องมืดลง (old - new) อย่างหนึ่งเป็น 0 เสมอ คูณแล้วเลื่อนบิตได้ผลตรงกันพอดี
+fn blend_row(row: &mut [u32], new: u32, keep: u32, alpha: i16) -> usize {
+    let count = row.len() / 4 * 4;
+    // SAFETY: SSE2 มีใน CPU 64 บิตทุกตัว และอ่าน/เขียนไม่เกิน count จุดของ row (loadu/storeu ไม่ต้องเรียงแนว)
+    unsafe {
+        let new = _mm_set1_epi32(new as i32);
+        let keep = _mm_set1_epi32(keep as i32); // ล้างไบต์ที่ไม่ใช่สี ให้เหมือน encode
+        let alpha = _mm_set1_epi16(alpha);
+        let zero = _mm_setzero_si128();
+        // ไบต์ 16 ตัว x alpha / 256: ขยายเป็น 16 บิตก่อน (255 x 255 ไม่ล้น) แล้วบีบกลับ
+        let scale = |v: __m128i| {
+            let low = _mm_srli_epi16(_mm_mullo_epi16(_mm_unpacklo_epi8(v, zero), alpha), 8);
+            let high = _mm_srli_epi16(_mm_mullo_epi16(_mm_unpackhi_epi8(v, zero), alpha), 8);
+            _mm_packus_epi16(low, high)
+        };
+        for i in (0..count).step_by(4) {
+            let p = row.as_mut_ptr().add(i) as *mut __m128i;
+            let old = _mm_and_si128(_mm_loadu_si128(p), keep);
+            let up = scale(_mm_subs_epu8(new, old)); // subs = ลบแบบไม่ต่ำกว่า 0
+            let down = scale(_mm_subs_epu8(old, new));
+            _mm_storeu_si128(p, _mm_sub_epi8(_mm_add_epi8(old, up), down));
+        }
+    }
+    count
+}
+
+// หนึ่งแถวของตัวอักษร: บิตที่เป็น 1 ได้สี value ที่เหลือคงเดิม
+fn glyph_row(line: &mut [u32; 8], bits: u8, value: u32) {
+    // SAFETY: line ยาว 8 จุดพอดี = สองรีจิสเตอร์
+    unsafe {
+        let color = _mm_set1_epi32(value as i32);
+        let all = _mm_set1_epi32(bits as i32);
+        for (half, which) in [_mm_setr_epi32(0x80, 0x40, 0x20, 0x10), _mm_setr_epi32(8, 4, 2, 1)].into_iter().enumerate() {
+            let p = line.as_mut_ptr().add(half * 4) as *mut __m128i;
+            let mask = _mm_cmpeq_epi32(_mm_and_si128(all, which), which); // จุดที่ต้องระบาย = 1 ทุกบิต
+            _mm_storeu_si128(p, _mm_or_si128(_mm_and_si128(mask, color), _mm_andnot_si128(mask, _mm_loadu_si128(p))));
+        }
+    }
+}
+
+// ก๊อปไปหน่วยความจำจอแบบ write-combining: stream = เขียนทะลุ cache เต็มก้อน 64 ไบต์ (ส่งเข้าการ์ดจอทีเดียว)
+// ผู้เรียกต้องเรียก finish_stream หลังก๊อปเสร็จ
+pub unsafe fn stream_copy(mut dst: *mut u32, src: &[u32]) {
+    let mut i = 0;
+    // คำสั่ง stream ต้องการปลายทางที่หาร 16 ลงตัว: ทำเศษหน้าทีละจุดก่อน
+    while i < src.len() && dst as usize % 16 != 0 {
+        dst.write_volatile(src[i]);
+        dst = dst.add(1);
+        i += 1;
+    }
+    while i + 16 <= src.len() {
+        let from = src.as_ptr().add(i) as *const __m128i;
+        let to = dst as *mut __m128i;
+        for k in 0..4 {
+            _mm_stream_si128(to.add(k), _mm_loadu_si128(from.add(k)));
+        }
+        dst = dst.add(16);
+        i += 16;
+    }
+    for &p in &src[i..] {
+        dst.write_volatile(p);
+        dst = dst.add(1);
+    }
+}
+
+// ดันสิ่งที่ค้างในบัฟเฟอร์รวมก้อนของ CPU ออกไปที่จอ (ไม่ทำ = บางจุดอาจขึ้นช้า)
+pub fn finish_stream() {
+    unsafe { _mm_sfence() };
+}
+
+// สุ่มวาด count ครั้งทั้งแบบเดิมและแบบเร็วลงสองผืน แล้วเทียบทุกจุด คืนจำนวนครั้งที่ไม่ตรง
+pub fn self_test(count: u32) -> u32 {
+    const W: usize = 200;
+    const H: usize = 120;
+    let mut seed = 2_463_534_242u32;
+    let mut random = |n: i32| -> i32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed >> 1) as i32 % n
+    };
+    let picture: alloc::vec::Vec<u32> = (0..64 * 48).map(|_| random(1 << 24) as u32).collect();
+    let mut slow: alloc::vec::Vec<u32> = (0..W * H).map(|_| random(1 << 24) as u32).collect();
+    let mut quick = slow.clone();
+    let mut wrong = 0;
+    for round in 0..count {
+        let format = if round % 2 == 0 {
+            PixelFormat { red_shift: 16, green_shift: 8, blue_shift: 0 }
+        } else {
+            PixelFormat { red_shift: 0, green_shift: 8, blue_shift: 16 }
+        };
+        let r = Rect::new(random(240) - 30, random(150) - 20, random(150) + 1, random(90) + 1);
+        let clip = Rect::new(random(150), random(90), random(200) + 1, random(100) + 1);
+        let color = Rgb(random(256) as u8, random(256) as u8, random(256) as u8);
+        let (kind, alpha, glyph) = (random(4), random(256) as u32, random(0x180) as Glyph);
+        for (pixels, fast) in [(&mut slow, false), (&mut quick, true)] {
+            let mut c = Canvas::new(pixels, W, H, W, format);
+            c.fast = fast;
+            c.set_clip(clip);
+            match kind {
+                0 => c.blend_rect(r, color, alpha),
+                1 => c.draw_glyph(r.x, r.y, glyph, color, None),
+                2 => c.draw_image(r, 64, 48, &picture),
+                _ => c.blit(r.x, r.y, 64, 48, &picture, r),
+            }
+        }
+        if slow != quick {
+            wrong += 1;
+            quick.copy_from_slice(&slow);
+        }
+    }
+    wrong
 }
 
 // ความกว้างของข้อความเป็นพิกเซล (ทุกช่องกว้าง 8 เท่ากัน ตัวซ้อนของไทยไม่กินช่อง)

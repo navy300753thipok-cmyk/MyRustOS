@@ -433,7 +433,9 @@ fn frame_loop(shared: &Shared) {
 
 fn input_loop(shared: &Shared) {
     while !tasks::should_stop() {
-        tasks::wait_for_work(|| !shared.commands.lock().is_empty() || tasks::should_stop());
+        // ข้างในนี้ถือกุญแจตารางงานอยู่: ห้ามรอกุญแจอื่น และห้ามเรียก tasks:: ใด ๆ (ขอกุญแจเดิมซ้ำ = ค้างทั้งเครื่อง)
+        // ไม่ต้องเช็กคำสั่งหยุดตรงนี้ เพราะตื่นทุก tick แล้ววนไปเช็กข้างบนอยู่แล้ว
+        tasks::wait_for_work(|| shared.commands.try_lock().map_or(true, |c| !c.is_empty()));
         let command = {
             let mut queue = shared.commands.lock();
             if queue.is_empty() {

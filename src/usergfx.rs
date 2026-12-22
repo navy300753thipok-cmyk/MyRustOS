@@ -16,6 +16,7 @@ use crate::keyboard::Key;
 use crate::spin::SpinLock;
 use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -49,7 +50,7 @@ struct Surface {
     pid: u32,
     w: i32,
     h: i32,
-    pixels: Vec<u32>,
+    pixels: Arc<Vec<u32>>, // desktop ยืมไปวาดได้โดยไม่ต้องถือกุญแจ (หลายคอร์วาดพร้อมกัน โปรแกรมไม่ต้องรอ)
     title: String,
     title_changed: bool,
     dirty: Rect, // ส่วนที่เปลี่ยนตั้งแต่ desktop วาดครั้งล่าสุด (พิกัดในหน้าต่าง)
@@ -77,7 +78,7 @@ pub fn create(pid: u32, w: i32, h: i32, title: &str) -> i64 {
         pid,
         w,
         h,
-        pixels: vec![0xFFFFFF; (w * h) as usize],
+        pixels: Arc::new(vec![0xFFFFFF; (w * h) as usize]),
         title: String::from(title),
         title_changed: false,
         dirty: Rect::new(0, 0, w, h),
@@ -98,10 +99,13 @@ pub fn present(pid: u32, id: u32, source: &[u32], area: Rect) -> i64 {
     if r.is_empty() {
         return 0;
     }
+    // make_mut = ขอแก้ของใน Arc: ถ้า desktop กำลังวาดภาพนี้อยู่ ได้สำเนาใหม่แทน (ภาพที่กำลังวาดไม่เปลี่ยนกลางคัน)
+    let width = s.w;
+    let pixels = Arc::make_mut(&mut s.pixels);
     for y in r.y..r.bottom() {
-        let start = (y * s.w + r.x) as usize;
+        let start = (y * width + r.x) as usize;
         let end = start + r.w as usize;
-        s.pixels[start..end].copy_from_slice(&source[start..end]);
+        pixels[start..end].copy_from_slice(&source[start..end]);
     }
     s.dirty = if s.dirty.is_empty() { r } else { s.dirty.union(r) };
     0
@@ -132,7 +136,7 @@ pub fn resize(pid: u32, id: u32, w: i32, h: i32) -> i64 {
             let (dst, src) = ((y * w) as usize, (y * s.w) as usize);
             pixels[dst..dst + n].copy_from_slice(&s.pixels[src..src + n]);
         }
-        s.pixels = pixels;
+        s.pixels = Arc::new(pixels);
         s.w = w;
         s.h = h;
         s.dirty = Rect::new(0, 0, w, h);
@@ -201,13 +205,13 @@ pub fn push(id: u32, event: Event) {
 
 // วาดภาพของหน้าต่างลงจอที่ (x, y) ไม่เกินกรอบ limit (ส่วนในของหน้าต่าง)
 pub fn draw(id: u32, c: &mut crate::gfx::Canvas, x: i32, y: i32, limit: Rect) {
-    let surfaces = SURFACES.lock();
-    match surfaces.iter().find(|s| s.id == id) {
-        Some(s) => {
-            c.blit(x, y, s.w, s.h, &s.pixels, limit);
+    let found = SURFACES.lock().iter().find(|s| s.id == id).map(|s| (s.w, s.h, s.pixels.clone()));
+    match found {
+        Some((w, h, pixels)) => {
+            c.blit(x, y, w, h, &pixels, limit);
             // หน้าต่างใหญ่กว่าภาพ (เพิ่งขยาย โปรแกรมยังวาดไม่ทัน): ส่วนที่เหลือเป็นสีขาว
-            let right = Rect::new(x + s.w, y, limit.right() - (x + s.w), limit.h);
-            let below = Rect::new(x, y + s.h, limit.w, limit.bottom() - (y + s.h));
+            let right = Rect::new(x + w, y, limit.right() - (x + w), limit.h);
+            let below = Rect::new(x, y + h, limit.w, limit.bottom() - (y + h));
             for r in [right, below] {
                 if r.w > 0 && r.h > 0 {
                     c.fill_rect(r, crate::gfx::Rgb(255, 255, 255));

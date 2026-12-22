@@ -94,7 +94,7 @@ const HELP: &str = "Commands:
   calc [EXPR]       calculate, e.g. calc (2+3)*4/3  (no EXPR = open app)
 Background jobs (run while you keep working):
   primes N, sleep N, spin, crashjob, panicjob
-  cores             how busy each CPU core is
+  cores             how busy each CPU core is     gfxbench  drawing speed
   id, users, su NAME, sudo COMMAND, passwd [NAME], adduser, userdel, groupadd
   chmod MODE FILE, chown USER[:GROUP] FILE   who may use a file (ls -l shows it)
   ps, kill PID, top  list tasks / stop one / open Task Manager
@@ -111,7 +111,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "snake", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "mount",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "snake", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "mines", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
@@ -1239,6 +1239,7 @@ impl Terminal {
                 }
                 _ => self.error("usage: sleep SECONDS   (up to 3600)"),
             },
+            "gfxbench" => self.start_job("gfxbench", crate::framebuffer::bench_job),
             "spin" => self.start_job("spin", jobs::spin),
             "beep" => {
                 // beep [ความถี่ Hz] [นานกี่ ms]

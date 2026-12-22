@@ -69,6 +69,7 @@ pub fn start(ids: Vec<u32>) -> String {
     if started == ALIVE.load(Ordering::Acquire) as usize + 1 {
         unsafe { core::ptr::copy_nonoverlapping(saved.as_ptr(), target, length) };
     }
+    crate::framebuffer::start_helpers(started - 1);
     serial_println!("smp: {} cores running (APIC timer {} per tick)", started, speed);
     alloc::format!("{} cores", started)
 }
@@ -126,6 +127,7 @@ extern "C" fn ap_entry(cpu: usize) -> ! {
     }
     gdt::load_cpu(cpu);
     interrupts::load();
+    crate::paging::setup_pat(); // ต้องเหมือนคอร์แรก
     apic::enable(false);
     tasks::join(cpu); // กลายเป็นงาน idle ของคอร์นี้
     ALIVE.store(cpu as u32, Ordering::Release);

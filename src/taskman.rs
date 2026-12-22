@@ -106,6 +106,8 @@ pub struct TaskManager {
     cores: Vec<u32>,
     history: VecDeque<Sample>,
     last_bytes: Option<((u64, u64), (u64, u64))>,
+    memory: heap::Stats, // อ่านครั้งเดียวต่อวินาที ตอนวาด (หลายคอร์พร้อมกัน) ทุกแถบจึงเห็นเลขเดียวกัน
+    up: u64,
     switches: u64,
     switch_rate: u64,
     last_sample: Option<u64>,
@@ -127,6 +129,8 @@ impl TaskManager {
             cores: Vec::new(),
             history: VecDeque::with_capacity(SAMPLES),
             last_bytes: None,
+            memory: heap::stats(),
+            up: 0,
             switches: tasks::switches(),
             switch_rate: 0,
             last_sample: None,
@@ -153,7 +157,7 @@ impl TaskManager {
         self.last_sample = Some(now);
         self.read();
         let idle = self.tasks.iter().find(|t| t.name.as_str() == "idle").map_or(100, |t| t.cpu_percent);
-        let memory = heap::stats();
+        let memory = self.memory;
         let bytes = (disk::traffic(), net::info().map_or((0, 0), |i| (i.rx_bytes, i.tx_bytes)));
         let old = self.last_bytes.replace(bytes).unwrap_or(bytes); // ครั้งแรกยังไม่มีของเทียบ = 0
         let less = |a: (u64, u64), b: (u64, u64)| (a.0.saturating_sub(b.0), a.1.saturating_sub(b.1));
@@ -177,7 +181,9 @@ impl TaskManager {
         self.cores = tasks::core_load();
         // desktop = ทุกอย่างในเคอร์เนลที่ไม่ใช่ของงานอื่น
         let others: usize = self.tasks.iter().filter(|t| t.name.as_str() != "desktop").map(|t| t.memory).sum();
-        let used = heap::stats().used;
+        self.memory = heap::stats();
+        self.up = crate::pic::ticks() / crate::pic::TIMER_HZ;
+        let used = self.memory.used;
         if let Some(t) = self.tasks.iter_mut().find(|t| t.name.as_str() == "desktop") {
             t.memory = used.saturating_sub(others);
         }
@@ -437,7 +443,7 @@ impl TaskManager {
             };
             if self.tab == Tab::Processes {
                 heat(c, columns[2].2, 86, row.cpu.unwrap_or(0));
-                heat(c, columns[3].2, 126, (row.memory.unwrap_or(0) as u64 * 100 / heap::stats().size.max(1) as u64) as u32);
+                heat(c, columns[3].2, 126, (row.memory.unwrap_or(0) as u64 * 100 / self.memory.size.max(1) as u64) as u32);
                 if let Some((color, letter)) = row.icon {
                     c.fill_rect(Rect::new(x + 20, ry + 3, 16, 16), color);
                     c.draw_char(x + 24, ry + 3, letter as u8, WHITE, None);
@@ -512,7 +518,7 @@ impl TaskManager {
                 _ => ((s.net.0 + s.net.1) * 1000 / net_peak) as u32,
             }
         };
-        let memory = heap::stats();
+        let memory = self.memory;
         let cards = [
             ("CPU", BLUE, format!("{}%", last.cpu)),
             ("Memory", PURPLE, format!("{} ({}%)", size(memory.used as u64), last.memory)),
@@ -559,7 +565,7 @@ impl TaskManager {
             }
             fy += cores_h;
         }
-        let up = crate::pic::ticks() / crate::pic::TIMER_HZ;
+        let up = self.up;
         let facts: Vec<(&str, String)> = match self.graph {
             0 => alloc::vec![
                 ("Utilization", format!("{}%", last.cpu)),

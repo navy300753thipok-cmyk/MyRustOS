@@ -66,6 +66,7 @@ pub enum State {
     Ready,         // พร้อมทำงาน (หรือกำลังทำอยู่)
     Sleeping(u64), // หลับถึง tick ที่เท่าไร
     Waiting,       // desktop รอ interrupt ถัดไป (แป้นพิมพ์ เมาส์ หรือ timer)
+    Parked,        // งานช่วยของเคอร์เนล หลับจนกว่าจะถูก unpark (ไม่มีเวลาปลุก)
     Futex { address: u64, until: u64 }, // thread หลับรอให้ thread อื่นปลุกที่ address นี้ (until = tick ที่เลิกรอ)
     Done(Exit),    // จบแล้ว รอคนมารับผล (ถ้ายังไม่มีใครรับ เรียกว่า zombie แบบ Unix)
 }
@@ -76,7 +77,7 @@ impl State {
             State::Free => "free",
             State::Ready => "running",
             State::Sleeping(_) => "sleeping",
-            State::Waiting | State::Futex { .. } => "waiting",
+            State::Waiting | State::Parked | State::Futex { .. } => "waiting",
             State::Done(Exit::Finished) => "done",
             State::Done(Exit::Stopped) => "stopped",
             State::Done(Exit::Crashed) => "crashed",
@@ -127,6 +128,7 @@ struct Slot {
     futex_woken: bool,              // ตื่นเพราะมีคนปลุก (ไม่ใช่หมดเวลา)
     group_end: Option<GroupEnd>,
     on_core: bool,
+    urgent: bool, // ทำงานที่ desktop รอผลอยู่: timer ไม่แย่ง CPU ไปให้งานอื่น
     user_context: Context,          // รีจิสเตอร์ของโปรแกรมตอนเรียก system call
 }
 
@@ -158,6 +160,7 @@ impl Slot {
         futex_woken: false,
         group_end: None,
         on_core: false,
+        urgent: false,
         user_context: unsafe { core::mem::zeroed() },
     };
 }
@@ -431,6 +434,7 @@ pub fn spawn(name: &str, killable: bool, job: impl FnOnce() -> String + Send + '
         slot.context = context;
         slot.stack = stack;
         slot.killable = killable;
+        slot.urgent = false;
         slot.stop = false;
         slot.detached = false;
         slot.cpu_ticks = 0;
@@ -601,6 +605,7 @@ pub fn spawn_thread(new: NewThread) -> Result<u32, ThreadError> {
         slot.context = context;
         slot.stack = stack;
         slot.killable = true;
+        slot.urgent = false;
         slot.stop = false;
         slot.detached = true; // ไม่มีใครเรียก collect: คนรอใช้ futex ที่ clear_tid แทน
         slot.cpu_ticks = 0;
@@ -846,6 +851,49 @@ pub fn wait_for_work(has_work: impl Fn() -> bool) {
         let me = s.current();
         s.slots[me].state = State::Waiting;
         true
+    });
+}
+
+// ---------- งานช่วยที่ต้องตื่นเร็ว (framebuffer.rs แบ่งวาดหลายคอร์) ----------
+
+// หลับจนกว่าจะมีคน unpark ถ้า has_work จริงอยู่แล้วไม่หลับ
+// (เช็กขณะถือกุญแจตารางงาน คนปลุกจึงแทรกระหว่างเช็กกับหลับไม่ได้ has_work ห้ามรอกุญแจใด ๆ)
+pub fn park(has_work: impl Fn() -> bool) {
+    block(|s| {
+        if has_work() {
+            return false;
+        }
+        let me = s.current();
+        s.slots[me].state = State::Parked;
+        true
+    });
+}
+
+pub fn unpark(ids: &[u32]) {
+    with(|s| {
+        let mut woken = 0;
+        for slot in s.slots[..MAX_TASKS].iter_mut() {
+            if slot.state == State::Parked && ids.contains(&slot.id) {
+                slot.state = State::Ready;
+                woken += 1;
+            }
+        }
+        s.kick(woken);
+    });
+}
+
+// มีคอร์ว่างกี่คอร์ตอนนี้ (ไม่นับคอร์ที่ถาม)
+pub fn idle_cores() -> usize {
+    with(|s| {
+        let me = cpu_id();
+        (0..MAX_CPUS).filter(|&c| c != me && s.cores[c].online && s.cores[c].current == IDLE + c).count()
+    })
+}
+
+pub fn set_urgent(on: bool) {
+    with(|s| {
+        let me = s.current();
+        s.slots[me].urgent = on;
     });
 }
 
@@ -1104,7 +1152,7 @@ fn schedule(s: &mut Scheduler, cpu: usize, frame: &mut InterruptFrame, fx: *mut 
 
     let next = if desktop_woke {
         DESKTOP // มีแป้นพิมพ์/เมาส์/เวลาเดิน: ให้หน้าจอได้ทำก่อน
-    } else if event == Event::Input && s.slots[me].state == State::Ready {
+    } else if s.slots[me].state == State::Ready && (event == Event::Input || (s.slots[me].urgent && event != Event::Yield)) {
         me // interrupt ของอุปกรณ์ที่ไม่มีใครรอ ทำงานเดิมต่อ
     } else {
         pick_round_robin(s, cpu)

@@ -485,6 +485,7 @@ pub struct Desktop {
     hot: Option<Rect>,            // ปุ่มที่เมาส์ชี้อยู่ (วาดไฮไลต์)
     switcher: Option<(Vec<usize>, usize)>, // Alt+Tab: (รายการหน้าต่าง, ตัวที่เลือก)
     icons: Vec<DesktopIcon>,
+    trash_full: bool,                      // ถังขยะมีของไหม (รูปใน Dock)
     fs_version: u64,                       // รุ่นของระบบไฟล์ที่ไอคอนตรงอยู่ (ไม่ตรง = ไฟล์เปลี่ยน ต้องจัดไอคอนใหม่)
     selected_icon: Option<usize>,
     last_icon_click: Option<(usize, u64)>, // ใช้จับดับเบิลคลิกไอคอน
@@ -530,6 +531,7 @@ impl Desktop {
             hot: None,
             switcher: None,
             icons: Vec::new(),
+            trash_full: false,
             fs_version: u64::MAX,
             selected_icon: None,
             last_icon_click: None,
@@ -2098,6 +2100,12 @@ impl Desktop {
 
     // วาดส่วนที่เปลี่ยน แล้ววาดลูกศรเมาส์ทับบนจอจริง
     pub fn present(&mut self, screen: &Screen) {
+        if crate::framebuffer::BENCH_WANTED.swap(false, core::sync::atomic::Ordering::AcqRel) {
+            let scene: &Desktop = self;
+            let text = screen.benchmark(&|canvas| scene.draw(canvas));
+            *crate::framebuffer::BENCH_RESULT.lock() = Some(text);
+            self.mark_all();
+        }
         let cursor = self.cursor_shape();
         let (bitmap, w, h, hot_x, hot_y) = cursor_bitmap(cursor);
         let pointer = Rect::new(self.pointer_x - hot_x, self.pointer_y - hot_y, w, h);
@@ -2108,7 +2116,8 @@ impl Desktop {
         if !self.dirty.is_empty() {
             let dirty = self.dirty;
             self.dirty = NO_RECT;
-            screen.render(dirty, |canvas| self.draw(canvas));
+            let scene: &Desktop = self; // ยืมแบบอ่านอย่างเดียว: หลายคอร์อ่านฉากพร้อมกันได้
+            screen.render(dirty, &|canvas| scene.draw(canvas));
         }
         // ลบลูกศรตัวเก่า (ก๊อปฉากเดิมจาก back buffer กลับมา) แล้ววาดตัวใหม่
         if let Some((old, _)) = self.drawn_pointer {
@@ -2117,6 +2126,7 @@ impl Desktop {
             }
         }
         screen.front().draw_bitmap(pointer.x, pointer.y, bitmap, BLACK, WHITE);
+        crate::gfx::finish_stream();
         self.drawn_pointer = Some((pointer, cursor));
     }
 
@@ -2151,15 +2161,24 @@ impl Desktop {
     }
 
     fn draw(&self, c: &mut Canvas) {
-        wallpaper::draw(c, self.wallpaper, self.width, self.height);
         if let Some(login) = &self.login {
+            wallpaper::draw(c, self.wallpaper, self.width, self.height);
             login.draw(c, self.width, self.height);
             return;
         }
-        self.draw_icons(c);
+        // หน้าต่างบนสุดที่บังส่วนนี้มิด: เริ่มวาดจากบานนั้นเลย ของข้างใต้มองไม่เห็นอยู่แล้ว
+        let area = c.clip();
+        let covers = |&&slot: &&usize| {
+            matches!(&self.windows[slot], Some(w) if !w.minimized && w.rect.intersect(area) == area)
+        };
+        let first = self.order.iter().rposition(|slot| covers(&slot));
+        if first.is_none() {
+            wallpaper::draw(c, self.wallpaper, self.width, self.height);
+            self.draw_icons(c);
+        }
 
         let focused = self.active_window();
-        for &slot in self.order.iter() {
+        for &slot in self.order[first.unwrap_or(0)..].iter() {
             if let Some(win) = &self.windows[slot] {
                 if !win.minimized {
                     draw_window(c, win, focused == Some(slot), self.hot);
@@ -2385,9 +2404,7 @@ impl Desktop {
         let dragging_over = self.drag_carries_files() && self.over_trash(self.pointer_x, self.pointer_y);
         let lifted = self.hot == Some(trash) || dragging_over;
         let y = dock.y + DOCK_PAD - if lifted { 6 } else { 0 };
-        let bin = crate::fs::join(&self.home, crate::fs::TRASH);
-        let full = FS.try_lock().map_or(false, |fs| fs.list_dir(&bin).iter().any(|e| !crate::fs::is_hidden(&e.name)));
-        draw_dock_trash(c, trash.x, y, full, dragging_over);
+        draw_dock_trash(c, trash.x, y, self.trash_full, dragging_over);
         if lifted {
             draw_tooltip(c, trash, dock.y, "Trash");
         }
@@ -2606,8 +2623,11 @@ impl Desktop {
 
     // ทำให้ไอคอนตรงกับไฟล์จริง: ไฟล์ที่หายไปเอาไอคอนออก ไฟล์ใหม่ลงช่องว่าง ไอคอนเดิมอยู่ที่เดิม
     fn sync_icons(&mut self) {
+        let bin = crate::fs::join(&self.home, crate::fs::TRASH);
         let (version, entries) = {
             let fs = FS.lock();
+            // จำไว้ตอนนี้ ไม่ถามตอนวาด: การวาดเกิดพร้อมกันหลายคอร์ ต้องเห็นคำตอบเดียวกัน
+            self.trash_full = fs.list_dir(&bin).iter().any(|e| !crate::fs::is_hidden(&e.name));
             // ของในบ้านของผู้ใช้ (ไฟล์ + โฟลเดอร์) ยกเว้นไฟล์ตั้งค่า
             let entries: Vec<crate::fs::Entry> = fs.list_dir(&self.home).into_iter().filter(|e| !crate::fs::is_hidden(&e.name)).collect();
             (fs.version(), entries)
