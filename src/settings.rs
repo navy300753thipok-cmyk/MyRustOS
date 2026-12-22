@@ -6,6 +6,7 @@
 //   (เหมือน sudo) การตรวจทำในงานเบื้องหลัง "accounts" เพราะคำนวณรหัสช้าโดยตั้งใจ
 
 use crate::audio;
+use crate::bluetooth;
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
 use crate::keyboard::{self, Key};
 use crate::netsettings::{self, NetSettings};
@@ -40,6 +41,7 @@ const BAD: Rgb = Rgb(190, 40, 30);
 pub enum Page {
     Network,
     Sound,
+    Bluetooth,
     Personalization,
     Language,
     Storage,
@@ -47,9 +49,10 @@ pub enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, Rgb, char); 7] = [
+const PAGES: [(Page, &str, Rgb, char); 8] = [
     (Page::Network, "Network", Rgb(80, 110, 220), 'N'),
     (Page::Sound, "Sound", Rgb(236, 92, 134), '♪'),
+    (Page::Bluetooth, "Bluetooth", Rgb(0, 110, 220), 'B'),
     (Page::Personalization, "Personalization", Rgb(130, 90, 200), 'P'),
     (Page::Language, "Keyboard & Language", Rgb(60, 140, 160), 'K'),
     (Page::Storage, "Storage", Rgb(77, 150, 40), 'S'),
@@ -90,6 +93,7 @@ pub struct Settings {
     sample: String,                  // ช่องลองพิมพ์ในหน้าภาษา
     wallpaper: usize,
     sound: audio::Info,
+    bluetooth: bluetooth::Info,
     up: u64, // วินาทีที่เปิดเครื่องมา (หน้า About)
     width: i32,
     height: i32,
@@ -109,6 +113,7 @@ impl Settings {
             sample: String::new(),
             wallpaper: wallpaper::load(),
             sound: audio::info(),
+            bluetooth: bluetooth::info(),
             up: 0,
             width: PIXEL_WIDTH,
             height: PIXEL_HEIGHT,
@@ -144,6 +149,11 @@ impl Settings {
             let sound = audio::info();
             network |= sound != self.sound;
             self.sound = sound;
+        }
+        if self.page == Page::Bluetooth && now % 20 < 2 {
+            let info = bluetooth::info();
+            network |= info != self.bluetooth;
+            self.bluetooth = info;
         }
         let Some(result) = self.waiting.as_ref().and_then(|a| a.lock().take()) else { return network };
         self.waiting = None;
@@ -204,6 +214,40 @@ impl Settings {
     fn stream_rect(&self, i: usize) -> Rect {
         let b = self.body();
         Rect::new(b.x + 150, b.y + 236 + self.sound.outputs.len().min(4) as i32 * 26 + i as i32 * 28, 160, 8)
+    }
+
+    fn search_rect(&self) -> Rect {
+        let b = self.body();
+        Rect::new(b.x, b.y + 64, 150, 30)
+    }
+
+    fn draw_bluetooth(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
+        let s = &self.bluetooth;
+        c.draw_text(b.x, b.y + 40, &crate::desktop::fit_text(&s.status, b.w), if s.ready { DIM } else { BAD });
+        if !s.ready {
+            return;
+        }
+        let r = self.search_rect();
+        let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
+        let label = if s.searching { "Searching..." } else { "Search again" };
+        c.fill_rect(r, if s.searching { SELECT } else { BUTTON });
+        c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 7, label, TEXT);
+        c.draw_text(b.x, b.y + 110, &format!("Devices nearby ({})", s.devices.len()), TEXT);
+        let rows = ((b.h - 170) / 36).max(1) as usize;
+        for (i, d) in s.devices.iter().take(rows).enumerate() {
+            let top = b.y + 134 + i as i32 * 36;
+            c.fill_rect(Rect::new(b.x, top, 28, 28), d.kind.color());
+            c.draw_char(b.x + 10, top + 6, crate::gfx::to_font_byte(d.kind.letter()), WHITE, None);
+            c.draw_text(b.x + 38, top - 1, &crate::desktop::fit_text(&d.title(), b.w - 90), TEXT);
+            c.draw_text(b.x + 38, top + 14, &format!("{}  {}", d.kind.name(), if d.le { "Bluetooth LE" } else { "Bluetooth" }), DIM);
+            // แท่งสัญญาณ: -50 dBm = ใกล้มาก, -90 = ไกล
+            for bar in 0..4 {
+                let h = 5 + bar * 4;
+                let on = d.rssi as i32 >= -88 + bar * 11;
+                c.fill_rect(Rect::new(b.right() - 30 + bar * 6, top + 22 - h, 4, h), if on { GOOD } else { LINE });
+            }
+        }
+        c.draw_text(b.x, b.bottom() - 14, "Connecting to devices is still being built", DIM);
     }
 
     fn click_sound(&mut self, x: i32, y: i32) {
@@ -300,6 +344,11 @@ impl Settings {
         match self.page {
             Page::Network => self.network.click(x - SIDE_W, y, now),
             Page::Sound => self.click_sound(x, y),
+            Page::Bluetooth => {
+                if self.search_rect().contains(x, y) {
+                    bluetooth::search();
+                }
+            }
             Page::Personalization => {
                 if let Some(i) = (0..WALLPAPERS.len()).find(|&i| self.paper_rect(i).contains(x, y)) {
                     self.wallpaper = i;
@@ -462,6 +511,7 @@ impl Settings {
         c.draw_text_scaled(b.x, b.y, title, TEXT, 2);
         match self.page {
             Page::Sound => self.draw_sound(c, x, y, b),
+            Page::Bluetooth => self.draw_bluetooth(c, x, y, b),
             Page::Personalization => self.draw_papers(c, x, y, b),
             Page::Language => self.draw_language(c, x, y, b),
             Page::Storage => self.draw_storage(c, b),

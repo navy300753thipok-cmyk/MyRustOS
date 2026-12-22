@@ -163,7 +163,31 @@ enum Kind {
     Keyboard { dci: u8, ring: Ring, buffer: Box<Small>, previous: [u8; 8] },
     Mouse { dci: u8, ring: Ring, buffer: Box<Small> },
     Storage { in_dci: u8, in_ring: Ring, out_dci: u8, out_ring: Ring, buffer: Box<Big>, tag: u32, sectors: u32 },
+    Bluetooth { events: Listener, acl: Listener, out_dci: u8, out_ring: Ring },
     Other,
+}
+
+// ท่อขาเข้าที่เตรียม buffer ไว้หลายใบ (อะแดปเตอร์ Bluetooth ส่งมาเมื่อไรก็ได้ ต้องมีที่รับตลอด)
+// ใบละหนึ่ง packet: รู้ขอบเขตแน่นอนโดยไม่ต้องรอ packet สั้น ประกอบเป็นข้อความเต็มใน bluetooth.rs
+const LISTEN: usize = 16;
+
+struct Listener {
+    dci: u8,
+    ring: Ring,
+    size: u32,
+    buffers: Vec<Box<Small>>,
+    next: usize,
+}
+
+impl Listener {
+    fn new(dci: u8, size: u16) -> Listener {
+        Listener { dci, ring: Ring::new(), size: (size as u32).clamp(8, 64), buffers: (0..LISTEN).map(|_| zeroed_box()).collect(), next: 0 }
+    }
+
+    fn queue(&mut self, i: usize) {
+        let address = self.buffers[i].0.as_ptr() as u64;
+        self.ring.push([address as u32, (address >> 32) as u32, self.size, (1 << 10) | (1 << 5) | (1 << 2)]);
+    }
 }
 
 struct Device {
@@ -340,7 +364,7 @@ impl Xhci {
                 32 => {
                     let slot = (event[3] >> 24) as u8;
                     let dci = ((event[3] >> 16) & 0x1F) as u8;
-                    if !self.hid_report(slot, dci, event) {
+                    if !self.hid_report(slot, dci, event) && !self.bluetooth_data(slot, dci, event) {
                         self.transfers.push(event);
                     }
                 }
@@ -485,15 +509,16 @@ impl Xhci {
                 break;
             }
             match config[at + 1] {
-                4 if found.is_none() || endpoints.is_empty() => {
+                4 if found.is_some() && !endpoints.is_empty() => break, // endpoint ถัดไปเป็นของ interface อื่น
+                4 => {
                     let (class, sub, protocol) = (config[at + 5], config[at + 6], config[at + 7]);
-                    let known = (class == 3 && sub == 1 && (protocol == 1 || protocol == 2)) || (class == 8 && sub == 6 && protocol == 0x50);
+                    let known = (class == 3 && sub == 1 && (protocol == 1 || protocol == 2)) || (class == 8 && sub == 6 && protocol == 0x50) || (class == 0xE0 && sub == 1 && protocol == 1);
                     if known && found.is_none() {
                         found = Some((class, protocol, config[at + 2]));
                         endpoints.clear();
                     }
                 }
-                5 if found.is_some() && endpoints.len() < 2 => {
+                5 if found.is_some() && endpoints.len() < 4 => {
                     let size = u16::from_le_bytes([config[at + 4], config[at + 5]]) & 0x7FF;
                     endpoints.push((config[at + 2], config[at + 3] & 3, size, config[at + 6]));
                 }
@@ -502,7 +527,7 @@ impl Xhci {
             at += length;
         }
         let Some((class, protocol, interface)) = found else {
-            serial_println!("usb: port {} device not supported (keyboard, mouse and USB drives only)", port);
+            serial_println!("usb: port {} device not supported (keyboard, mouse, USB drives and Bluetooth only)", port);
             return Some(device);
         };
         // Set Configuration
@@ -525,6 +550,26 @@ impl Xhci {
                 Kind::Mouse { dci, ring, buffer }
             };
             self.queue_report(&mut device);
+        } else if class == 0xE0 {
+            let &(event_ep, _, event_size, interval) = endpoints.iter().find(|e| e.0 & 0x80 != 0 && e.1 == 3)?;
+            let &(in_ep, _, in_size, _) = endpoints.iter().find(|e| e.0 & 0x80 != 0 && e.1 == 2)?;
+            let &(out_ep, _, out_size, _) = endpoints.iter().find(|e| e.0 & 0x80 == 0 && e.1 == 2)?;
+            let mut events = Listener::new((event_ep & 0xF) * 2 + 1, event_size);
+            let mut acl = Listener::new((in_ep & 0xF) * 2 + 1, in_size);
+            let (out_dci, out_ring) = ((out_ep & 0xF) * 2, Ring::new());
+            self.configure(
+                &device,
+                &[(events.dci, 7, event_size, interval, events.ring.address()), (acl.dci, 6, in_size, 0, acl.ring.address()), (out_dci, 2, out_size, 0, out_ring.address())],
+                speed,
+            )?;
+            for i in 0..LISTEN {
+                events.queue(i);
+                acl.queue(i);
+            }
+            self.ring_doorbell(slot, events.dci);
+            self.ring_doorbell(slot, acl.dci);
+            device.kind = Kind::Bluetooth { events, acl, out_dci, out_ring };
+            serial_println!("usb: port {} Bluetooth adapter", port);
         } else {
             // Mass Storage: endpoint bulk เข้าและออก
             let &(in_address, _, in_size, _) = endpoints.iter().find(|e| e.0 & 0x80 != 0 && e.1 == 2)?;
@@ -664,6 +709,63 @@ impl Xhci {
         self.queue_report(&mut device);
         self.devices.push(device);
         true
+    }
+
+    // ---------- อะแดปเตอร์ Bluetooth ----------
+
+    // packet ที่อะแดปเตอร์ส่งมา: ใส่คิวให้ bluetooth.rs แล้ววาง buffer ใบเดิมกลับเข้าวง
+    fn bluetooth_data(&mut self, slot: u8, dci: u8, event: [u32; 4]) -> bool {
+        let Some(device) = self.devices.iter_mut().find(|d| d.slot == slot) else { return false };
+        let Kind::Bluetooth { events, acl, .. } = &mut device.kind else { return false };
+        let is_event = events.dci == dci;
+        let listener = if is_event {
+            events
+        } else if acl.dci == dci {
+            acl
+        } else {
+            return false;
+        };
+        let code = event[2] >> 24;
+        if code != 1 && code != 13 {
+            return true; // ท่อเสีย/อุปกรณ์หาย: ไม่วางใบใหม่ (วางไปก็พังวน)
+        }
+        let i = listener.next;
+        listener.next = (i + 1) % LISTEN;
+        let length = listener.size.saturating_sub(event[2] & 0xFF_FFFF) as usize;
+        if length > 0 {
+            let mut inbox = BLUETOOTH_IN.lock();
+            if inbox.len() < 512 {
+                inbox.push_back((is_event, listener.buffers[i].0[..length].to_vec()));
+            }
+        }
+        listener.queue(i);
+        self.ring_doorbell(slot, dci);
+        true
+    }
+
+    // ส่งคำสั่ง HCI (ทาง endpoint 0) หรือข้อมูล ACL (ทางท่อ bulk)
+    fn bluetooth_send(&mut self, data: &mut [u8], command: bool) -> Option<()> {
+        let index = self.devices.iter().position(|d| matches!(d.kind, Kind::Bluetooth { .. }))?;
+        let mut device = self.devices.swap_remove(index);
+        let slot = device.slot;
+        let result = if command {
+            self.control(&mut device, 0x20, 0, 0, 0, Some((data, false)))
+        } else if let Kind::Bluetooth { out_dci, out_ring, .. } = &mut device.kind {
+            let (dci, address) = (*out_dci, data.as_ptr() as u64);
+            out_ring.push([address as u32, (address >> 32) as u32, data.len() as u32, (1 << 10) | (1 << 5)]);
+            self.ring_doorbell(slot, dci);
+            self.wait_transfer(slot, dci, 500).filter(|r| r.0 == 1).map(|_| ())
+        } else {
+            None
+        };
+        self.devices.push(device);
+        // ข้อมูลขาเข้าที่มาถึงระหว่างที่อุปกรณ์ไม่อยู่ในรายการ ถูกพักไว้ใน transfers: เอามาส่งต่อตอนนี้
+        let (mine, others): (Vec<_>, Vec<_>) = core::mem::take(&mut self.transfers).into_iter().partition(|e| (e[3] >> 24) as u8 == slot);
+        self.transfers = others;
+        for event in mine {
+            self.bluetooth_data(slot, ((event[3] >> 16) & 0x1F) as u8, event);
+        }
+        result
     }
 
     // ---------- แฟลชไดรฟ์ (Bulk-Only Transport + SCSI) ----------
@@ -847,6 +949,29 @@ fn keyboard_report(previous: &[u8; 8], report: &[u8; 8]) {
             send_code(&mut queue, usage_code(usage), false);
         }
     }
+}
+
+// ---------- ให้ bluetooth.rs ใช้อะแดปเตอร์ ----------
+
+static BLUETOOTH_IN: SpinLock<VecDeque<(bool, Vec<u8>)>> = SpinLock::new(VecDeque::new());
+
+pub fn has_bluetooth() -> bool {
+    CONTROLLERS.lock().iter().any(|c| c.devices.iter().any(|d| matches!(d.kind, Kind::Bluetooth { .. })))
+}
+
+// ชิ้นข้อมูลที่เข้ามา: (เป็น event ไหม, ข้อมูล)
+pub fn bluetooth_receive() -> Option<(bool, Vec<u8>)> {
+    if let Some(mut controllers) = CONTROLLERS.try_lock() {
+        for c in controllers.iter_mut() {
+            c.poll_events();
+        }
+    }
+    BLUETOOTH_IN.lock().pop_front()
+}
+
+pub fn bluetooth_send(data: &[u8], command: bool) -> bool {
+    let mut copy = data.to_vec(); // ต้องอยู่บน heap: ที่อยู่จริง = ที่อยู่เสมือน ตัวควบคุมอ่านเองได้
+    CONTROLLERS.lock().iter_mut().any(|c| c.bluetooth_send(&mut copy, command).is_some())
 }
 
 // ---------- ให้ disk.rs ใช้แฟลชไดรฟ์ ----------

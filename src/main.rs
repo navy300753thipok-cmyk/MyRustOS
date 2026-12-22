@@ -77,6 +77,7 @@ mod ps2;
 mod rtc;
 mod sound;
 mod audio;
+mod bluetooth;
 mod hda;
 mod music;
 mod player;
@@ -183,7 +184,15 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     // งานระบบ "net": หาการ์ดแลน ขอ IP (DHCP) แล้วคอยรับข้อมูลจากเครือข่ายไปตลอด
     tasks::spawn("net", false, net::run);
     // งานระบบ "audio": หาการ์ดเสียงแล้วคอยผสมเสียงของทุกโปรแกรมส่งให้การ์ด
-    tasks::spawn("audio", false, audio::run);
+    // release = ไม่มีใครรอผล: ถ้าไม่มีการ์ด งานจบแล้วหายไปจากรายการเอง
+    if let Some(task) = tasks::spawn("audio", false, audio::run) {
+        tasks::release(task);
+    }
+    if usb::has_bluetooth() {
+        if let Some(task) = tasks::spawn("bluetooth", false, bluetooth::run) {
+            tasks::release(task);
+        }
+    }
     // งาน "smp": ปลุกคอร์อื่นของ CPU (เลือกเมนู "one core" ตอนบูตเพื่อข้าม ถ้าเครื่องไหนมีปัญหา)
     let cores = if multiboot::has_option(multiboot_info, "cores=1") { alloc::vec::Vec::new() } else { acpi::cpus(multiboot_info) };
     serial_println!("smp: firmware lists {} core(s)", cores.len());

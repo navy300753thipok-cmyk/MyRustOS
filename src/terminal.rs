@@ -99,6 +99,7 @@ Background jobs (run while you keep working):
   ps, kill PID, top  list tasks / stop one / open Task Manager
 Disks: mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
 Sound: play FILE.wav/.flac, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
+Bluetooth: bluetooth (list devices nearby), bluetooth search
 User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  run FILE [ARGS]  (Ctrl+C stops)
 Apps: store (App Store), cal [M Y], wallpaper [NAME]
@@ -110,7 +111,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "mount",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "bluetooth", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
@@ -1243,6 +1244,16 @@ impl Terminal {
                     (Some(Ok(hz)), None) if (20..=20000).contains(&hz) => crate::sound::beep(hz as u32, 200),
                     (Some(Ok(hz)), Some(Ok(ms))) if (20..=20000).contains(&hz) && ms <= 10_000 => crate::sound::beep(hz as u32, ms),
                     _ => self.error("usage: beep [HZ 20-20000] [MS]   e.g. beep 440 500"),
+                }
+            }
+            "bluetooth" => {
+                if args == "search" {
+                    crate::bluetooth::search();
+                }
+                let s = crate::bluetooth::info();
+                let _ = writeln!(self, "{}{}", s.status, if s.searching { "  (searching)" } else { "" });
+                for d in &s.devices {
+                    let _ = writeln!(self, "  {}  {:>4} dBm  {:<10}  {}", d.address_text(), d.rssi, d.kind.name(), d.title());
                 }
             }
             "volume" => {
