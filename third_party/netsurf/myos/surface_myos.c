@@ -19,8 +19,10 @@
 #include "nsfb.h"
 #include "surface.h"
 #include "plot.h"
+#include "menu_myos.h"
 
 static int window = -1;
+static int menu_action; /* chosen in the top bar or by its shortcut, taken by gui.c */
 
 /* one window event can become several libnsfb events (Shift down, key, Shift up ...) */
 static nsfb_event_t queue[32];
@@ -71,6 +73,7 @@ static int myos_initialise(nsfb_t *nsfb)
 		static const char title[] = "NetSurf";
 		window = myos_win_create(nsfb->width, nsfb->height, title, sizeof title - 1);
 		if (window < 0) return -1;
+		myos_win_menus(window, MYOS_MENUS, sizeof MYOS_MENUS - 1);
 	}
 	return 0;
 }
@@ -110,6 +113,37 @@ static int unshift(int c, int *shift)
 	return c;
 }
 
+/* wake NetSurf's main loop without a real event; it asks myos_menu_take() */
+static void push_menu(int action)
+{
+	menu_action = action;
+	push(NSFB_EVENT_CONTROL, 0);
+	queue[(queue_head + queue_len - 1) % (sizeof queue / sizeof queue[0])].value.controlcode = NSFB_CONTROL_NONE;
+}
+
+int myos_menu_take(void)
+{
+	int action = menu_action;
+	menu_action = 0;
+	return action;
+}
+
+/* Ctrl+letter = the same as the menu item that shows it */
+static int shortcut(unsigned key)
+{
+	switch (key) {
+	case 'z': return MENU_UNDO;
+	case 'y': return MENU_REDO;
+	case 'x': return MENU_CUT;
+	case 'c': return MENU_COPY;
+	case 'v': return MENU_PASTE;
+	case 'a': return MENU_SELECT_ALL;
+	case 'r': return MENU_RELOAD;
+	case 'l': return MENU_ADDRESS;
+	}
+	return 0;
+}
+
 static void translate(const myos_event *ev)
 {
 	switch (ev->kind) {
@@ -133,6 +167,10 @@ static void translate(const myos_event *ev)
 	case MYOS_EV_KEY: {
 		int ctrl = ev->mods & MYOS_MOD_CTRL;
 		int code = 0, shift = 0;
+		if (ctrl && shortcut(ev->key)) {
+			push_menu(shortcut(ev->key));
+			break;
+		}
 		switch (ev->key) {
 		case MYOS_KEY_ENTER: code = NSFB_KEY_RETURN; break;
 		case MYOS_KEY_BACKSPACE: code = NSFB_KEY_BACKSPACE; break;
@@ -166,6 +204,9 @@ static void translate(const myos_event *ev)
 		push(NSFB_EVENT_RESIZE, 0);
 		queue[(queue_head + queue_len - 1) % (sizeof queue / sizeof queue[0])].value.resize.w = ev->w;
 		queue[(queue_head + queue_len - 1) % (sizeof queue / sizeof queue[0])].value.resize.h = ev->h;
+		break;
+	case MYOS_EV_MENU:
+		push_menu((int)ev->key);
 		break;
 	case MYOS_EV_CLOSE:
 		push(NSFB_EVENT_CONTROL, 0);

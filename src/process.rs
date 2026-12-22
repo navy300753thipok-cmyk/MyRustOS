@@ -1078,6 +1078,24 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         }
         // theme() -> 0 = มืด, 1 = สว่าง (แอปวาดตัวเองให้เข้ากับระบบ)
         50 => crate::theme::light() as i64,
+        51 => {
+            let Some(text) = user_slice(b, c.min(4096)) else { return -EINVAL };
+            crate::usergfx::set_menus(pid, a as u32, &String::from_utf8_lossy(text))
+        }
+        // clipboard(buffer, bytes, 0 = อ่าน / 1 = เขียน): อ่านคืนความยาวทั้งหมด ก๊อปให้เมื่อ buffer พอ
+        52 if c == 1 => {
+            let Some(text) = user_slice(a, b.min(1 << 20)) else { return -EINVAL };
+            crate::clipboard::set(&String::from_utf8_lossy(text));
+            0
+        }
+        52 => {
+            let text = crate::clipboard::get();
+            if b as usize >= text.len() && !text.is_empty() {
+                let Some(out) = user_slice(a, text.len() as u64) else { return -EINVAL };
+                out.copy_from_slice(text.as_bytes());
+            }
+            text.len() as i64
+        }
         _ => -1, // ไม่รู้จักบริการนี้
     }
 }

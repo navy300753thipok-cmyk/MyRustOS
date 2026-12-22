@@ -72,6 +72,9 @@ Smooth text (2026-12-22): `font_internal.c`, `framebuffer.c`, `fbtk/text.c` in `
 Light theme (2026-12-22): the colours in `netsurf/frontends/framebuffer/fbtk.h` and `fbtk/text.c` depend on `myos_light`,
 set from system call 50 in `myos/main_myos.c`, which also turns the toolbar pictures dark and recolours the start page.
 
+Menus in the top bar (2026-12-22): `myos/menu_myos.h`, `surface_myos.c`, `myos_menu()` in `gui.c`, `fbtk_get_focus` / `fbtk_select_text`
+in `fbtk/`; `clipboard.c` uses the clipboard of the OS (system call 52).
+
 Dark theme (2026-12-22): `fbtk.h` (colours), `gui.c`, `fbtk/scroll.c`, `fbtk/text.c`, `fbtk/osk.c` in `netsurf/frontends/framebuffer/`.
 
 JavaScript (2026-12-22), all marked `myos` in the source:

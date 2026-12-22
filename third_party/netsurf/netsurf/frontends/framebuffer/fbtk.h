@@ -603,6 +603,9 @@ void fbtk_set_text(fbtk_widget_t *widget, const char *text);
  */
 void fbtk_set_focus(fbtk_widget_t *widget);
 
+fbtk_widget_t *fbtk_get_focus(fbtk_widget_t *widget); /* myos: who gets the keys now */
+void fbtk_select_text(fbtk_widget_t *widget); /* myos: focus a text box, all of it selected */
+
 
 /**
  * enable the on screen keyboard for input

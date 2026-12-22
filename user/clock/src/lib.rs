@@ -228,6 +228,12 @@ impl ui::App for Clock {
     fn draw(&self, c: &mut Canvas) {
         Clock::draw(self, c)
     }
+    fn menus(&self) -> &'static str {
+        "#Stopwatch\n1\tStart / Stop\tSpace\n2\tReset\tR"
+    }
+    fn menu(&mut self, item: u32) {
+        if item == 1 { self.start_stop() } else { self.reset() }
+    }
     fn hover(&mut self, x: i32, y: i32) -> bool {
         let hot = [START_BUTTON, RESET_BUTTON].into_iter().find(|r| r.contains(x, y));
         core::mem::replace(&mut self.hot, hot) != hot

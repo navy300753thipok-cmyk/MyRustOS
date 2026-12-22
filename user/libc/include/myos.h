@@ -14,6 +14,7 @@ enum {
     SYS_GETUID = 41, SYS_CHMOD = 42, SYS_CHOWN = 43, SYS_STAT_FULL = 44, SYS_USER = 45,
     SYS_AUDIO_OPEN = 46, SYS_AUDIO_WRITE = 47, SYS_AUDIO_CONTROL = 48,
     SYS_FONT = 49, SYS_THEME = 50, /* 0 = dark, 1 = light */
+    SYS_WIN_MENUS = 51, SYS_CLIPBOARD = 52,
 };
 
 static inline long __syscall(long n, long a, long b, long c, long d) {
@@ -59,7 +60,7 @@ typedef struct {
     int w, h;           /* MYOS_EV_RESIZE: new size */
 } myos_event;
 enum { MYOS_EV_MOVE = 1, MYOS_EV_DOWN = 2, MYOS_EV_UP = 3, MYOS_EV_WHEEL = 4, MYOS_EV_KEY = 5,
-       MYOS_EV_RESIZE = 6, MYOS_EV_CLOSE = 7 };
+       MYOS_EV_RESIZE = 6, MYOS_EV_CLOSE = 7, MYOS_EV_MENU = 8 /* key = number of the chosen item */ };
 enum { MYOS_KEY_ENTER = 13, MYOS_KEY_BACKSPACE = 8, MYOS_KEY_TAB = 9, MYOS_KEY_ESCAPE = 27, MYOS_KEY_DELETE = 127,
        MYOS_KEY_LEFT = 0x1001, MYOS_KEY_RIGHT, MYOS_KEY_UP, MYOS_KEY_DOWN, MYOS_KEY_HOME, MYOS_KEY_END,
        MYOS_KEY_PAGEUP, MYOS_KEY_PAGEDOWN };
@@ -79,6 +80,12 @@ static inline int myos_win_event(int id, myos_event *ev, unsigned timeout_ms) {
 static inline int myos_win_close(int id) { return (int)__syscall(SYS_WIN_CLOSE, id, 0, 0, 0); }
 static inline int myos_win_resize(int id, int w, int h) { return (int)__syscall(SYS_WIN_RESIZE, id, w, h, 0); }
 static inline int myos_win_title(int id, const char *t, size_t n) { return (int)__syscall(SYS_WIN_TITLE, id, (long)t, (long)n, 0); }
+/* Menus in the top bar, between File and Window. One line each: "#Edit" starts a menu, "-" is a line,
+   "5\tCopy\tCtrl+C" is an item (number > 0, name, shortcut to show; a negative number = grey). */
+static inline int myos_win_menus(int id, const char *text, size_t n) { return (int)__syscall(SYS_WIN_MENUS, id, (long)text, (long)n, 0); }
+/* the text clipboard of the whole system. get: returns the full length, copies only when it fits */
+static inline long myos_clipboard_get(char *buf, size_t n) { return __syscall(SYS_CLIPBOARD, (long)buf, (long)n, 0, 0); }
+static inline long myos_clipboard_set(const char *text, size_t n) { return __syscall(SYS_CLIPBOARD, (long)text, (long)n, 1, 0); }
 /* ---- web (kernel: http.rs + tls.rs, system call 24) ----
    Sends one HTTP/HTTPS request and returns a file descriptor holding the whole answer, laid out like a real
    HTTP response: "HTTP/1.1 200 OK\r\n", headers (plus X-Final-Url), an empty line, then the body.

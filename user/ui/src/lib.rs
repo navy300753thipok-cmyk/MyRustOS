@@ -67,6 +67,11 @@ pub trait App {
     fn wheel(&mut self, _lines: i32) -> bool {
         false
     }
+    // เมนูบนแถบด้านบน (รูปแบบอยู่ใน src/usergfx.rs) และเลขของรายการที่ผู้ใช้เลือก
+    fn menus(&self) -> &'static str {
+        ""
+    }
+    fn menu(&mut self, _item: u32) {}
 }
 
 // ตรงกับ Event ใน src/usergfx.rs ทุกไบต์
@@ -86,7 +91,23 @@ struct Event {
 const CREATE: u64 = 18;
 const PRESENT: u64 = 19;
 const NEXT_EVENT: u64 = 20;
+const MENUS: u64 = 51;
+const CLIPBOARD: u64 = 52;
 const FIXED_SIZE: u64 = 1 << 32; // ผู้ใช้ปรับขนาดหน้าต่างนี้ไม่ได้
+
+// คลิปบอร์ดของทั้งระบบ: คัดลอกในแอปนี้ไปวางใน Terminal หรือ Editor ได้
+pub fn copy(text: &str) {
+    rt::syscall(CLIPBOARD, text.as_ptr() as u64, text.len() as u64, 1, 0);
+}
+
+pub fn paste() -> alloc::string::String {
+    let size = rt::syscall(CLIPBOARD, 0, 0, 0, 0).max(0) as usize; // OS เก่าคืน -1 = ไม่มีอะไร
+    let mut bytes = alloc::vec![0u8; size];
+    if size == 0 || rt::syscall(CLIPBOARD, bytes.as_mut_ptr() as u64, size as u64, 0, 0) != size as i64 {
+        return alloc::string::String::new();
+    }
+    alloc::string::String::from_utf8_lossy(&bytes).into_owned()
+}
 
 fn to_key(e: &Event) -> Option<Key> {
     if e.mods & 1 != 0 {
@@ -117,6 +138,8 @@ pub fn run<A: App>(title: &str, w: i32, h: i32, mut app: A) -> i32 {
     }
     let mut pixels = alloc::vec![0u32; (w * h) as usize];
     let format = PixelFormat { red_shift: 16, green_shift: 8, blue_shift: 0 };
+    let menus = app.menus();
+    rt::syscall(MENUS, id as u64, menus.as_ptr() as u64, menus.len() as u64, 0); // OS เก่าไม่รู้จัก = ไม่มีเมนู
     letters::update();
     let mut changed = true;
     let mut asked = pic::ticks();
@@ -146,6 +169,10 @@ pub fn run<A: App>(title: &str, w: i32, h: i32, mut app: A) -> i32 {
                     }
                 }
                 7 => return 0, // ผู้ใช้กด ✕
+                8 => {
+                    app.menu(event.key);
+                    changed = true;
+                }
                 _ => {}
             }
         }

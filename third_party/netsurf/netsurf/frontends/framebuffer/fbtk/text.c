@@ -605,6 +605,26 @@ text_input_click(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 	return 0;
 }
 
+/* myos: exported function, see fbtk.h */
+void
+fbtk_select_text(fbtk_widget_t *widget)
+{
+	plot_font_style_t font_style;
+	int fh;
+	int border;
+
+	fbtk_set_focus(widget);
+	if (widget->u.text.text == NULL)
+		widget->u.text.text = calloc(1, 1);
+	fb_text_font_style(widget, &fh, &border, &font_style);
+	widget->u.text.selected = widget->u.text.len > 0;
+	widget->u.text.idx = widget->u.text.len;
+	fb_font_width(&font_style, widget->u.text.text, widget->u.text.len, &widget->u.text.idx_offset);
+	fbtk_set_caret(widget, true, widget->u.text.idx_offset + border, border,
+			widget->height - border - border, fb_text_input_remove_caret_cb);
+	fbtk_request_redraw(widget);
+}
+
 /** Routine called when "stripped of focus" event occours for writeable widget.
  *
  * @param widget The widget reciving "stripped of focus" event.

@@ -105,6 +105,20 @@ impl ui::App for Calendar {
         self.hot = self.target(x, y).map(|(r, _)| r);
     }
 
+    fn menus(&self) -> &'static str {
+        "#View\n1\tNext month\tRight\n2\tPrevious month\tLeft\n-\n3\tNext year\tDown\n4\tPrevious year\tUp\n-\n5\tGo to today\tT"
+    }
+
+    fn menu(&mut self, item: u32) {
+        match item {
+            1 => self.step(1),
+            2 => self.step(-1),
+            3 => self.step(12),
+            4 => self.step(-12),
+            _ => self.go_today(),
+        }
+    }
+
     fn hover(&mut self, x: i32, y: i32) -> bool {
         let hot = self.target(x, y).map(|(r, _)| r);
         let changed = hot != self.hot;

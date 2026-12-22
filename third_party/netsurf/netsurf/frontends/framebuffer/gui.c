@@ -36,6 +36,8 @@
 #include "utils/messages.h"
 #include "netsurf/browser_window.h"
 #include "netsurf/keypress.h"
+#include "netsurf/clipboard.h" /* myos */
+#include "desktop/gui_internal.h" /* myos: guit */
 #include "desktop/browser_history.h"
 #include "netsurf/plotters.h"
 #include "netsurf/window.h"
@@ -48,6 +50,8 @@
 #include "myos/address_myos.h" /* myos */
 #include "utils/utf8.h"
 int myos_surface_window(void); /* surface_myos.c */
+#include "myos/menu_myos.h" /* myos */
+static void myos_menu(int action);
 #include "framebuffer/gui.h"
 #include "framebuffer/fbtk.h"
 #include "framebuffer/framebuffer.h"
@@ -637,6 +641,7 @@ static void framebuffer_run(void)
 			    (event.value.controlcode ==  NSFB_CONTROL_QUIT))
 				fb_complete = true;
 		}
+		myos_menu(myos_menu_take()); /* myos: the top bar of the desktop */
 
 		fbtk_redraw(fbtk);
 	}
@@ -1118,6 +1123,73 @@ fb_stop_click(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 
 	browser_window_stop(bw);
 	return 0;
+}
+
+/* myos: an item of the menus in the top bar was chosen (menu_myos.h) */
+static void
+myos_menu(int action)
+{
+	static const uint32_t keys[] = { 0, NS_KEY_UNDO, NS_KEY_REDO, NS_KEY_CUT_SELECTION, NS_KEY_COPY_SELECTION,
+			NS_KEY_PASTE, NS_KEY_SELECT_ALL };
+	struct gui_window *gw = window_list;
+	nsurl *url;
+
+	if (action == 0 || gw == NULL || gw->bw == NULL)
+		return;
+
+	if (action <= MENU_SELECT_ALL && gw->url != NULL && fbtk_get_focus(gw->url) == gw->url) {
+		/* the address bar is a simple box: copy gives the address, paste types the first line */
+		char *text = NULL;
+		size_t size = 0;
+		if (action == MENU_COPY || action == MENU_CUT) {
+			const char *now = nsurl_access(browser_window_access_url(gw->bw));
+			guit->clipboard->set(now, strlen(now), NULL, 0);
+		} else if (action == MENU_SELECT_ALL) {
+			fbtk_select_text(gw->url);
+		} else if (action == MENU_PASTE) {
+			guit->clipboard->get(&text, &size);
+			for (size_t i = 0; text != NULL && i < size && (unsigned char)text[i] >= 32; ) {
+				nsfb_event_t key = { .type = NSFB_EVENT_KEY_DOWN };
+				key.value.keycode = 0x10000 + utf8_to_ucs4(text + i, size - i);
+				fbtk_post_callback(gw->url, FBTK_CBT_INPUT, &key);
+				i = utf8_next(text, size, i);
+			}
+			free(text);
+		}
+		return;
+	}
+
+	switch (action) {
+	case MENU_RELOAD: browser_window_reload(gw->bw, true); break;
+	case MENU_STOP: browser_window_stop(gw->bw); break;
+	case MENU_BIGGER: browser_window_set_scale(gw->bw, 0.1, false); break;
+	case MENU_SMALLER: browser_window_set_scale(gw->bw, -0.1, false); break;
+	case MENU_NORMAL: browser_window_set_scale(gw->bw, 1.0, true); break;
+	case MENU_BACK:
+		if (browser_window_back_available(gw->bw))
+			browser_window_history_back(gw->bw, false);
+		fb_update_back_forward(gw);
+		break;
+	case MENU_FORWARD:
+		if (browser_window_forward_available(gw->bw))
+			browser_window_history_forward(gw->bw, false);
+		fb_update_back_forward(gw);
+		break;
+	case MENU_HOME:
+		if (nsurl_create(nsoption_charp(homepage_url), &url) == NSERROR_OK) {
+			browser_window_navigate(gw->bw, url, NULL, BW_NAVIGATE_HISTORY, NULL, NULL, NULL);
+			nsurl_unref(url);
+		}
+		break;
+	case MENU_HISTORY: fb_local_history_present(fbtk, gw->bw); break;
+	case MENU_ADDRESS:
+		if (gw->url != NULL)
+			fbtk_select_text(gw->url);
+		break;
+	default:
+		if (action > 0 && action <= MENU_SELECT_ALL)
+			browser_window_key_press(gw->bw, keys[action]);
+	}
 }
 
 static int

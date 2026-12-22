@@ -10,6 +10,8 @@
 // system call (เลขต่อจาก process.rs):
 //   18 create(w, h, title, title_len) → id     19 present(id, pixels, x|y<<32, w|h<<32)
 //   20 next_event(id, event*, timeout_ms) → 1/0  21 close(id)    22 resize(id, w, h)    23 set_title(id, title, len)
+//   51 set_menus(id, text, len): เมนูของโปรแกรมบนแถบด้านบน ผู้ใช้เลือก = เหตุการณ์ MENU (key = เลขของรายการ)
+//     ข้อความบรรทัดละอย่าง: "#Edit" เริ่มเมนูใหม่, "-" เส้นคั่น, "5\tCopy\tCtrl+C" = เลข ชื่อ แป้นลัด (เลขติดลบ = กดไม่ได้)
 
 use crate::gfx::Rect;
 use crate::keyboard::Key;
@@ -27,7 +29,7 @@ pub const MAX_SIDE: i32 = 4096;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Event {
-    pub kind: u32, // 1 ขยับเมาส์ 2 กดปุ่ม 3 ปล่อยปุ่ม 4 ล้อ 5 แป้น 6 ปรับขนาด 7 ปิด
+    pub kind: u32, // 1 ขยับเมาส์ 2 กดปุ่ม 3 ปล่อยปุ่ม 4 ล้อ 5 แป้น 6 ปรับขนาด 7 ปิด 8 เลือกเมนู
     pub x: i32,
     pub y: i32,
     pub button: i32, // 1 ซ้าย 2 ขวา / ล้อ: บรรทัดที่เลื่อน (บวก = ลง)
@@ -44,6 +46,50 @@ pub const WHEEL: u32 = 4;
 pub const KEY: u32 = 5;
 pub const RESIZE: u32 = 6;
 pub const CLOSE: u32 = 7;
+pub const MENU: u32 = 8;
+
+// เมนูหนึ่งอันที่โปรแกรมส่งมา
+pub struct Menu {
+    pub title: String,
+    pub items: Vec<Option<MenuLine>>, // None = เส้นคั่น
+}
+
+pub struct MenuLine {
+    pub id: u32,
+    pub label: String,
+    pub hint: String,
+    pub enabled: bool,
+}
+
+const MAX_MENUS: usize = 5;
+const MAX_LINES: usize = 20;
+
+// ข้อความมาจากโปรแกรม เชื่อไม่ได้: จำกัดจำนวนและความยาว บรรทัดที่อ่านไม่ออกข้ามไป
+fn parse_menus(text: &str) -> Vec<Menu> {
+    let short = |s: &str, n: usize| s.chars().filter(|c| !c.is_control()).take(n).collect::<String>();
+    let mut menus: Vec<Menu> = Vec::new();
+    for line in text.lines() {
+        if let Some(title) = line.strip_prefix('#') {
+            if menus.len() == MAX_MENUS {
+                break;
+            }
+            menus.push(Menu { title: short(title, 16), items: Vec::new() });
+            continue;
+        }
+        let Some(menu) = menus.last_mut().filter(|m| m.items.len() < MAX_LINES) else { continue };
+        if line == "-" {
+            menu.items.push(None);
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let Some(id) = parts.next().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        let label = short(parts.next().unwrap_or(""), 32);
+        let hint = short(parts.next().unwrap_or(""), 14);
+        menu.items.push(Some(MenuLine { id: id.unsigned_abs(), label, hint, enabled: id > 0 }));
+    }
+    menus.retain(|m| !m.items.is_empty() && !m.title.is_empty());
+    menus
+}
 
 struct Surface {
     id: u32,
@@ -57,6 +103,8 @@ struct Surface {
     events: VecDeque<Event>,
     fixed: bool, // ผู้ใช้ปรับขนาดไม่ได้ (เช่นเครื่องคิดเลข)
     shown: bool, // desktop เปิดหน้าต่างให้แล้ว
+    menus: Arc<Vec<Menu>>,
+    menus_changed: bool,
 }
 
 static SURFACES: SpinLock<Vec<Surface>> = SpinLock::new(Vec::new());
@@ -86,6 +134,8 @@ pub fn create(pid: u32, w: i32, h: i32, title: &str, fixed: bool) -> i64 {
         events: VecDeque::new(),
         fixed,
         shown: false,
+        menus: Arc::new(Vec::new()),
+        menus_changed: false,
     });
     id as i64
 }
@@ -154,6 +204,20 @@ pub fn set_title(pid: u32, id: u32, title: &str) -> i64 {
     0
 }
 
+pub fn set_menus(pid: u32, id: u32, text: &str) -> i64 {
+    let menus = Arc::new(parse_menus(text));
+    let mut surfaces = SURFACES.lock();
+    let Some(s) = surfaces.iter_mut().find(|s| s.id == id && s.pid == pid) else { return -9 };
+    s.menus = menus;
+    s.menus_changed = true;
+    0
+}
+
+// เมนูของหน้าต่างนี้ (Arc = ยืมกันโดยไม่ก๊อป แถบเมนูถามบ่อย)
+pub fn menus(id: u32) -> Arc<Vec<Menu>> {
+    SURFACES.lock().iter().find(|s| s.id == id).map(|s| s.menus.clone()).unwrap_or_default()
+}
+
 pub fn close(pid: u32, id: u32) -> i64 {
     SURFACES.lock().retain(|s| !(s.id == id && s.pid == pid));
     0
@@ -187,14 +251,14 @@ pub fn take_new() -> Vec<NewWindow> {
 
 pub enum Change {
     Gone,                          // โปรแกรมปิดหน้าต่าง/จบไปแล้ว
-    Update(Rect, Option<String>),  // ส่วนที่ต้องวาดใหม่ (ว่าง = ไม่มี) + ชื่อใหม่
+    Update(Rect, Option<String>, bool), // ส่วนที่ต้องวาดใหม่ (ว่าง = ไม่มี) + ชื่อใหม่ + เมนูเปลี่ยน
 }
 
 pub fn take_change(id: u32) -> Change {
     let mut surfaces = SURFACES.lock();
     let Some(s) = surfaces.iter_mut().find(|s| s.id == id) else { return Change::Gone };
     let title = if core::mem::take(&mut s.title_changed) { Some(s.title.clone()) } else { None };
-    Change::Update(core::mem::replace(&mut s.dirty, Rect::new(0, 0, 0, 0)), title)
+    Change::Update(core::mem::replace(&mut s.dirty, Rect::new(0, 0, 0, 0)), title, core::mem::take(&mut s.menus_changed))
 }
 
 pub fn push(id: u32, event: Event) {
@@ -279,6 +343,10 @@ impl UserWin {
 
     pub fn mouse(&self, kind: u32, x: i32, y: i32, button: i32) {
         push(self.id, Event { kind, x, y, button, ..Event::default() });
+    }
+
+    pub fn menu(&self, item: u32) {
+        push(self.id, Event { kind: MENU, key: item, ..Event::default() });
     }
 
     pub fn key(&self, key: Key) {

@@ -1,5 +1,5 @@
 MYSTORE1
-serial 1797944075
+serial 1797944905
 app calculator
 kind app
 name Calculator
@@ -10,8 +10,8 @@ color 58 110 230
 accent 255 176 60
 art ..................############....#oooooooooo#....#oooooooo+o#....#oooooooooo#....############....#oo#oo#oo#++....#oo#oo#oo#++....############....#oo#oo#oo#++....#oo#oo#oo#++....############....#oo#oo#oo#++....#oo#oo#oo#++....############..................
 file calculator-1.2.0.elf
-size 72344
-sha256 577f1aea24f8c99099434cc791e2eeaf33788efe3ca53eaa86a533590103aae6
+size 76480
+sha256 6558c754416c1f6ab8b2d1a646c779d84a8463f483abf13dbeeb16ffcd4e3574
 app calendar
 kind app
 name Calendar
@@ -23,7 +23,7 @@ accent 255 150 140
 art ...................oo......oo....##oo######oo##..#+oo++++++oo+#..#++++++++++++#..##############..##############..##oooooooo####..##oooooooo####..########oo####..#######oo#####..######oo######..#####oo#######..#####oo#######..##############.................
 file calendar-1.3.0.elf
 size 49952
-sha256 eea21141008ea5774c3455b081d539668feb7c9dd17f08594f7f1d5664c78d76
+sha256 d8d89571d0e7d880fdef9824a960d0624858a96282dd7a0996ea0aa7fa516408
 app clock
 kind app
 name Clock
@@ -35,7 +35,7 @@ accent 230 90 80
 art .....................######........##########.....####+oo+####....#####oo#####...######oo######..######oo######..#+####oo####+#..#+####ooooo#+#..######ooooo###..##############...############....#####++#####.....##########........######.....................
 file clock-1.2.0.elf
 size 49600
-sha256 ae1b9119ce3082202396989f6b8f1884675e35458db1b193e6537f8c972907ea
+sha256 50a6bf7d9627c6317c4e16c32c51578bbc4a4a655a9d3ec077e30f09896077c4
 app linux-tools
 kind tools
 name Linux Tools

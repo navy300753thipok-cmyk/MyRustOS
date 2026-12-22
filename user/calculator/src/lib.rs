@@ -149,8 +149,20 @@ impl Calculator {
         }
     }
 
+    // วางตัวเลขหรือสูตร: เอาเฉพาะตัวที่เครื่องคิดเลขรู้จัก
+    fn paste(&mut self) {
+        for c in ui::paste().chars().take(MAX_EXPRESSION) {
+            match c {
+                '0'..='9' | '.' | '+' | '-' | '*' | '/' | '(' | ')' => self.key(Key::Char(c)),
+                _ => {}
+            }
+        }
+    }
+
     pub fn key(&mut self, key: Key) {
         let label = match key {
+            Key::Ctrl('c') => return ui::copy(&self.expression),
+            Key::Ctrl('v') => return self.paste(),
             Key::Char('\n') | Key::Char('=') => "=",
             Key::Char('\u{8}') => "<",
             Key::Escape | Key::Delete | Key::Char('c') | Key::Char('C') => "C",
@@ -287,6 +299,17 @@ impl ui::App for Calculator {
     }
     fn draw(&self, c: &mut Canvas) {
         Calculator::draw(self, c, 0, 0)
+    }
+    fn menus(&self) -> &'static str {
+        "#Edit\n1\tCopy result\tCtrl+C\n2\tPaste\tCtrl+V\n-\n3\tDelete last\tBackspace\n4\tClear\tEsc"
+    }
+    fn menu(&mut self, item: u32) {
+        Calculator::key(self, match item {
+            1 => Key::Ctrl('c'),
+            2 => Key::Ctrl('v'),
+            3 => Key::Char('\u{8}'),
+            _ => Key::Escape,
+        })
     }
     fn hover(&mut self, x: i32, y: i32) -> bool {
         let hot = (0..BUTTONS.len()).find(|&i| button_rect(i, 0, 0).contains(x, y));

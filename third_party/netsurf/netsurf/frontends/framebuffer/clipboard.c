@@ -31,6 +31,7 @@
 
 #include "framebuffer/gui.h"
 #include "framebuffer/clipboard.h"
+#include <myos.h>
 
 
 static struct gui_clipboard {
@@ -50,6 +51,17 @@ static void gui_get_clipboard(char **buffer, size_t *length)
 {
 	*buffer = NULL;
 	*length = 0;
+
+	/* myos: the clipboard of the whole system, so text moves between NetSurf and the other apps */
+	long size = myos_clipboard_get(NULL, 0);
+	if (size > 0 && (*buffer = malloc(size)) != NULL) {
+		if (myos_clipboard_get(*buffer, size) == size) {
+			*length = size;
+			return;
+		}
+		free(*buffer);
+		*buffer = NULL;
+	}
 
 	if (gui_clipboard.length > 0) {
 		assert(gui_clipboard.buffer != NULL);
@@ -95,6 +107,7 @@ static void gui_set_clipboard(const char *buffer, size_t length,
 	memcpy(gui_clipboard.buffer, buffer, length);
 	gui_clipboard.length = length;
 	gui_clipboard.buffer[gui_clipboard.length] = '\0';
+	myos_clipboard_set(buffer, length); /* myos */
 }
 
 static struct gui_clipboard_table clipboard_table = {

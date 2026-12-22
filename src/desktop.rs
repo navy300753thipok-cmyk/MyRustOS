@@ -402,6 +402,7 @@ const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Au
 // คำสั่งในเมนู ตัวเลขข้างในคือไอคอนที่เท่าไร หรือหน้าต่าง slot ไหน
 #[derive(Clone, Copy, PartialEq)]
 enum MenuCmd {
+    Program(u32), // รายการในเมนูที่โปรแกรมส่งมาเอง (usergfx::set_menus)
     Key(Key), // เหมือนกดแป้นนี้ในหน้าต่างที่ใช้อยู่ (เมนูบนแถบ: คำสั่งที่แอปมีเป็นแป้นลัดอยู่แล้ว)
     Power(StartTarget), // Restart, Shut down, Log out
     Open(usize),
@@ -446,13 +447,13 @@ enum MenuCmd {
 
 struct MenuItem {
     label: String,
-    hint: &'static str, // แป้นลัดที่แสดงชิดขวา เช่น "Del"
+    hint: String, // แป้นลัดที่แสดงชิดขวา เช่น "Del"
     cmd: MenuCmd,
     enabled: bool,
 }
 
-fn item(label: &str, hint: &'static str, cmd: MenuCmd, enabled: bool) -> MenuItem {
-    MenuItem { label: String::from(label), hint, cmd, enabled }
+fn item(label: &str, hint: &str, cmd: MenuCmd, enabled: bool) -> MenuItem {
+    MenuItem { label: String::from(label), hint: String::from(hint), cmd, enabled }
 }
 
 fn separator() -> MenuItem {
@@ -1075,12 +1076,14 @@ impl Desktop {
         }
         let mut gone = Vec::new();
         let mut changed = NO_RECT;
+        let mut new_menus = false;
         for (slot, win) in self.windows.iter_mut().enumerate() {
             let Some(win) = win else { continue };
             let App::User(u) = &win.app else { continue };
             match usergfx::take_change(u.id) {
                 usergfx::Change::Gone => gone.push(slot),
-                usergfx::Change::Update(r, title) => {
+                usergfx::Change::Update(r, title, menus) => {
+                    new_menus |= menus;
                     if let Some(t) = title {
                         win.title = t;
                         changed = changed.union(win.area());
@@ -1094,6 +1097,13 @@ impl Desktop {
         }
         for slot in gone {
             self.close(slot);
+        }
+        if new_menus {
+            // เมนูที่กางอยู่อาจไม่ตรงกับของใหม่แล้ว
+            if self.bar_menu.is_some() {
+                self.close_menu();
+            }
+            self.mark(Rect::new(0, 0, self.width / 2, BAR_H));
         }
         self.mark(changed);
     }
@@ -1901,18 +1911,23 @@ impl Desktop {
     }
 
     // หัวข้อบนแถบเมนู: ชื่อแอปที่ใช้อยู่ก่อน แล้วตามด้วยเมนูที่แอปนั้นมี
-    fn bar_titles(&self) -> Vec<&'static str> {
-        let kind = self.active_window().and_then(|s| self.windows[s].as_ref()).map(|w| w.kind);
-        let mut titles = vec![kind.map_or("My Rust OS", |k| k.name()), "File"];
-        titles.extend_from_slice(match kind {
+    fn bar_titles(&self) -> Vec<String> {
+        let win = self.active_window().and_then(|s| self.windows[s].as_ref());
+        let kind = win.map(|w| w.kind);
+        let mut titles = vec![String::from(kind.map_or("My Rust OS", |k| k.name())), String::from("File")];
+        if let Some(Window { app: App::User(u), .. }) = win {
+            titles.extend(usergfx::menus(u.id).iter().map(|m| m.title.clone()));
+        }
+        let own: &[&str] = match kind {
             None => &["Edit", "View"],
             Some(AppKind::Terminal | AppKind::Editor) => &["Edit"],
             Some(AppKind::Files) => &["Edit", "Go"],
             Some(AppKind::Viewer) => &["View"],
             Some(AppKind::Player) => &["Controls"],
             Some(_) => &[],
-        });
-        titles.push("Window");
+        };
+        titles.extend(own.iter().map(|t| String::from(*t)));
+        titles.push(String::from("Window"));
         titles
     }
 
@@ -2008,8 +2023,9 @@ impl Desktop {
                 item("Log out", "", MenuCmd::Power(StartTarget::LogOut), true),
             ];
         }
-        let title = self.bar_titles().get(which).copied().unwrap_or("");
-        let key = |label: &str, hint: &'static str, key: Key, enabled: bool| item(label, hint, MenuCmd::Key(key), enabled);
+        let titles = self.bar_titles();
+        let title = titles.get(which).map_or("", |t| t.as_str());
+        let key = |label: &str, hint: &str, key: Key, enabled: bool| item(label, hint, MenuCmd::Key(key), enabled);
         let text_to_paste = !crate::clipboard::get().is_empty();
         let Some((slot, win)) = self.active_window().and_then(|s| self.windows[s].as_ref().map(|w| (s, w))) else {
             // ไม่มีหน้าต่างที่ใช้อยู่: เมนูของ desktop
@@ -2047,6 +2063,17 @@ impl Desktop {
                 separator(),
                 item("Quit", "", MenuCmd::Quit(kind), true),
             ];
+        }
+        // เมนูของโปรแกรมเองอยู่ระหว่าง File กับ Window (ดูจากลำดับ ไม่ใช่ชื่อ: โปรแกรมตั้งชื่อซ้ำกับของเราได้)
+        if let App::User(u) = &win.app {
+            if let Some(menu) = which.checked_sub(2).and_then(|i| usergfx::menus(u.id).get(i).map(|m| {
+                m.items.iter().map(|line| match line {
+                    Some(l) => item(&l.label, &l.hint, MenuCmd::Program(l.id), l.enabled),
+                    None => separator(),
+                }).collect::<Vec<_>>()
+            })) {
+                return menu;
+            }
         }
         match (title, &win.app) {
             ("File", App::Editor(e)) => vec![
@@ -2128,7 +2155,7 @@ impl Desktop {
         let mut items = Vec::new();
         if let Some((slot, w)) = active.and_then(|s| self.windows[s].as_ref().map(|w| (s, w))) {
             let big = w.placement == Placement::Maximized;
-            let snap = |label: &str, hint: &'static str, dir: u8| item(label, hint, MenuCmd::Key(Key::SuperArrow(dir)), w.resizable());
+            let snap = |label: &str, hint: &str, dir: u8| item(label, hint, MenuCmd::Key(Key::SuperArrow(dir)), w.resizable());
             items.push(item("Minimize", "", MenuCmd::Minimize(slot), true));
             items.push(item(if big { "Restore" } else { "Zoom" }, "", if big { MenuCmd::Restore(slot) } else { MenuCmd::Maximize(slot) }, w.resizable()));
             items.push(snap("Left half", "Win+Left", b'L'));
@@ -2988,7 +3015,7 @@ impl Desktop {
         out.push((Rect::new(8, 0, 36, BAR_H), Target::Logo));
         let mut x = 46;
         for (i, title) in self.bar_titles().into_iter().enumerate() {
-            let w = if i == 0 { crate::gfx::text_width_bold(title) } else { text_width(title) } + 16;
+            let w = if i == 0 { crate::gfx::text_width_bold(&title) } else { text_width(&title) } + 16;
             out.push((Rect::new(x, 0, w, BAR_H), Target::Menu(i)));
             x += w;
         }
@@ -3088,7 +3115,8 @@ impl Desktop {
             match target {
                 Target::Menu(i) => {
                     glow(c, self.bar_menu == Some(i) || (hover && self.menu.is_none()));
-                    let title = self.bar_titles()[i];
+                    let titles = self.bar_titles();
+                    let Some(title) = titles.get(i) else { continue }; // โปรแกรมเพิ่งเปลี่ยนเมนู รอบหน้าวาดใหม่
                     if i == 0 {
                         c.draw_text_bold(r.x + 8, 6, title, TASKBAR_TEXT.now());
                     } else {
@@ -4154,6 +4182,11 @@ impl Desktop {
             MenuCmd::Minimize(slot) => self.minimize(slot),
             MenuCmd::Maximize(slot) => self.place(slot, Placement::Maximized),
             MenuCmd::Key(key) => self.key(key),
+            MenuCmd::Program(id) => {
+                if let Some(Window { app: App::User(u), .. }) = self.active_window().and_then(|s| self.windows[s].as_ref()) {
+                    u.menu(id);
+                }
+            }
             MenuCmd::Close(slot) => self.close_safely(slot),
             MenuCmd::Focus(slot) => self.bring_to_front(slot),
             MenuCmd::NewWindow(kind) => self.open(kind),
@@ -4181,7 +4214,7 @@ impl Desktop {
             let color = if it.enabled { TASKBAR_TEXT.now() } else { TASKBAR_DIM.now() };
             c.draw_text(r.x + 12, r.y + 6, &it.label, color);
             if !it.hint.is_empty() {
-                c.draw_text(r.right() - 10 - text_width(it.hint), r.y + 6, it.hint, TASKBAR_DIM.now());
+                c.draw_text(r.right() - 10 - text_width(&it.hint), r.y + 6, &it.hint, TASKBAR_DIM.now());
             }
         }
     }

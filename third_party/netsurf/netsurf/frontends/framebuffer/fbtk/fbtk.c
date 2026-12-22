@@ -795,6 +795,13 @@ fbtk_set_focus(fbtk_widget_t *widget)
 	root->u.root.input = widget;
 }
 
+/* myos */
+fbtk_widget_t *
+fbtk_get_focus(fbtk_widget_t *widget)
+{
+	return fbtk_get_root_widget(widget)->u.root.input;
+}
+
 
 
 /* exported function docuemnted in fbtk.h */
