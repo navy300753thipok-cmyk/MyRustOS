@@ -41,9 +41,13 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 // แถบเมนูบาง ๆ ด้านบน + Dock ลอยด้านล่าง (แบบ Mac)
-const PANEL_H: i32 = 64; // แถบล่างเต็มความกว้างจอ
+const BAR_H: i32 = 28; // แถบเมนูบนสุดของจอ
+const DOCK_H: i32 = 62;
+const DOCK_GAP: i32 = 8; // Dock ลอยห่างจากขอบล่าง
+const DOCK_SPACE: i32 = DOCK_H + DOCK_GAP + 6; // ความสูงที่หน้าต่างขยายเต็มจอต้องเว้นไว้
+const DOCK_SPLIT: i32 = 14; // ช่องที่มีเส้นคั่นก่อนถังขยะ
 const DOCK_ICON: i32 = 44;
-const DOCK_PAD: i32 = 8; // ช่องว่างบน/ล่างไอคอนในแถบ
+const DOCK_PAD: i32 = 8; // ช่องว่างรอบไอคอนใน Dock
 const DOCK_STEP: i32 = DOCK_ICON + 8; // ระยะจากไอคอนหนึ่งถึงไอคอนถัดไป
 const TITLE_HEIGHT: i32 = 32;
 const BORDER: i32 = 1;
@@ -311,7 +315,8 @@ enum Drag {
 // สิ่งที่คลิกได้บน taskbar
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
-    Start, // โลโก้ซ้ายบน: เปิดเมนูแอป
+    Logo,  // มุมซ้ายบน: เมนูของระบบ
+    Start, // ตัวแรกใน Dock: เปิดเมนูแอป
     Language,
     Sound,
     Net,
@@ -353,7 +358,6 @@ enum StartTarget {
 // แต่ละไอคอนอยู่ในช่องตาราง (col, row) เรียงจากบนลงล่างแล้วขึ้นคอลัมน์ใหม่ แบบ Windows
 const ICON_W: i32 = 92;
 const ROW_GHOST_W: i32 = 180;
-const STATUS_W: i32 = 322; // ส่วนขวาของแถบล่าง
 const DESKTOP_CFG: &str = "desktop.cfg";
 
 // อ่านตำแหน่งไอคอนที่จำไว้: (ชื่อ, col, row)
@@ -400,6 +404,7 @@ const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Au
 // คำสั่งในเมนู ตัวเลขข้างในคือไอคอนที่เท่าไร หรือหน้าต่าง slot ไหน
 #[derive(Clone, Copy, PartialEq)]
 enum MenuCmd {
+    Power(StartTarget), // Restart, Shut down, Log out
     Open(usize),
     OpenInBrowser(usize),
     Rename(usize),
@@ -701,12 +706,12 @@ impl Desktop {
 
     // พื้นที่ทำงาน = ใต้แถบเมนู เหนือ Dock (หน้าต่างที่ขยายเต็มจอใช้กรอบนี้)
     fn work(&self) -> Rect {
-        Rect::new(0, 0, self.width, self.height - PANEL_H)
+        Rect::new(0, BAR_H, self.width, self.height - BAR_H - DOCK_SPACE)
     }
 
     // แถบล่าง: ปุ่มเมนู | แอป | สถานะ เวลา ถังขยะ
-    fn taskbar(&self) -> Rect {
-        Rect::new(0, self.height - PANEL_H, self.width, PANEL_H)
+    fn menu_bar(&self) -> Rect {
+        Rect::new(0, 0, self.width, BAR_H)
     }
 
     // แอปใน Dock: ที่ปักไว้ + แอปอื่นที่มีหน้าต่างเปิดอยู่
@@ -721,16 +726,23 @@ impl Desktop {
         items
     }
 
-    // ช่วงของแถบที่เป็นไอคอนแอป: กลางจอ ถ้าแอปเยอะจนชนส่วนขวาให้เลื่อนไปทางซ้าย
+    // แผ่นของ Dock: กลางจอ กว้างตามจำนวนไอคอน (เมนูแอป + แอป + ถังขยะ)
     fn dock_rect(&self) -> Rect {
-        let w = self.dock_items().len() as i32 * DOCK_STEP;
-        let room = self.width - STATUS_W - 12;
-        Rect::new(((self.width - w) / 2).min(room - w).max(72), self.height - PANEL_H, w, PANEL_H)
+        let w = (self.dock_items().len() as i32 + 2) * DOCK_STEP + DOCK_SPLIT + 8;
+        Rect::new(((self.width - w) / 2).max(4), self.height - DOCK_GAP - DOCK_H, w, DOCK_H)
     }
 
-    // คลิก/ชี้ตรงนี้ = แถบล่าง (ไม่ใช่หน้าต่าง)
+    // ส่วนล่างของจอที่ต้องวาดใหม่เมื่อ Dock เปลี่ยน (รวมเงาและป้ายชื่อที่ลอยอยู่ข้างบน)
+    // กว้างเต็มจอ เพราะ Dock ที่เพิ่งแคบลงทิ้งรอยเดิมไว้ข้าง ๆ
+    fn dock_area(&self) -> Rect {
+        let y = self.dock_rect().y - 36;
+        Rect::new(0, y, self.width, self.height - y)
+    }
+
+    // คลิก/ชี้ตรงนี้ = แถบเมนูหรือ Dock (ไม่ใช่หน้าต่าง) ใต้ Dock จนสุดขอบจอก็นับ
     fn on_bars(&self, x: i32, y: i32) -> bool {
-        self.taskbar().contains(x, y)
+        let dock = self.dock_rect();
+        self.menu_bar().contains(x, y) || Rect::new(dock.x, dock.y, dock.w, self.height - dock.y).contains(x, y)
     }
 
     // หน้าต่างที่รับแป้นพิมพ์: ตัวบนสุดที่ไม่ได้ย่อ
@@ -1000,7 +1012,6 @@ impl Desktop {
         }
         let mut gone = Vec::new();
         let mut changed = NO_RECT;
-        let mut title_changed = false;
         for (slot, win) in self.windows.iter_mut().enumerate() {
             let Some(win) = win else { continue };
             let App::User(u) = &win.app else { continue };
@@ -1009,7 +1020,6 @@ impl Desktop {
                 usergfx::Change::Update(r, title) => {
                     if let Some(t) = title {
                         win.title = t;
-                        title_changed = true;
                         changed = changed.union(win.area());
                     }
                     if !r.is_empty() && !win.minimized {
@@ -1023,9 +1033,6 @@ impl Desktop {
             self.close(slot);
         }
         self.mark(changed);
-        if title_changed {
-            self.mark(self.taskbar());
-        }
     }
 
     // เมาส์ขยับเหนือหน้าต่างโปรแกรมผู้ใช้ (ไม่ได้กดลาก): บอกโปรแกรม เช่น เว็บเปลี่ยนสีลิงก์ที่ชี้
@@ -1157,7 +1164,7 @@ impl Desktop {
     // ที่ที่หน้าต่างย่อลงไป: ไอคอนของแอปบนแถบล่าง
     fn dock_spot(&self, kind: AppKind) -> Rect {
         let r = self.target_rect(Target::Dock(kind));
-        if r.is_empty() { Rect::new(self.width / 2 - 24, self.height - PANEL_H, 48, PANEL_H) } else { r }
+        if r.is_empty() { Rect::new(self.width / 2 - 24, self.dock_rect().y, 48, DOCK_H) } else { r }
     }
 
     fn close(&mut self, slot: usize) {
@@ -1417,7 +1424,7 @@ impl Desktop {
                         Some(Placement::Left)
                     } else if px >= width - 1 {
                         Some(Placement::Right)
-                    } else if py <= 0 {
+                    } else if py < BAR_H {
                         Some(Placement::Maximized)
                     } else {
                         None
@@ -1660,7 +1667,7 @@ impl Desktop {
             }
             self.start_open = false;
             self.mark(shadowed(self.start_rect()));
-            self.mark(self.taskbar());
+            self.mark(self.dock_area());
             match item {
                 Some(StartTarget::App(i)) => {
                     if let Some((_, action)) = self.start_items().get(i) {
@@ -1672,11 +1679,8 @@ impl Desktop {
                     self.log_out();
                     return;
                 }
-                Some(StartTarget::Restart) => outb(0x64, 0xFE), // สั่งรีเซ็ตเครื่องผ่านชิปคีย์บอร์ด
-                Some(StartTarget::ShutDown) => {
-                    outw(0x604, 0x2000); // พอร์ตปิดเครื่องของ QEMU (เครื่องจริงต้องใช้ ACPI ซึ่งยังไม่มี)
-                    self.show_toast(String::from("Shut down needs ACPI - not supported on this PC yet"));
-                }
+                Some(StartTarget::Restart) => restart(),
+                Some(StartTarget::ShutDown) => self.shut_down(),
                 None => {}
             }
             if inside || on_start {
@@ -1769,7 +1773,6 @@ impl Desktop {
                 None if content.contains(x, y) => {
                     // คลิกในแอปอื่น: ส่งตำแหน่ง (นับจากมุมแอป) ให้แอปที่รับคลิกได้
                     let (cx, cy) = (x - content.x, y - content.y);
-                    let mut title_changed = false;
                     let mut action = None;
                     let mut settings_action = None;
                     let mut store_action = None;
@@ -1788,7 +1791,6 @@ impl Desktop {
                             App::Files(f) => {
                                 action = f.click(cx, cy, crate::pic::ticks());
                                 win.title = f.title();
-                                title_changed = true;
                                 // กดบนแถว (ไม่ได้เปิด) = อาจจะเริ่มลาก ต้องขยับเกิน 5 จุดก่อนถึงนับ
                                 if action.is_none() && !f.is_renaming() {
                                     if let Some(row) = f.row_at(cx, cy) {
@@ -1807,12 +1809,10 @@ impl Desktop {
                             App::Player(p) => {
                                 p.click(cx, cy);
                                 win.title = p.title();
-                                title_changed = true;
                             }
                             App::Viewer(v) => {
                                 v.click(cx, cy);
                                 win.title = v.title();
-                                title_changed = true;
                             }
                         }
                     }
@@ -1820,9 +1820,6 @@ impl Desktop {
                         self.drag = Some(Drag::Select { slot });
                     }
                     self.mark(content.union(Rect::new(content.x, content.y - TITLE_HEIGHT, content.w, TITLE_HEIGHT)));
-                    if title_changed {
-                        self.mark(self.taskbar());
-                    }
                     self.files_action(action);
                     self.settings_action(settings_action);
                     self.store_action(store_action);
@@ -1837,14 +1834,47 @@ impl Desktop {
         self.click_desktop(x, y);
     }
 
+    fn shut_down(&mut self) {
+        outw(0x604, 0x2000); // พอร์ตปิดเครื่องของ QEMU (เครื่องจริงต้องใช้ ACPI ซึ่งยังไม่มี)
+        self.show_toast(String::from("Shut down needs ACPI - not supported on this PC yet"));
+    }
+
+    // เมนูใต้โลโก้มุมซ้ายบน (ที่เดียวกับเมนู Apple)
+    fn open_logo_menu(&mut self) {
+        self.open_menu(8, BAR_H + 2, vec![
+            item("About My Rust OS", "", MenuCmd::About, true),
+            separator(),
+            item("Settings", "", MenuCmd::NewWindow(AppKind::Settings), true),
+            item("App Store", "", MenuCmd::NewWindow(AppKind::Store), true),
+            item("Task Manager", "Ctrl+Shift+Esc", MenuCmd::NewWindow(AppKind::TaskManager), true),
+            separator(),
+            item("Restart", "", MenuCmd::Power(StartTarget::Restart), true),
+            item("Shut down", "", MenuCmd::Power(StartTarget::ShutDown), true),
+            separator(),
+            item("Log out", "", MenuCmd::Power(StartTarget::LogOut), true),
+        ]);
+    }
+
+    // เมนูที่ลอยเหนือ Dock (รู้ความสูงของเมนูก่อน แล้วค่อยวาง)
+    fn open_menu_above_dock(&mut self, x: i32, items: Vec<MenuItem>) {
+        self.open_menu(x, 0, items);
+        let y = (self.dock_rect().y - 8 - self.menu_rect().h).max(0);
+        self.mark(shadowed(self.menu_rect()));
+        if let Some(m) = &mut self.menu {
+            m.y = y;
+        }
+        self.mark(shadowed(self.menu_rect()));
+    }
+
     fn click_taskbar(&mut self, x: i32, y: i32) {
         let Some(target) = self.taskbar_targets().into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, t)| t) else { return };
         match target {
+            Target::Logo => self.open_logo_menu(),
             Target::Start => {
                 self.start_open = true;
                 self.search_start(String::new());
                 self.mark(shadowed(self.start_rect()));
-                self.mark(self.taskbar());
+                self.mark(self.dock_area());
             }
             Target::Dock(kind) => self.dock_click(kind),
             Target::Language => {
@@ -1961,18 +1991,10 @@ impl Desktop {
         if self.on_bars(x, y) {
             let target = self.taskbar_targets().into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, t)| t);
             if target == Some(Target::Trash) {
-                let y = self.dock_rect().y - 4;
-                self.open_menu(x, y, vec![
+                self.open_menu_above_dock(x, vec![
                     item("Open", "", MenuCmd::OpenTrash, true),
                     separator(),
                     item("Empty Trash", "", MenuCmd::EmptyTrash, true),
-                ]);
-                return;
-            }
-            if self.taskbar().contains(x, y) {
-                self.open_menu(x, self.height - PANEL_H - 4, vec![
-                    item("Task Manager", "Ctrl+Shift+Esc", MenuCmd::NewWindow(AppKind::TaskManager), true),
-                    item("Settings", "", MenuCmd::NewWindow(AppKind::Settings), true),
                 ]);
                 return;
             }
@@ -1992,8 +2014,9 @@ impl Desktop {
                 if !slots.is_empty() {
                     items.push(item("Quit", "", MenuCmd::Quit(kind), true));
                 }
-                let y = self.dock_rect().y - 4; // ลอยเหนือ Dock (ล้นจอล่าง เมนูจะพลิกขึ้นเอง)
-                self.open_menu(x, y, items);
+                self.open_menu_above_dock(x, items);
+            } else if y < BAR_H {
+                self.open_logo_menu();
             }
             return;
         }
@@ -2211,7 +2234,6 @@ impl Desktop {
         let mut request_cred = crate::tasks::cred(); // คนที่สั่ง (sudo edit = root)
         let mut request = None; // terminal ขอให้เปิดแอปอื่น
         let mut area = NO_RECT;
-        let mut title_changed = false;
         let mut action = None;
         let mut task_action = None;
         let mut files_command: Option<MenuCmd> = None;
@@ -2235,14 +2257,12 @@ impl Desktop {
                 App::Player(p) => {
                     p.key(key);
                     win.title = p.title();
-                    title_changed = true;
                 }
                 App::Viewer(v) => {
                     v.key(key);
                     let title = v.title();
                     if title != win.title {
                         win.title = title;
-                        title_changed = true;
                     }
                 }
                 App::Web(w) => w.key(key),
@@ -2262,7 +2282,6 @@ impl Desktop {
                         _ => action = f.key(key),
                     }
                     win.title = f.title();
-                    title_changed = true;
                 }
             }
         }
@@ -2275,9 +2294,6 @@ impl Desktop {
             self.mark(self.work());
         } else {
             self.mark(area);
-        }
-        if title_changed {
-            self.mark(self.taskbar());
         }
         match request {
             Some(Request::Edit(name)) => {
@@ -2332,7 +2348,6 @@ impl Desktop {
     pub fn animate(&mut self, now: u64) {
         self.step_anim(now);
         let mut changed = NO_RECT;
-        let mut title_changed = false;
         // Task Manager ต้องรู้ว่ามีหน้าต่างอะไรบ้าง: รวบรวมก่อน (ข้างในลูปยืม windows แบบแก้ไขอยู่ ถามซ้อนไม่ได้)
         let mut open_windows = Vec::new();
         let mut news = None;
@@ -2365,7 +2380,6 @@ impl Desktop {
                     let changed = p.update(now);
                     if changed && p.title() != win.title {
                         win.title = p.title();
-                        title_changed = true;
                     }
                     changed
                 }
@@ -2373,7 +2387,6 @@ impl Desktop {
                     let changed = w.update(now);
                     if changed && w.title() != win.title {
                         win.title = w.title();
-                        title_changed = true;
                     }
                     changed
                 }
@@ -2387,9 +2400,6 @@ impl Desktop {
             self.show_toast(text);
         }
         self.mark(changed);
-        if title_changed {
-            self.mark(self.taskbar());
-        }
     }
 
     // ---------- นาฬิกาและงานเป็นระยะ (10 ครั้งต่อวินาที) ----------
@@ -2520,7 +2530,7 @@ impl Desktop {
             Some(Drag::Resize { edges, .. }) => edges,
             Some(Drag::Volume) | Some(Drag::Move { .. }) | Some(Drag::Icon { .. }) | Some(Drag::Row { .. }) | Some(Drag::Band { .. }) | Some(Drag::Select { .. }) => 0,
             None if self.login.is_some() => 0,
-            None if self.start_open || self.net_menu_open || self.sound_menu_open || self.menu.is_some() || self.taskbar().contains(self.pointer_x, self.pointer_y) => 0,
+            None if self.start_open || self.net_menu_open || self.sound_menu_open || self.menu.is_some() || self.on_bars(self.pointer_x, self.pointer_y) => 0,
             None => {
                 let (x, y) = (self.pointer_x, self.pointer_y);
                 // หน้าต่างบนสุดที่ตำแหน่งนี้อยู่ในกรอบ (รวมขอบนอก)
@@ -2663,22 +2673,24 @@ impl Desktop {
 
     // ทุกอย่างที่คลิกได้บนแถบเมนูและใน Dock พร้อมกรอบ ใช้ทั้งตอนวาด ตอนชี้ และตอนคลิก (คำนวณที่เดียว ไม่มีทางไม่ตรงกัน)
     fn taskbar_targets(&self) -> Vec<(Rect, Target)> {
-        let bar = self.taskbar();
-        let icon_y = bar.y + DOCK_PAD;
         let mut out = Vec::new();
-        out.push((Rect::new(12, bar.y, DOCK_ICON, bar.h), Target::Start));
-        // จากขวาไปซ้าย: ถังขยะ, เวลา, เน็ต, เสียง, ภาษา
-        let trash = Rect::new(self.width - 12 - DOCK_ICON, bar.y, DOCK_ICON, bar.h);
-        let clock = Rect::new(trash.x - 12 - 96, icon_y + 2, 96, 40);
-        let small = |right: i32, w: i32| Rect::new(right - 6 - w, icon_y + 4, w, 36);
-        let net = small(clock.x, 38);
-        let sound = small(net.x, 38);
-        let lang = small(sound.x, 44);
-        out.extend([(trash, Target::Trash), (clock, Target::Clock), (net, Target::Net), (sound, Target::Sound), (lang, Target::Language)]);
-        // แต่ละไอคอนกินทั้งความสูงของแถบ (ไอคอนที่ชี้อยู่ยกขึ้นได้โดยไม่หลุดกรอบ)
+        // แถบเมนู: โลโก้ชิดซ้าย จากขวาไปซ้าย = วันเวลา, เน็ต, เสียง, ภาษา
+        out.push((Rect::new(8, 0, 36, BAR_H), Target::Logo));
+        let clock = Rect::new(self.width - 8 - 136, 0, 136, BAR_H);
+        let small = |right: i32, w: i32| Rect::new(right - 2 - w, 0, w, BAR_H);
+        let net = small(clock.x, 36);
+        let sound = small(net.x, 36);
+        let lang = small(sound.x, 42);
+        out.extend([(clock, Target::Clock), (net, Target::Net), (sound, Target::Sound), (lang, Target::Language)]);
+        // Dock: แต่ละไอคอนกินลงไปถึงขอบล่างของจอ (ลากเมาส์ลงสุดแล้วคลิกได้เลย ไม่ต้องเล็ง)
         let dock = self.dock_rect();
-        for (i, kind) in self.dock_items().into_iter().enumerate() {
-            out.push((Rect::new(dock.x + i as i32 * DOCK_STEP + (DOCK_STEP - DOCK_ICON) / 2, bar.y, DOCK_ICON, bar.h), Target::Dock(kind)));
+        let h = self.height - dock.y;
+        let at = |i: i32, extra: i32| Rect::new(dock.x + 4 + i * DOCK_STEP + (DOCK_STEP - DOCK_ICON) / 2 + extra, dock.y, DOCK_ICON, h);
+        out.push((at(0, 0), Target::Start));
+        let apps = self.dock_items();
+        out.push((at(apps.len() as i32 + 1, DOCK_SPLIT), Target::Trash));
+        for (i, kind) in apps.into_iter().enumerate() {
+            out.push((at(i as i32 + 1, 0), Target::Dock(kind)));
         }
         out
     }
@@ -2689,7 +2701,7 @@ impl Desktop {
 
     // พื้นที่ที่ต้องวาดใหม่เมื่อไฮไลต์เปลี่ยน: ไอคอนใน Dock มีป้ายชื่อลอยอยู่ข้างบน ต้องรวมไปด้วย
     fn hot_area(&self, r: Rect) -> Rect {
-        if r.y == self.taskbar().y {
+        if r.y == self.dock_rect().y {
             Rect::new(r.x - 90, r.y - 34, r.w + 180, r.h + 34)
         } else {
             r
@@ -2718,16 +2730,27 @@ impl Desktop {
     }
 
     fn draw_taskbar(&self, c: &mut Canvas) {
-        let bar = self.taskbar();
-        let tooltip = self.hot.filter(|r| r.y == bar.y).map(|r| self.hot_area(r)).unwrap_or(NO_RECT);
-        if bar.union(tooltip).intersect(c.clip()).is_empty() {
+        let (top, bar) = (self.menu_bar(), self.dock_rect());
+        let (see_top, see_dock) = (!top.intersect(c.clip()).is_empty(), !self.dock_area().intersect(c.clip()).is_empty());
+        if !see_top && !see_dock {
             return;
         }
-        // กระจกสีน้ำเงินเข้ม เห็นพื้นหลังลาง ๆ + ขอบบนสว่างบาง ๆ
-        c.blend_rect(bar, TASKBAR, 186);
-        c.blend_rect(Rect::new(bar.x, bar.y, bar.w, 1), WHITE, 46);
         let active = self.active_window().and_then(|s| self.windows[s].as_ref()).map(|w| w.kind);
+        if see_top {
+            // กระจกเข้มบาง ๆ + ชื่อแอปที่ใช้อยู่
+            c.blend_rect(top, TASKBAR, 176);
+            c.draw_text_bold(54, 6, active.map_or("My Rust OS", |k| k.name()), WHITE);
+        }
+        if see_dock {
+            // แผ่นกระจกลอย: เงา ขอบสว่าง แล้วเนื้อกระจก
+            c.blend_round(Rect::new(bar.x - 3, bar.y, bar.w + 6, bar.h + 5), 20, BLACK, 46);
+            c.blend_round(bar, 18, WHITE, 60);
+            c.blend_round(Rect::new(bar.x + 1, bar.y + 1, bar.w - 2, bar.h - 2), 17, TASKBAR, 150);
+        }
         for (r, target) in self.taskbar_targets() {
+            if !(if r.y == 0 { see_top } else { see_dock }) {
+                continue;
+            }
             let hover = self.hot == Some(r);
             // ไอคอนใหญ่ที่เมาส์ชี้อยู่ยกขึ้น + ป้ายชื่อลอยข้างบน
             let icon = |c: &mut Canvas, look: (Rgb, char), lifted: bool, name: &str| {
@@ -2738,17 +2761,24 @@ impl Desktop {
             };
             let glow = |c: &mut Canvas, on: bool| {
                 if on {
-                    c.blend_round(r, 8, HOVER_DARK, 34);
+                    c.blend_round(Rect::new(r.x, r.y + 3, r.w, r.h - 6), 6, HOVER_DARK, 40);
                 }
             };
             match target {
+                Target::Logo => {
+                    glow(c, hover);
+                    // โลโก้แบบสีเดียว: สี่จุดเรียงเป็นรูปเพชร (รูปเดียวกับไอคอนเมนูแอป)
+                    let (x, y) = (r.x + r.w / 2, r.h / 2);
+                    for (dx, dy) in [(0, -5), (5, 0), (0, 5), (-5, 0)] {
+                        c.blend_round(Rect::new(x + dx - 3, y + dy - 3, 6, 6), 3, WHITE, 255);
+                    }
+                }
                 Target::Start => icon(c, Icon::Start.look(), hover || self.start_open, "Apps"),
                 Target::Dock(kind) => {
                     icon(c, kind.icon(), hover, kind.name());
                     if self.windows.iter().flatten().any(|w| w.kind == kind) {
-                        // ขีดใต้ไอคอน = เปิดอยู่ (ยาวและสว่างกว่า = กำลังใช้)
-                        let w = if active == Some(kind) { 20 } else { 8 };
-                        c.blend_round(Rect::new(r.x + (r.w - w) / 2, bar.bottom() - 6, w, 3), 1, if active == Some(kind) { Rgb(120, 190, 255) } else { WHITE }, 230);
+                        // จุดใต้ไอคอน = เปิดอยู่
+                        c.blend_round(Rect::new(r.x + r.w / 2 - 2, bar.bottom() - 7, 4, 4), 2, WHITE, 230);
                     }
                 }
                 Target::Trash => {
@@ -2762,33 +2792,31 @@ impl Desktop {
                 Target::Language => {
                     glow(c, hover);
                     let label = if crate::keyboard::thai_mode() { "ไทย" } else { "ENG" };
-                    c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 10, label, TASKBAR_TEXT);
+                    c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 6, label, TASKBAR_TEXT);
                 }
                 Target::Sound => {
                     glow(c, hover || self.sound_menu_open);
-                    draw_speaker(c, r.x + 9, r.y + 10, &self.sound);
+                    draw_speaker(c, r.x + 8, r.y + 6, &self.sound);
                 }
                 Target::Net => {
                     glow(c, hover || self.net_menu_open);
-                    self.draw_net_icon(c, Rect::new(r.x + 4, r.y + 6, 30, 24));
+                    self.draw_net_icon(c, Rect::new(r.x + 3, r.y + 1, 30, 24));
                 }
                 Target::Clock => {
                     glow(c, hover);
                     if let Some(t) = self.clock {
-                        let mut time: StrBuf<8> = StrBuf::new();
-                        let _ = write!(time, "{:02}:{:02}", t.hour, t.minute);
-                        let mut date: StrBuf<16> = StrBuf::new();
+                        let mut text: StrBuf<32> = StrBuf::new();
                         let month = MONTHS[(t.month as usize).clamp(1, 12) - 1];
-                        let _ = write!(date, "{} {} {}", &t.weekday_name()[..3.min(t.weekday_name().len())], t.day, month);
-                        c.draw_text(r.x + (r.w - text_width(time.as_str())) / 2, r.y + 4, time.as_str(), WHITE);
-                        c.draw_text(r.x + (r.w - text_width(date.as_str())) / 2, r.y + 21, date.as_str(), Rgb(206, 212, 226));
+                        let _ = write!(text, "{} {} {}  {:02}:{:02}", &t.weekday_name()[..3.min(t.weekday_name().len())], t.day, month, t.hour, t.minute);
+                        c.draw_text(r.x + (r.w - text_width(text.as_str())) / 2, r.y + 6, text.as_str(), WHITE);
                     }
                 }
             }
         }
-        // เส้นคั่นก่อนส่วนสถานะ
-        let lang = self.target_rect(Target::Language);
-        c.blend_rect(Rect::new(lang.x - 10, bar.y + 16, 1, bar.h - 32), WHITE, 60);
+        if see_dock {
+            let trash = self.target_rect(Target::Trash);
+            c.blend_rect(Rect::new(trash.x - (DOCK_SPLIT + DOCK_STEP - DOCK_ICON) / 2, bar.y + 12, 1, bar.h - 24), WHITE, 90);
+        }
     }
 
     // ไอคอนเน็ต: แท่งสัญญาณ 4 แท่ง สีตามสถานะ ไม่มีเน็ต = แท่งเทา + ขีดกากบาท
@@ -2809,7 +2837,8 @@ impl Desktop {
 
     fn start_rect(&self) -> Rect {
         let (w, h) = (552, 480);
-        Rect::new(10, self.height - PANEL_H - 10 - h, w, h) // กางขึ้นจากปุ่มซ้ายล่าง
+        let dock = self.dock_rect();
+        Rect::new(((self.width - w) / 2).max(0), dock.y - 10 - h, w, h) // ลอยกลางจอเหนือ Dock
     }
 
     // แอปในเมนู: ที่มากับระบบ + ที่ติดตั้งเพิ่ม (เท่าที่ช่องพอ)
@@ -2973,7 +3002,7 @@ impl Desktop {
     fn net_menu_rect(&self) -> Rect {
         let net = self.target_rect(Target::Net);
         let h = NET_MENU_ACTIONS_TOP + 2 * MENU_ITEM_HEIGHT + 8;
-        Rect::new((net.right() - 270).max(0), self.height - PANEL_H - 10 - h, 270, h)
+        Rect::new((net.right() - 270).max(0), BAR_H + 6, 270, h)
     }
 
     fn net_menu_items(&self) -> [Rect; 2] {
@@ -3009,7 +3038,7 @@ impl Desktop {
 
     fn sound_menu_rect(&self) -> Rect {
         let icon = self.target_rect(Target::Sound);
-        Rect::new((icon.right() - 270).max(0), self.height - PANEL_H - 10 - 146, 270, 146)
+        Rect::new((icon.right() - 270).max(0), BAR_H + 6, 270, 146)
     }
 
     fn volume_slider(&self) -> Rect {
@@ -3082,7 +3111,7 @@ impl Desktop {
 
     fn toast_rect(&self) -> Rect {
         let w = self.toast.as_ref().map(|(t, _)| text_width(t)).unwrap_or(0).max(text_width("Notification")) + 40;
-        Rect::new(self.width - w - 14, 14, w, 60) // แจ้งเตือนมุมขวาบนแบบ Mac
+        Rect::new(self.width - w - 14, BAR_H + 10, w, 60) // แจ้งเตือนมุมขวาบนแบบ Mac
     }
 
     // ---------- Alt+Tab ----------
@@ -3226,9 +3255,8 @@ impl Desktop {
                 win.title = f.title(); // โฟลเดอร์ที่ดูอยู่หายไป = กลับไป Home ชื่อหน้าต่างเปลี่ยน
             }
         }
-        self.mark(self.taskbar());
         self.mark(self.work());
-        self.mark(Rect::new(0, self.height - PANEL_H - 40, self.width, PANEL_H + 40)); // จำนวนไอคอนใน Dock อาจเปลี่ยน, ถังขยะใน Dock อาจเปลี่ยนรูป (ว่าง/มีของ)
+        self.mark(self.dock_area()); // จำนวนไอคอนใน Dock อาจเปลี่ยน, ถังขยะใน Dock อาจเปลี่ยนรูป (ว่าง/มีของ)
     }
 
     // เรียงชื่อตามตัวอักษร แล้ววางใหม่ตั้งแต่ช่องแรก
@@ -3771,7 +3799,6 @@ impl Desktop {
                     let content = win.content();
                     self.mark(content);
                 }
-                self.mark(self.taskbar());
                 self.files_action(action);
             }
             MenuCmd::SortByName => self.sort_icons(),
@@ -3781,6 +3808,10 @@ impl Desktop {
             }
             MenuCmd::OpenTerminal => self.open(AppKind::Terminal),
             MenuCmd::NextWallpaper => self.activate(MenuAction::NextWallpaper),
+            MenuCmd::Power(StartTarget::Restart) => restart(),
+            MenuCmd::Power(StartTarget::ShutDown) => self.shut_down(),
+            MenuCmd::Power(StartTarget::LogOut) => self.log_out(),
+            MenuCmd::Power(_) => {}
             MenuCmd::About => self.open_settings(Page::About),
             MenuCmd::Restore(slot) => self.place(slot, Placement::Normal),
             MenuCmd::Minimize(slot) => self.minimize(slot),
@@ -3981,6 +4012,10 @@ fn net_color(s: net::Status) -> Rgb {
 }
 
 // กรอบแผง + เงาที่ยื่นออกไป (ต้องวาดใหม่ทั้งหมดตอนแผงหาย ไม่งั้นเงาค้าง)
+fn restart() {
+    outb(0x64, 0xFE); // สั่งรีเซ็ตเครื่องผ่านชิปคีย์บอร์ด
+}
+
 fn shadowed(r: Rect) -> Rect {
     Rect::new(r.x - 4, r.y - 2, r.w + 8, r.h + 10)
 }
