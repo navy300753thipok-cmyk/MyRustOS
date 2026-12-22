@@ -458,6 +458,11 @@ impl Editor {
         }
     }
 
+    // เมนู Edit: (ย้อนได้ไหม, ทำซ้ำได้ไหม, มีข้อความที่เลือกไหม)
+    pub fn can_edit(&self) -> (bool, bool, bool) {
+        (!self.undo.is_empty(), !self.redo.is_empty(), self.selected_text().is_some())
+    }
+
     pub fn is_modified(&self) -> bool {
         self.modified
     }

@@ -45,6 +45,7 @@ const BAR_H: i32 = 28; // แถบเมนูบนสุดของจอ
 const DOCK_H: i32 = 62;
 const DOCK_GAP: i32 = 8; // Dock ลอยห่างจากขอบล่าง
 const DOCK_SPACE: i32 = DOCK_H + DOCK_GAP + 6; // ความสูงที่หน้าต่างขยายเต็มจอต้องเว้นไว้
+const LOGO_MENU: usize = usize::MAX;
 const DOCK_GROW: i32 = 26; // ไอคอนใต้เมาส์ใหญ่ขึ้นได้กี่พิกเซล
 const DOCK_REACH: i32 = 130; // ไอคอนไกลจากเมาส์เท่านี้ไม่ขยาย
 const DOCK_SPLIT: i32 = 14; // ช่องที่มีเส้นคั่นก่อนถังขยะ
@@ -318,6 +319,7 @@ enum Drag {
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
     Logo,  // มุมซ้ายบน: เมนูของระบบ
+    Menu(usize), // ชื่อแอป, File, Edit ... บนแถบเมนู (ลำดับใน bar_titles)
     Start, // ตัวแรกใน Dock: เปิดเมนูแอป
     Language,
     Sound,
@@ -406,6 +408,7 @@ const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Au
 // คำสั่งในเมนู ตัวเลขข้างในคือไอคอนที่เท่าไร หรือหน้าต่าง slot ไหน
 #[derive(Clone, Copy, PartialEq)]
 enum MenuCmd {
+    Key(Key), // เหมือนกดแป้นนี้ในหน้าต่างที่ใช้อยู่ (เมนูบนแถบ: คำสั่งที่แอปมีเป็นแป้นลัดอยู่แล้ว)
     Power(StartTarget), // Restart, Shut down, Log out
     Open(usize),
     OpenInBrowser(usize),
@@ -465,6 +468,7 @@ struct ContextMenu {
     x: i32, // จุดที่คลิกขวา (เมนูกางออกจากตรงนี้ ถ้าล้นจอก็พลิกไปอีกด้าน)
     y: i32,
     items: Vec<MenuItem>,
+    pick: Option<usize>, // รายการที่เลือกด้วยแป้นลูกศร
 }
 
 const MENU_W: i32 = 256;
@@ -498,6 +502,7 @@ pub struct Desktop {
     drag: Option<Drag>,
     snap: Option<Placement>, // ระหว่างลาก: ปล่อยตอนนี้จะ snap แบบไหน (วาดกรอบตัวอย่าง)
     start_open: bool,
+    bar_menu: Option<usize>, // เมนูไหนของแถบบนที่กางอยู่ (LOGO_MENU = โลโก้)
     anim: Option<Anim>,
     meter: Meter,
     dock_zoom: i32, // Dock กำลังขยายแค่ไหน 0-256 (ค่อย ๆ เปลี่ยนตอนเมาส์เข้า/ออก)
@@ -558,6 +563,7 @@ impl Desktop {
             drag: None,
             snap: None,
             start_open: false,
+            bar_menu: None,
             anim: None,
             meter: Meter::new(),
             dock_zoom: 0,
@@ -1396,6 +1402,7 @@ impl Desktop {
             self.release(); // เพิ่งปล่อย
         }
         self.left_down = left;
+        self.follow_bar();
         self.update_dock(0);
         self.update_hot();
 
@@ -1712,9 +1719,10 @@ impl Desktop {
             if inside && cmd.is_none() {
                 return; // คลิกเส้นคั่นหรือรายการที่กดไม่ได้
             }
+            let from_bar = self.bar_menu.is_some();
             self.close_menu();
             if let Some(cmd) = cmd {
-                self.run_menu(cmd, ox, oy);
+                self.menu_chosen(cmd, ox, oy, from_bar);
             }
             return;
         }
@@ -1827,7 +1835,7 @@ impl Desktop {
                 return;
             }
             match caption {
-                Some(Caption::Close) => self.close(slot),
+                Some(Caption::Close) => self.close_safely(slot),
                 Some(Caption::Minimize) => self.minimize(slot),
                 Some(Caption::Maximize) => self.toggle_maximize(slot),
                 None if on_title => {
@@ -1909,20 +1917,261 @@ impl Desktop {
         self.show_toast(String::from("Shut down needs ACPI - not supported on this PC yet"));
     }
 
-    // เมนูใต้โลโก้มุมซ้ายบน (ที่เดียวกับเมนู Apple)
-    fn open_logo_menu(&mut self) {
-        self.open_menu(8, BAR_H + 2, vec![
-            item("About My Rust OS", "", MenuCmd::About, true),
-            separator(),
-            item("Settings", "", MenuCmd::NewWindow(AppKind::Settings), true),
-            item("App Store", "", MenuCmd::NewWindow(AppKind::Store), true),
-            item("Task Manager", "Ctrl+Shift+Esc", MenuCmd::NewWindow(AppKind::TaskManager), true),
-            separator(),
-            item("Restart", "", MenuCmd::Power(StartTarget::Restart), true),
-            item("Shut down", "", MenuCmd::Power(StartTarget::ShutDown), true),
-            separator(),
-            item("Log out", "", MenuCmd::Power(StartTarget::LogOut), true),
-        ]);
+    // หัวข้อบนแถบเมนู: ชื่อแอปที่ใช้อยู่ก่อน แล้วตามด้วยเมนูที่แอปนั้นมี
+    fn bar_titles(&self) -> Vec<&'static str> {
+        let kind = self.active_window().and_then(|s| self.windows[s].as_ref()).map(|w| w.kind);
+        let mut titles = vec![kind.map_or("My Rust OS", |k| k.name()), "File"];
+        titles.extend_from_slice(match kind {
+            None => &["Edit", "View"],
+            Some(AppKind::Terminal | AppKind::Editor) => &["Edit"],
+            Some(AppKind::Files) => &["Edit", "Go"],
+            Some(AppKind::Viewer | AppKind::Web) => &["View"],
+            Some(AppKind::Player) => &["Controls"],
+            Some(_) => &[],
+        });
+        titles.push("Window");
+        titles
+    }
+
+    // เมนูกางจากแถบบน: จำไว้ว่าอันไหน จะได้เลื่อนเมาส์หรือกดลูกศรไปอันข้าง ๆ ได้
+    fn open_bar_menu(&mut self, which: usize) {
+        let target = if which == LOGO_MENU { Target::Logo } else { Target::Menu(which) };
+        let items = self.bar_items(which);
+        self.open_menu(self.target_rect(target).x, BAR_H + 2, items);
+        self.bar_menu = Some(which);
+        self.mark(Rect::new(0, 0, self.width / 2, BAR_H));
+    }
+
+    // เมนูจากแถบบนเปิดอยู่ แล้วเมาส์เลื่อนไปหัวข้ออื่น = เปลี่ยนเมนูตามโดยไม่ต้องคลิก
+    fn follow_bar(&mut self) {
+        if self.menu.is_none() || self.bar_menu.is_none() || self.pointer_y >= BAR_H {
+            return;
+        }
+        let (x, y) = (self.pointer_x, self.pointer_y);
+        let which = match self.taskbar_targets().into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, t)| t) {
+            Some(Target::Logo) => LOGO_MENU,
+            Some(Target::Menu(i)) => i,
+            _ => return,
+        };
+        if self.bar_menu != Some(which) {
+            self.open_bar_menu(which);
+        }
+    }
+
+    // แป้นขณะเมนูเปิดอยู่ คืน true = เมนูใช้แป้นนี้แล้ว
+    fn menu_key(&mut self, key: Key) -> bool {
+        let Some(menu) = &mut self.menu else { return false };
+        let count = menu.items.len();
+        let can = |i: usize, items: &[MenuItem]| items[i].enabled && items[i].cmd != MenuCmd::Separator;
+        match key {
+            Key::Down | Key::Up if count > 0 => {
+                // ไล่ไปจนเจอรายการที่กดได้ (ข้ามเส้นคั่นและรายการสีจาง) วนรอบได้
+                let mut i = menu.pick.unwrap_or(if key == Key::Down { count - 1 } else { 0 });
+                for _ in 0..count {
+                    i = if key == Key::Down { (i + 1) % count } else { (i + count - 1) % count };
+                    if can(i, &menu.items) {
+                        menu.pick = Some(i);
+                        break;
+                    }
+                }
+                self.hot = None;
+                self.mark(self.menu_rect());
+            }
+            Key::Char('\n') => {
+                let picked = menu.pick.filter(|&i| can(i, &menu.items)).map(|i| menu.items[i].cmd);
+                let (x, y) = (menu.x, menu.y);
+                let from_bar = self.bar_menu.is_some();
+                self.close_menu();
+                if let Some(cmd) = picked {
+                    self.menu_chosen(cmd, x, y, from_bar);
+                }
+            }
+            Key::Left | Key::Right => {
+                let Some(which) = self.bar_menu else { return true };
+                // โลโก้อยู่ก่อนหัวข้อแรก: นับเป็นตำแหน่ง 0
+                let total = self.bar_titles().len() + 1;
+                let at = if which == LOGO_MENU { 0 } else { which + 1 };
+                let next = if key == Key::Right { (at + 1) % total } else { (at + total - 1) % total };
+                self.open_bar_menu(if next == 0 { LOGO_MENU } else { next - 1 });
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // (x, y) = จุดที่เปิดเมนู ไฟล์ใหม่จะวางตรงนั้น แต่เมนูจากแถบบนไม่มีจุดแบบนั้น: ใช้ช่องว่างช่องแรก
+    fn menu_chosen(&mut self, cmd: MenuCmd, x: i32, y: i32, from_bar: bool) {
+        if from_bar && matches!(cmd, MenuCmd::NewTextFile | MenuCmd::NewFolder) {
+            let (col, row) = self.free_cell();
+            let r = self.cell_rect(col, row);
+            self.run_menu(cmd, r.x + r.w / 2, r.y + r.h / 2);
+        } else {
+            self.run_menu(cmd, x, y);
+        }
+    }
+
+    fn bar_items(&self, which: usize) -> Vec<MenuItem> {
+        if which == LOGO_MENU {
+            return vec![
+                item("About My Rust OS", "", MenuCmd::About, true),
+                separator(),
+                item("Settings", "", MenuCmd::NewWindow(AppKind::Settings), true),
+                item("App Store", "", MenuCmd::NewWindow(AppKind::Store), true),
+                item("Task Manager", "Ctrl+Shift+Esc", MenuCmd::NewWindow(AppKind::TaskManager), true),
+                separator(),
+                item("Restart", "", MenuCmd::Power(StartTarget::Restart), true),
+                item("Shut down", "", MenuCmd::Power(StartTarget::ShutDown), true),
+                separator(),
+                item("Log out", "", MenuCmd::Power(StartTarget::LogOut), true),
+            ];
+        }
+        let title = self.bar_titles().get(which).copied().unwrap_or("");
+        let key = |label: &str, hint: &'static str, key: Key, enabled: bool| item(label, hint, MenuCmd::Key(key), enabled);
+        let text_to_paste = !crate::clipboard::get().is_empty();
+        let Some((slot, win)) = self.active_window().and_then(|s| self.windows[s].as_ref().map(|w| (s, w))) else {
+            // ไม่มีหน้าต่างที่ใช้อยู่: เมนูของ desktop
+            return match title {
+                "File" => vec![
+                    item("New folder", "", MenuCmd::NewFolder, true),
+                    item("New text file", "", MenuCmd::NewTextFile, true),
+                    separator(),
+                    item("Open Terminal", "", MenuCmd::OpenTerminal, true),
+                    item("Open Trash", "", MenuCmd::OpenTrash, true),
+                    item("Empty Trash", "", MenuCmd::EmptyTrash, self.trash_full),
+                ],
+                "Edit" => vec![
+                    item("Paste", "", MenuCmd::Paste, self.clipboard.is_some()),
+                    key("Select all", "Ctrl+A", Key::Ctrl('a'), !self.icons.is_empty()),
+                ],
+                "View" => vec![
+                    item("Sort by name", "", MenuCmd::SortByName, true),
+                    item("Refresh", "", MenuCmd::Refresh, true),
+                    separator(),
+                    item("Next wallpaper", "", MenuCmd::NextWallpaper, true),
+                ],
+                "Window" => self.window_items(),
+                _ => vec![item("About My Rust OS", "", MenuCmd::About, true), item("Settings", "", MenuCmd::NewWindow(AppKind::Settings), true)],
+            };
+        };
+        let kind = win.kind;
+        // หน้าต่างของโปรแกรมที่สั่งจาก Terminal เปิดซ้ำจากเมนูไม่ได้ (ไม่รู้ว่าสั่งด้วยอะไร) รูปกับเพลงต้องมีไฟล์ก่อน
+        let again = !matches!(kind, AppKind::User | AppKind::Viewer | AppKind::Player);
+        if which == 0 {
+            return vec![
+                item("New window", "", MenuCmd::NewWindow(kind), again),
+                item("Hide", "", MenuCmd::Minimize(slot), true),
+                separator(),
+                item("Quit", "", MenuCmd::Quit(kind), true),
+            ];
+        }
+        match (title, &win.app) {
+            ("File", App::Editor(e)) => vec![
+                item("New window", "", MenuCmd::NewWindow(kind), true),
+                key("Save", "Ctrl+S", Key::Ctrl('s'), e.is_modified()),
+                separator(),
+                item("Close", "Ctrl+Q", MenuCmd::Close(slot), true),
+            ],
+            ("File", App::Files(f)) => {
+                let (one, bin) = (f.selected_path().is_some(), f.in_trash());
+                let mut items = vec![
+                    item("New window", "", MenuCmd::NewWindow(kind), true),
+                    item("New folder", "", MenuCmd::FilesNewFolder(slot), !bin),
+                    item("New text file", "", MenuCmd::FilesNewFile(slot), !bin),
+                    separator(),
+                    item("Open", "Enter", MenuCmd::FilesOpen(slot), one && !bin),
+                    item("Rename", "", MenuCmd::FilesRename(slot), one && !bin),
+                    item("Properties", "", MenuCmd::FilesProperties(slot), one),
+                    separator(),
+                ];
+                if bin {
+                    items.push(item("Restore", "", MenuCmd::FilesRestore(slot), one));
+                    items.push(item("Empty Trash", "", MenuCmd::FilesEmptyTrash(slot), true));
+                } else {
+                    items.push(item("Move to Trash", "Del", MenuCmd::FilesDelete(slot), one));
+                }
+                items.push(separator());
+                items.push(item("Close", "Alt+F4", MenuCmd::Close(slot), true));
+                items
+            }
+            ("File", _) => vec![item("New window", "", MenuCmd::NewWindow(kind), again), separator(), item("Close", "Alt+F4", MenuCmd::Close(slot), true)],
+            ("Edit", App::Terminal(t)) => vec![
+                key("Copy", "Ctrl+C", Key::Ctrl('c'), t.has_selection()),
+                key("Paste", "Ctrl+V", Key::Ctrl('v'), text_to_paste),
+                separator(),
+                key("Clear screen", "Ctrl+L", Key::Ctrl('l'), true),
+            ],
+            ("Edit", App::Editor(e)) => {
+                let (undo, redo, selected) = e.can_edit();
+                vec![
+                    key("Undo", "Ctrl+Z", Key::Ctrl('z'), undo),
+                    key("Redo", "Ctrl+Y", Key::Ctrl('y'), redo),
+                    separator(),
+                    key("Cut", "Ctrl+X", Key::Ctrl('x'), selected),
+                    key("Copy", "Ctrl+C", Key::Ctrl('c'), selected),
+                    key("Paste", "Ctrl+V", Key::Ctrl('v'), text_to_paste),
+                    separator(),
+                    key("Select all", "Ctrl+A", Key::Ctrl('a'), true),
+                ]
+            }
+            ("Edit", App::Files(f)) => {
+                let some = !f.chosen_paths().is_empty() && !f.in_trash();
+                vec![
+                    item("Cut", "Ctrl+X", MenuCmd::FilesCut(slot), some),
+                    item("Copy", "Ctrl+C", MenuCmd::FilesCopy(slot), some),
+                    item("Paste", "Ctrl+V", MenuCmd::FilesPaste(slot), self.clipboard.is_some() && !f.in_trash()),
+                    separator(),
+                    key("Select all", "Ctrl+A", Key::Ctrl('a'), true),
+                ]
+            }
+            ("Go", _) => vec![
+                key("Up one folder", "Backspace", Key::Char('\u{8}'), true),
+                item("Trash", "", MenuCmd::OpenTrash, true),
+            ],
+            ("View", App::Viewer(_)) => vec![key("Next picture", "Right", Key::Right, true), key("Previous picture", "Left", Key::Left, true)],
+            ("View", _) => vec![key("Reload", "Ctrl+R", Key::Ctrl('r'), true), key("Go to address", "Ctrl+L", Key::Ctrl('l'), true)],
+            ("Controls", _) => vec![
+                key("Play / Pause", "Space", Key::Char(' '), true),
+                separator(),
+                key("Forward 5 seconds", "Right", Key::Right, true),
+                key("Back 5 seconds", "Left", Key::Left, true),
+            ],
+            _ => self.window_items(),
+        }
+    }
+
+    // เมนู Window: จัดหน้าต่างที่ใช้อยู่ + รายชื่อหน้าต่างทั้งหมด (รวมที่ย่อไว้)
+    fn window_items(&self) -> Vec<MenuItem> {
+        let active = self.active_window();
+        let mut items = Vec::new();
+        if let Some((slot, w)) = active.and_then(|s| self.windows[s].as_ref().map(|w| (s, w))) {
+            let big = w.placement == Placement::Maximized;
+            let snap = |label: &str, hint: &'static str, dir: u8| item(label, hint, MenuCmd::Key(Key::SuperArrow(dir)), w.resizable());
+            items.push(item("Minimize", "", MenuCmd::Minimize(slot), true));
+            items.push(item(if big { "Restore" } else { "Zoom" }, "", if big { MenuCmd::Restore(slot) } else { MenuCmd::Maximize(slot) }, w.resizable()));
+            items.push(snap("Left half", "Win+Left", b'L'));
+            items.push(snap("Right half", "Win+Right", b'R'));
+            items.push(separator());
+        }
+        let all: Vec<usize> = (0..self.windows.len()).filter(|&s| self.windows[s].is_some()).collect();
+        for &slot in all.iter().take(12) {
+            if let Some(w) = &self.windows[slot] {
+                items.push(item(&fit_text(&w.title, MENU_W - 60), if active == Some(slot) { "now" } else { "" }, MenuCmd::Focus(slot), true));
+            }
+        }
+        if all.is_empty() {
+            items.push(item("No open windows", "", MenuCmd::Label, false));
+        }
+        items
+    }
+
+    // ปิดหน้าต่าง แต่ไฟล์ที่ยังไม่บันทึกต้องเตือนก่อน (Editor บอกในแถบล่าง กดปิดอีกครั้ง = ทิ้งจริง)
+    fn close_safely(&mut self, slot: usize) {
+        if matches!(self.windows.get(slot), Some(Some(Window { app: App::Editor(e), .. })) if e.is_modified()) {
+            self.bring_to_front(slot);
+            self.key(Key::Ctrl('q'));
+        } else {
+            self.close(slot);
+        }
     }
 
     // เมนูที่ลอยเหนือ Dock (รู้ความสูงของเมนูก่อน แล้วค่อยวาง)
@@ -1939,7 +2188,8 @@ impl Desktop {
     fn click_taskbar(&mut self, x: i32, y: i32) {
         let Some(target) = self.taskbar_targets().into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, t)| t) else { return };
         match target {
-            Target::Logo => self.open_logo_menu(),
+            Target::Logo => self.open_bar_menu(LOGO_MENU),
+            Target::Menu(i) => self.open_bar_menu(i),
             Target::Start => {
                 self.start_open = true;
                 self.search_start(String::new());
@@ -2086,7 +2336,7 @@ impl Desktop {
                 }
                 self.open_menu_above_dock(x, items);
             } else if y < BAR_H {
-                self.open_logo_menu();
+                self.open_bar_menu(LOGO_MENU);
             }
             return;
         }
@@ -2191,6 +2441,9 @@ impl Desktop {
             return;
         }
         // เมนูคลิกขวาเปิดอยู่: แป้นอะไรก็ปิดเมนู (Esc ปิดแล้วจบ)
+        if self.menu.is_some() && self.menu_key(key) {
+            return;
+        }
         if self.menu.is_some() && !matches!(key, Key::LanguageChanged) {
             self.close_menu();
             if matches!(key, Key::Escape) {
@@ -2259,7 +2512,7 @@ impl Desktop {
             _ if self.switcher.is_some() => self.finish_switch(), // แป้นอื่นระหว่างสลับ = เลือกแล้วส่งแป้นต่อ
             Key::AltF4 => {
                 if let Some(slot) = self.active_window() {
-                    self.close(slot);
+                    self.close_safely(slot);
                 }
                 return;
             }
@@ -2763,6 +3016,12 @@ impl Desktop {
         let mut out = Vec::new();
         // แถบเมนู: โลโก้ชิดซ้าย จากขวาไปซ้าย = วันเวลา, เน็ต, เสียง, ภาษา
         out.push((Rect::new(8, 0, 36, BAR_H), Target::Logo));
+        let mut x = 46;
+        for (i, title) in self.bar_titles().into_iter().enumerate() {
+            let w = if i == 0 { crate::gfx::text_width_bold(title) } else { text_width(title) } + 16;
+            out.push((Rect::new(x, 0, w, BAR_H), Target::Menu(i)));
+            x += w;
+        }
         let clock = Rect::new(self.width - 8 - 136, 0, 136, BAR_H);
         let small = |right: i32, w: i32| Rect::new(right - 2 - w, 0, w, BAR_H);
         let net = small(clock.x, 36);
@@ -2825,11 +3084,9 @@ impl Desktop {
         if !see_top && !see_dock {
             return;
         }
-        let active = self.active_window().and_then(|s| self.windows[s].as_ref()).map(|w| w.kind);
         if see_top {
-            // กระจกเข้มบาง ๆ + ชื่อแอปที่ใช้อยู่
+            // กระจกเข้มบาง ๆ
             c.blend_rect(top, TASKBAR, 176);
-            c.draw_text_bold(54, 6, active.map_or("My Rust OS", |k| k.name()), WHITE);
         }
         if see_dock {
             // แผ่นกระจกลอย: เงา ขอบสว่าง แล้วเนื้อกระจก
@@ -2859,8 +3116,17 @@ impl Desktop {
                 }
             };
             match target {
+                Target::Menu(i) => {
+                    glow(c, self.bar_menu == Some(i) || (hover && self.menu.is_none()));
+                    let title = self.bar_titles()[i];
+                    if i == 0 {
+                        c.draw_text_bold(r.x + 8, 6, title, WHITE);
+                    } else {
+                        c.draw_text(r.x + 8, 6, title, TASKBAR_TEXT);
+                    }
+                }
                 Target::Logo => {
-                    glow(c, hover);
+                    glow(c, hover || self.bar_menu == Some(LOGO_MENU));
                     // โลโก้แบบสีเดียว: สี่จุดเรียงเป็นรูปเพชร (รูปเดียวกับไอคอนเมนูแอป)
                     let (x, y) = (r.x + r.w / 2, r.h / 2);
                     for (dx, dy) in [(0, -5), (5, 0), (0, 5), (-5, 0)] {
@@ -3781,7 +4047,7 @@ impl Desktop {
 
     fn open_menu(&mut self, x: i32, y: i32, items: Vec<MenuItem>) {
         self.close_menu();
-        self.menu = Some(ContextMenu { x, y, items });
+        self.menu = Some(ContextMenu { x, y, items, pick: None });
         self.mark(shadowed(self.menu_rect()));
     }
 
@@ -3789,6 +4055,9 @@ impl Desktop {
         if self.menu.is_some() {
             self.mark(shadowed(self.menu_rect()));
             self.menu = None;
+            if self.bar_menu.take().is_some() {
+                self.mark(Rect::new(0, 0, self.width / 2, BAR_H));
+            }
         }
     }
 
@@ -3910,12 +4179,13 @@ impl Desktop {
             MenuCmd::Restore(slot) => self.place(slot, Placement::Normal),
             MenuCmd::Minimize(slot) => self.minimize(slot),
             MenuCmd::Maximize(slot) => self.place(slot, Placement::Maximized),
-            MenuCmd::Close(slot) => self.close(slot),
+            MenuCmd::Key(key) => self.key(key),
+            MenuCmd::Close(slot) => self.close_safely(slot),
             MenuCmd::Focus(slot) => self.bring_to_front(slot),
             MenuCmd::NewWindow(kind) => self.open(kind),
             MenuCmd::Quit(kind) => {
                 for slot in self.windows_of(kind) {
-                    self.close(slot);
+                    self.close_safely(slot);
                 }
             }
             MenuCmd::Label | MenuCmd::Separator => {}
@@ -3931,7 +4201,7 @@ impl Desktop {
                 c.fill_rect(Rect::new(r.x + 6, r.y + SEP_H / 2, r.w - 12, 1), PANEL_EDGE);
                 continue;
             }
-            if it.enabled && self.hot == Some(r) {
+            if it.enabled && (self.hot == Some(r) || (self.hot.is_none() && m.pick == Some(i))) {
                 c.blend_rect(r, ACCENT, 200); // รายการที่ชี้อยู่: แถบสีน้ำเงินแบบ Mac
             }
             let color = if it.enabled { TASKBAR_TEXT } else { TASKBAR_DIM };

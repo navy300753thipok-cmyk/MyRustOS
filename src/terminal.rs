@@ -2251,6 +2251,10 @@ impl Terminal {
     }
 
     // ช่วงที่เลือก เรียงแล้ว (ต้น, ท้าย) ท้าย = ไม่รวม
+    pub fn has_selection(&self) -> bool {
+        self.selection().is_some()
+    }
+
     fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
         let (a, b) = self.select?;
         if a == b {
