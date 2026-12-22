@@ -1,0 +1,3449 @@
+// desktop.rs — desktop แบบ Windows: taskbar ด้านล่าง, ปุ่ม Start + เมนู Start, หน้าต่างย่อ/ขยาย/ปรับขนาด/snap, Alt+Tab
+//
+// แนวคิด (ตัวจัดการหน้าต่าง หรือ window manager):
+// - เก็บหน้าต่างไว้ในช่อง (slot) และเก็บ "ลำดับซ้อน" (z-order) แยกไว้: ตัวท้ายสุดอยู่บนสุด
+//   หน้าต่างที่ "ย่อ" (minimize) ยังอยู่ในรายการ แค่ไม่วาด และถูกย้ายไปล่างสุดของลำดับ
+//   หน้าต่างที่รับแป้นพิมพ์ (focus) = ตัวบนสุดที่ไม่ได้ย่อ
+// - ลากแถบชื่อ = ย้าย, ลากขอบ/มุม = ปรับขนาด, ลากไปชนขอบจอ = snap ครึ่งจอ/เต็มจอ
+// - ทุกครั้งที่มีอะไรเปลี่ยน จดพื้นที่ที่ต้องวาดใหม่ไว้ใน dirty แล้วค่อยวาดทีเดียวตอน present()
+//   และวาดเฉพาะในกรอบ dirty (Canvas clip) ส่วนอื่นของจอไม่แตะ = ลื่น
+
+use crate::browser::{self, Browser};
+use crate::calc::{self, Calculator};
+use crate::calendar::{self, Calendar};
+use crate::viewer::{self, Viewer};
+use crate::webview::{self, WebView};
+use crate::usergfx::{self, UserWin};
+use crate::clock::{self, Clock};
+use crate::editor::{self, Editor};
+use crate::framebuffer::Screen;
+use crate::files::{self, Files};
+use crate::fs::FS;
+use crate::gfx::{text_width, Canvas, Rect, Rgb, ARROW, ARROW_HEIGHT, ARROW_WIDTH};
+use crate::keyboard::Key;
+use crate::mines::{self, Mines};
+use crate::monitor::{self, Monitor};
+use crate::mouse::MouseEvent;
+use crate::net;
+use crate::netsettings::{self, NetSettings};
+use crate::port::{outb, outw};
+use crate::rtc::{self, DateTime};
+use crate::snake::{self, Snake};
+use crate::spin::SpinLock;
+use crate::strbuf::StrBuf;
+use crate::terminal::{self, Request, Terminal};
+use crate::wallpaper;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+// แถบเมนูบาง ๆ ด้านบน + Dock ลอยด้านล่าง (แบบ Mac)
+const BAR_H: i32 = 28;
+const DOCK_ICON: i32 = 44;
+const DOCK_PAD: i32 = 8;
+const DOCK_STEP: i32 = DOCK_ICON + 8; // ระยะจากไอคอนหนึ่งถึงไอคอนถัดไป
+const DOCK_H: i32 = DOCK_ICON + 2 * DOCK_PAD;
+const DOCK_SPACE: i32 = DOCK_H + 10; // พื้นที่ล่างจอที่จองไว้ให้ Dock (หน้าต่างที่ขยายเต็มไม่ทับ)
+const TITLE_HEIGHT: i32 = 32;
+const BORDER: i32 = 1;
+const CAPTION_W: i32 = 46; // ปุ่ม ─ □ ✕ มุมขวาบนกว้างปุ่มละ 46 พิกเซล (ขนาดเดียวกับ Windows)
+const GRAB: i32 = 5; // ระยะจากขอบหน้าต่างที่จับลากปรับขนาดได้
+const MIN_W: i32 = 300; // หน้าต่างเล็กสุดที่ปรับได้
+const MIN_H: i32 = 180;
+const MENU_ITEM_HEIGHT: i32 = 30;
+
+// ---------- สี (หน้าต่างสว่าง taskbar เข้มโปร่งแสง แบบ Windows 11) ----------
+const TASKBAR: Rgb = Rgb(28, 30, 36);
+const TASKBAR_TEXT: Rgb = Rgb(240, 240, 244);
+const TASKBAR_DIM: Rgb = Rgb(160, 162, 170);
+const PANEL: Rgb = Rgb(36, 38, 44); // เมนู Start, เมนูเน็ต, Alt+Tab, แจ้งเตือน
+const PANEL_EDGE: Rgb = Rgb(70, 72, 82);
+const HOVER_DARK: Rgb = Rgb(255, 255, 255); // ไฮไลต์บนพื้นเข้ม (ผสมแบบโปร่งแสง)
+const TITLE_ACTIVE: Rgb = Rgb(238, 240, 244);
+const TITLE_INACTIVE: Rgb = Rgb(250, 250, 251);
+const TITLE_TEXT_ACTIVE: Rgb = Rgb(24, 24, 28);
+const TITLE_TEXT_INACTIVE: Rgb = Rgb(140, 140, 148);
+const BORDER_ACTIVE: Rgb = Rgb(110, 116, 128);
+const BORDER_INACTIVE: Rgb = Rgb(180, 182, 190);
+const CAPTION_HOVER: Rgb = Rgb(214, 216, 222);
+const CLOSE_HOVER: Rgb = Rgb(196, 43, 28);
+const WHITE: Rgb = Rgb(255, 255, 255);
+const BLACK: Rgb = Rgb(0, 0, 0);
+const PAGE: Rgb = Rgb(246, 246, 248); // พื้นหลังแอปแบบสว่าง (Files, About)
+const PAGE_TEXT: Rgb = Rgb(30, 30, 36);
+const PAGE_DIM: Rgb = Rgb(120, 120, 130);
+const ACCENT: Rgb = Rgb(0, 120, 212); // สีน้ำเงินหลัก
+
+// แอปที่เปิดในหน้าต่างได้ แต่ละแอปพกสถานะของตัวเองไปด้วย
+// Files { selected } = แบบ enum ที่มีชื่อ field (เหมือน struct เล็ก ๆ อยู่ข้างใน)
+enum App {
+    Terminal(Terminal),
+    Files(Files),
+    About,
+    Editor(Editor),
+    Snake(Snake),
+    Calculator(Calculator),
+    Monitor(Monitor),
+    Mines(Mines),
+    Calendar(Calendar),
+    Clock(Clock),
+    Browser(Browser),
+    Network(NetSettings),
+    Viewer(Viewer),
+    Web(WebView),
+    User(UserWin), // หน้าต่างของโปรแกรมผู้ใช้ (ring 3) ภาพมาจาก usergfx
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AppKind {
+    Terminal,
+    Files,
+    About,
+    Editor,
+    Snake,
+    Calculator,
+    Monitor,
+    Mines,
+    Calendar,
+    Clock,
+    Browser,
+    Network,
+    Viewer,
+    Web,
+    User,
+}
+
+impl AppKind {
+    // แอปที่ปรับขนาดได้ (วาดตามขนาดหน้าต่าง) ตัวอื่นขนาดตายตัว เช่นเกม เครื่องคิดเลข
+    // ปุ่มขยายของแอปขนาดตายตัวเป็นสีเทากดไม่ได้ เหมือนกล่องโต้ตอบใน Windows
+    fn resizable(self) -> bool {
+        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::Browser | AppKind::Viewer | AppKind::Web | AppKind::User)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            AppKind::Terminal => "Terminal",
+            AppKind::Files => "Files",
+            AppKind::About => "About",
+            AppKind::Editor => "Text Editor",
+            AppKind::Snake => "Snake",
+            AppKind::Calculator => "Calculator",
+            AppKind::Monitor => "Monitor",
+            AppKind::Mines => "Minesweeper",
+            AppKind::Calendar => "Calendar",
+            AppKind::Clock => "Clock",
+            AppKind::Browser => "Browser",
+            AppKind::Network => "Network",
+            AppKind::Viewer => "Image Viewer",
+            AppKind::Web => "Web",
+            AppKind::User => "Program",
+        }
+    }
+
+    // ไอคอนของแอป: สีพื้น + ตัวอักษรหนึ่งตัว (วาดเองทั้งหมด ไม่ได้ใช้รูปของ Windows)
+    fn icon(self) -> (Rgb, char) {
+        match self {
+            AppKind::Terminal => (Rgb(44, 44, 52), '>'),
+            AppKind::Browser => (Rgb(0, 120, 212), '@'),
+            AppKind::Files => (Rgb(226, 168, 40), 'F'),
+            AppKind::Editor => (Rgb(70, 140, 230), 'T'),
+            AppKind::Calculator => (Rgb(96, 96, 108), '='),
+            AppKind::Calendar => (Rgb(214, 70, 70), '7'),
+            AppKind::Clock => (Rgb(30, 150, 140), 'O'),
+            AppKind::Monitor => (Rgb(60, 160, 90), '%'),
+            AppKind::Network => (Rgb(80, 110, 220), 'N'),
+            AppKind::Snake => (Rgb(90, 170, 60), 'S'),
+            AppKind::Mines => (Rgb(120, 120, 134), '*'),
+            AppKind::About => (Rgb(222, 99, 52), 'R'),
+            AppKind::Viewer => (Rgb(190, 70, 150), 'P'),
+            AppKind::Web => (Rgb(16, 140, 120), 'W'),
+            AppKind::User => (Rgb(110, 90, 200), 'C'),
+        }
+    }
+}
+
+// ตำแหน่งรายการไฟล์ในแอป Files (ใช้ทั้งตอนวาดและตอนคลิก ต้องตรงกัน)
+const DOUBLE_CLICK_TICKS: u64 = 50; // คลิกสองครั้งห่างกันไม่เกิน 0.5 วินาที = ดับเบิลคลิก
+
+#[derive(Clone, Copy)]
+enum MenuAction {
+    Open(AppKind),
+    NextWallpaper,
+}
+
+// รายการในเมนู Start (ชื่อสั้นให้พอดีช่องในตาราง)
+const START_APPS: [(&str, MenuAction); 13] = [
+    ("Terminal", MenuAction::Open(AppKind::Terminal)),
+    ("Browser", MenuAction::Open(AppKind::Browser)),
+    ("Files", MenuAction::Open(AppKind::Files)),
+    ("Editor", MenuAction::Open(AppKind::Editor)),
+    ("Calculator", MenuAction::Open(AppKind::Calculator)),
+    ("Calendar", MenuAction::Open(AppKind::Calendar)),
+    ("Clock", MenuAction::Open(AppKind::Clock)),
+    ("Monitor", MenuAction::Open(AppKind::Monitor)),
+    ("Network", MenuAction::Open(AppKind::Network)),
+    ("Snake", MenuAction::Open(AppKind::Snake)),
+    ("Mines", MenuAction::Open(AppKind::Mines)),
+    ("Wallpaper", MenuAction::NextWallpaper),
+    ("About", MenuAction::Open(AppKind::About)),
+];
+
+fn action_icon(action: MenuAction) -> (Rgb, char) {
+    match action {
+        MenuAction::Open(kind) => kind.icon(),
+        MenuAction::NextWallpaper => (Rgb(130, 90, 200), 'W'),
+    }
+}
+
+// หน้าต่างวางแบบไหน: ปกติ, เต็มจอ, ครึ่งซ้าย, ครึ่งขวา
+#[derive(Clone, Copy, PartialEq)]
+enum Placement {
+    Normal,
+    Maximized,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Caption {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+// ขอบที่กำลังลาก เก็บเป็นบิตรวมกันได้ เช่น มุมขวาล่าง = RIGHT | BOTTOM
+const LEFT: u8 = 1;
+const RIGHT: u8 = 2;
+const TOP: u8 = 4;
+const BOTTOM: u8 = 8;
+
+struct Window {
+    rect: Rect,    // กรอบนอกทั้งหมด (รวมแถบชื่อ)
+    title: String, // ชื่อหน้าต่างเปลี่ยนได้ตามไฟล์ที่เปิด เช่น "todo.txt - Text Editor"
+    app: App,
+    kind: AppKind,
+    minimized: bool,
+    placement: Placement,
+    normal_rect: Rect, // ขนาด/ตำแหน่งก่อนขยายหรือ snap (คืนกลับเมื่อ restore)
+}
+
+impl Window {
+    fn title_bar(&self) -> Rect {
+        Rect::new(self.rect.x, self.rect.y, self.rect.w, TITLE_HEIGHT)
+    }
+
+    fn caption_button(&self, which: Caption) -> Rect {
+        let i = match which {
+            Caption::Close => 1,
+            Caption::Maximize => 2,
+            Caption::Minimize => 3,
+        };
+        Rect::new(self.rect.right() - BORDER - CAPTION_W * i, self.rect.y + BORDER, CAPTION_W, TITLE_HEIGHT - BORDER)
+    }
+
+    fn content(&self) -> Rect {
+        let r = self.rect;
+        Rect::new(r.x + BORDER, r.y + TITLE_HEIGHT, r.w - 2 * BORDER, r.h - TITLE_HEIGHT - BORDER)
+    }
+
+    // พื้นที่ที่หน้าต่างกินบนจอ รวมเงา (ใช้บอกว่าต้องวาดใหม่ตรงไหนตอนย้าย)
+    fn area(&self) -> Rect {
+        Rect::new(self.rect.x - 2, self.rect.y - 2, self.rect.w + 10, self.rect.h + 12)
+    }
+
+    // ตำแหน่ง (x, y) อยู่บนขอบไหนบ้าง (0 = ไม่อยู่บนขอบ) ขอบนอกกรอบ GRAB พิกเซลก็จับได้ เหมือน Windows
+    fn resize_edges(&self, x: i32, y: i32) -> u8 {
+        if !self.kind.resizable() || self.placement == Placement::Maximized || self.minimized {
+            return 0;
+        }
+        let r = self.rect;
+        if x < r.x - GRAB || x >= r.right() + GRAB || y < r.y - GRAB || y >= r.bottom() + GRAB {
+            return 0;
+        }
+        let mut edges = 0;
+        if x < r.x + GRAB {
+            edges |= LEFT;
+        } else if x >= r.right() - GRAB {
+            edges |= RIGHT;
+        }
+        if y < r.y + GRAB {
+            edges |= TOP;
+        } else if y >= r.bottom() - GRAB {
+            edges |= BOTTOM;
+        }
+        edges
+    }
+
+    // เปลี่ยนขนาด/ตำแหน่ง แล้วบอกแอปให้จัดตัวเองตามขนาดใหม่
+    fn set_rect(&mut self, r: Rect) {
+        let old_size = (self.rect.w, self.rect.h);
+        self.rect = r;
+        if old_size == (r.w, r.h) {
+            return; // แค่ย้าย ขนาดเท่าเดิม แอปไม่ต้องรู้
+        }
+        let c = self.content();
+        match &mut self.app {
+            App::Terminal(t) => t.resize(c.w, c.h),
+            App::Editor(e) => e.resize(c.w, c.h),
+            App::Browser(b) => b.resize(c.w, c.h),
+            App::Files(f) => f.resize(c.w, c.h),
+            App::Viewer(v) => v.resize(c.w, c.h),
+            App::Web(w) => w.resize(c.w, c.h),
+            App::User(u) => u.resize(c.w, c.h),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Drag {
+    // ย้ายหน้าต่าง: จุดที่จับห่างจากมุมเท่าไร + จุดที่เริ่มกด (ใช้ดูว่าลากหน้าต่างที่ขยายอยู่ออกมาหรือยัง)
+    Move { slot: usize, offset_x: i32, offset_y: i32, start_x: i32, start_y: i32 },
+    // ปรับขนาด: ขอบไหน + กรอบตอนเริ่ม + จุดที่เริ่มกด
+    Resize { slot: usize, edges: u8, start: Rect, start_x: i32, start_y: i32 },
+    // ลากไอคอนบน desktop: ghost = กรอบที่วาดไอคอนตามเมาส์ (ว่าง = ยังไม่ขยับพอจะนับว่าลาก)
+    Icon { index: usize, offset_x: i32, offset_y: i32, start_x: i32, start_y: i32, ghost: Rect },
+    // ลากแถวในแอป Files (หน้าต่าง slot แถวที่ row) ghost = ป้ายชื่อที่ลอยตามเมาส์
+    Row { slot: usize, row: usize, start_x: i32, start_y: i32, ghost: Rect },
+    // ลากกรอบเลือกไอคอนบนพื้นหลัง (กรอบ = จากจุดเริ่มถึงเมาส์)
+    Band { start_x: i32, start_y: i32, rect: Rect },
+    // ลากเลือกข้อความใน Text Editor / Terminal
+    Select { slot: usize },
+}
+
+// สิ่งที่คลิกได้บน taskbar
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Start, // โลโก้ซ้ายบน: เปิดเมนูแอป
+    Language,
+    Net,
+    Clock,
+    Dock(AppKind), // ไอคอนแอปใน Dock
+    Trash,         // ถังขยะท้าย Dock (แบบ Mac)
+}
+
+// สิ่งที่คลิกได้ในเมนู Start
+#[derive(Clone, Copy, PartialEq)]
+enum StartTarget {
+    App(usize),
+    Restart,
+    ShutDown,
+}
+
+// ---------- ไอคอนบน desktop ----------
+// แต่ละไอคอนอยู่ในช่องตาราง (col, row) เรียงจากบนลงล่างแล้วขึ้นคอลัมน์ใหม่ แบบ Windows
+const ICON_W: i32 = 92;
+const ROW_GHOST_W: i32 = 180;
+const DOCK_SEP: i32 = 18; // ช่องว่างก่อนถังขยะใน Dock (มีเส้นคั่นตรงกลาง)
+const DESKTOP_CFG: &str = "desktop.cfg";
+
+// อ่านตำแหน่งไอคอนที่จำไว้: (ชื่อ, col, row)
+fn saved_positions() -> Vec<(String, i32, i32)> {
+    let fs = FS.lock();
+    let Ok(data) = fs.read(DESKTOP_CFG) else { return Vec::new() };
+    let text = String::from_utf8_lossy(data);
+    text.lines()
+        .filter_map(|line| {
+            // splitn(3, ' ') = แบ่งที่ช่องว่างไม่เกิน 3 ท่อน
+            let mut parts = line.splitn(3, ' ');
+            let col = parts.next()?.parse().ok()?;
+            let row = parts.next()?.parse().ok()?;
+            Some((String::from(parts.next()?), col, row))
+        })
+        .collect()
+}
+const ICON_H: i32 = 90;
+const ICON_MARGIN: i32 = 8;
+
+// ไอคอนบน desktop = ไฟล์ (ยกเว้นไฟล์ตั้งค่า .cfg) แอปอยู่ใน Dock แบบ Mac
+struct DesktopIcon {
+    name: String,
+    col: i32, // คอลัมน์นับจากขวา (0 = ชิดขวาสุด)
+    row: i32,
+}
+
+// แอปที่ปักไว้ใน Dock (หน้าต่างของแอปอื่นที่เปิดอยู่ต่อท้ายให้เอง)
+const DOCK_APPS: [AppKind; 12] = [
+    AppKind::Files,
+    AppKind::Terminal,
+    AppKind::Web,
+    AppKind::Browser,
+    AppKind::Editor,
+    AppKind::Calculator,
+    AppKind::Calendar,
+    AppKind::Clock,
+    AppKind::Monitor,
+    AppKind::Network,
+    AppKind::Snake,
+    AppKind::Mines,
+];
+
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+// ---------- เมนูคลิกขวา ----------
+// คำสั่งในเมนู ตัวเลขข้างในคือไอคอนที่เท่าไร หรือหน้าต่าง slot ไหน
+#[derive(Clone, Copy, PartialEq)]
+enum MenuCmd {
+    Open(usize),
+    OpenInBrowser(usize),
+    Rename(usize),
+    Delete(usize),
+    Properties(usize),
+    NewTextFile,
+    NewFolder,
+    Copy(usize),
+    Cut(usize),
+    Paste,
+    OpenTrash,
+    EmptyTrash,
+    FilesCopy(usize),
+    FilesCut(usize),
+    FilesPaste(usize),
+    FilesRestore(usize),
+    FilesEmptyTrash(usize),
+    FilesOpen(usize),      // คำสั่งในแอป Files ของหน้าต่าง slot นี้ (ทำกับแถวที่เลือก)
+    FilesRename(usize),
+    FilesDelete(usize),
+    FilesProperties(usize),
+    FilesNewFolder(usize),
+    FilesNewFile(usize),
+    SortByName,
+    Refresh,
+    OpenTerminal,
+    NextWallpaper,
+    About,
+    Restore(usize),
+    Minimize(usize),
+    Maximize(usize),
+    Close(usize),
+    Focus(usize),        // ยกหน้าต่างนี้ขึ้นมา (เมนูของไอคอนใน Dock)
+    NewWindow(AppKind),
+    Quit(AppKind),       // ปิดทุกหน้าต่างของแอปนี้
+    Label,     // หัวเมนู กดไม่ได้
+    Separator, // เส้นคั่น
+}
+
+struct MenuItem {
+    label: String,
+    hint: &'static str, // แป้นลัดที่แสดงชิดขวา เช่น "Del"
+    cmd: MenuCmd,
+    enabled: bool,
+}
+
+fn item(label: &str, hint: &'static str, cmd: MenuCmd, enabled: bool) -> MenuItem {
+    MenuItem { label: String::from(label), hint, cmd, enabled }
+}
+
+fn separator() -> MenuItem {
+    item("", "", MenuCmd::Separator, false)
+}
+
+struct ContextMenu {
+    x: i32, // จุดที่คลิกขวา (เมนูกางออกจากตรงนี้ ถ้าล้นจอก็พลิกไปอีกด้าน)
+    y: i32,
+    items: Vec<MenuItem>,
+}
+
+const MENU_W: i32 = 230;
+const CTX_ITEM_H: i32 = 28;
+const SEP_H: i32 = 9;
+
+// รูปลูกศรเมาส์ (เปลี่ยนเป็นลูกศรสองหัวเมื่อชี้ขอบหน้าต่าง)
+#[derive(Clone, Copy, PartialEq)]
+enum Cursor {
+    Arrow,
+    Horizontal,
+    Vertical,
+    DiagonalDown, // ↖↘
+    DiagonalUp,   // ↙↗
+}
+
+pub struct Desktop {
+    windows: Vec<Option<Window>>, // ช่องที่ปิดไปแล้วเป็น None (เอากลับมาใช้ใหม่ได้ เลข slot ของบานอื่นจึงไม่เปลี่ยน)
+    order: Vec<usize>,            // ลำดับซ้อน: order[0] ล่างสุด, ตัวสุดท้ายบนสุด
+    width: i32,
+    height: i32,
+    pointer_x: i32,
+    pointer_y: i32,
+    drawn_pointer: Option<(Rect, Cursor)>, // ลูกศรที่วาดอยู่บนจอตอนนี้ (ตำแหน่ง + รูป)
+    left_down: bool,
+    drag: Option<Drag>,
+    snap: Option<Placement>, // ระหว่างลาก: ปล่อยตอนนี้จะ snap แบบไหน (วาดกรอบตัวอย่าง)
+    start_open: bool,
+    clock: Option<DateTime>,
+    dirty: Rect,
+    opened: i32, // นับหน้าต่างที่เคยเปิด ใช้วางหน้าต่างใหม่แบบเหลื่อมกัน
+    last_title_click: Option<(usize, u64)>,  // คลิกแถบชื่อล่าสุด: ดับเบิลคลิก = ขยาย/คืนขนาด
+    right_down: bool,
+    wallpaper: usize, // ลำดับใน wallpaper::WALLPAPERS
+    net_status: net::Status, // สถานะเน็ตที่วาดไอคอนไว้ (เปลี่ยนเมื่อไรวาดไอคอนใหม่)
+    net_menu_open: bool,
+    toast: Option<(String, u64)>, // แจ้งเตือนมุมขวาล่าง: (ข้อความ, หายไปตอน tick ที่เท่าไร)
+    hot: Option<Rect>,            // ปุ่มที่เมาส์ชี้อยู่ (วาดไฮไลต์)
+    switcher: Option<(Vec<usize>, usize)>, // Alt+Tab: (รายการหน้าต่าง, ตัวที่เลือก)
+    icons: Vec<DesktopIcon>,
+    fs_version: u64,                       // รุ่นของระบบไฟล์ที่ไอคอนตรงอยู่ (ไม่ตรง = ไฟล์เปลี่ยน ต้องจัดไอคอนใหม่)
+    selected_icon: Option<usize>,
+    last_icon_click: Option<(usize, u64)>, // ใช้จับดับเบิลคลิกไอคอน
+    menu: Option<ContextMenu>,             // เมนูคลิกขวาที่เปิดอยู่
+    renaming: Option<(usize, String)>,     // กำลังเปลี่ยนชื่อไอคอนไหน + ข้อความที่พิมพ์อยู่
+    rename_fresh: bool,                    // ชื่อเดิมยังถูกเลือกทั้งหมด: พิมพ์ตัวแรก = แทนทั้งชื่อ (แบบ Mac/Windows)
+    clipboard: Option<(Vec<String>, bool)>, // ไฟล์ที่ Copy/Cut ไว้: (path เต็ม, true = Cut ย้ายตอน Paste)
+    chosen_icons: Vec<String>,             // ไอคอนที่เลือกไว้หลายตัว (Ctrl+คลิก / ลากกรอบ) เก็บเป็นชื่อ เพราะลำดับไอคอนเปลี่ยนได้
+    desktop_focus: bool,                   // คลิกที่พื้นหลังล่าสุด: แป้นพิมพ์มาที่ desktop (Enter เปิด, Delete ลบ) ไม่ใช่หน้าต่าง
+}
+
+// Desktop มีขนาดใหญ่ (หน้าต่างละหลาย KB) จึงเก็บใน static แทนการสร้างบน stack
+pub static DESKTOP: SpinLock<Desktop> = SpinLock::new(Desktop::new());
+
+const NO_RECT: Rect = Rect::new(0, 0, 0, 0);
+
+impl Desktop {
+    const fn new() -> Desktop {
+        Desktop {
+            windows: Vec::new(),
+            order: Vec::new(),
+            width: 0,
+            height: 0,
+            pointer_x: 0,
+            pointer_y: 0,
+            drawn_pointer: None,
+            left_down: false,
+            drag: None,
+            snap: None,
+            start_open: false,
+            clock: None,
+            dirty: NO_RECT,
+            opened: 0,
+            last_title_click: None,
+            right_down: false,
+            wallpaper: 0,
+            net_status: net::Status::Starting,
+            net_menu_open: false,
+            toast: None,
+            hot: None,
+            switcher: None,
+            icons: Vec::new(),
+            fs_version: u64::MAX,
+            selected_icon: None,
+            last_icon_click: None,
+            menu: None,
+            renaming: None,
+            rename_fresh: false,
+            clipboard: None,
+            chosen_icons: Vec::new(),
+            desktop_focus: false,
+        }
+    }
+
+    pub fn init(&mut self, width: usize, height: usize) {
+        self.width = width as i32;
+        self.height = height as i32;
+        self.pointer_x = self.width / 2;
+        self.pointer_y = self.height / 2;
+        self.clock = Some(rtc::now());
+        self.wallpaper = wallpaper::load();
+        self.sync_icons();
+        self.open(AppKind::Terminal);
+        self.mark_all();
+    }
+
+    fn mark(&mut self, r: Rect) {
+        self.dirty = self.dirty.union(r);
+    }
+
+    fn mark_all(&mut self) {
+        self.mark(Rect::new(0, 0, self.width, self.height));
+    }
+
+    // พื้นที่ทำงาน = ใต้แถบเมนู เหนือ Dock (หน้าต่างที่ขยายเต็มจอใช้กรอบนี้)
+    fn work(&self) -> Rect {
+        Rect::new(0, BAR_H, self.width, self.height - BAR_H - DOCK_SPACE)
+    }
+
+    // แถบเมนูด้านบน
+    fn taskbar(&self) -> Rect {
+        Rect::new(0, 0, self.width, BAR_H)
+    }
+
+    // แอปใน Dock: ที่ปักไว้ + แอปอื่นที่มีหน้าต่างเปิดอยู่
+    fn dock_items(&self) -> Vec<AppKind> {
+        let mut items = Vec::from(DOCK_APPS);
+        for win in self.windows.iter().flatten() {
+            if !items.contains(&win.kind) {
+                items.push(win.kind);
+            }
+        }
+        items
+    }
+
+    // แผง Dock ลอยกลางจอด้านล่าง กว้างตามจำนวนไอคอน
+    fn dock_rect(&self) -> Rect {
+        let n = self.dock_items().len() as i32;
+        // แอปทั้งหมด + เส้นคั่น + ถังขยะ
+        let w = n * DOCK_STEP + DOCK_SEP + DOCK_ICON + 2 * DOCK_PAD;
+        Rect::new((self.width - w) / 2, self.height - 6 - DOCK_H, w, DOCK_H)
+    }
+
+    // คลิก/ชี้ตรงนี้ = แถบเมนูหรือ Dock (ไม่ใช่หน้าต่าง)
+    fn on_bars(&self, x: i32, y: i32) -> bool {
+        self.taskbar().contains(x, y) || self.dock_rect().contains(x, y)
+    }
+
+    // หน้าต่างที่รับแป้นพิมพ์: ตัวบนสุดที่ไม่ได้ย่อ
+    // rev() = ไล่จากท้าย, find = หาตัวแรกที่เงื่อนไขเป็นจริง
+    fn focused(&self) -> Option<usize> {
+        self.order.iter().rev().copied().find(|&s| matches!(&self.windows[s], Some(w) if !w.minimized))
+    }
+
+    // หน้าต่างที่ "ใช้อยู่" จริง: ถ้าผู้ใช้คลิกพื้นหลังล่าสุด ไม่มีหน้าต่างไหนใช้อยู่ (แถบชื่อทุกบานเป็นสีจาง)
+    fn active_window(&self) -> Option<usize> {
+        if self.desktop_focus { None } else { self.focused() }
+    }
+
+    // หน้าต่างบนสุดที่ (x, y) อยู่ในกรอบ (ไม่นับที่ย่อไว้)
+    fn window_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.order.iter().rev().copied().find(|&s| matches!(&self.windows[s], Some(w) if !w.minimized && w.rect.contains(x, y)))
+    }
+
+    // ---------- จัดการหน้าต่าง ----------
+
+    fn open(&mut self, kind: AppKind) {
+        match kind {
+            AppKind::Terminal => {
+                let mut t = Terminal::new();
+                t.start();
+                self.open_window(kind, "Terminal", App::Terminal(t), terminal::PIXEL_WIDTH, terminal::PIXEL_HEIGHT);
+            }
+            AppKind::Files => self.open_files(""),
+            AppKind::About => self.open_window(kind, "About", App::About, 460, 270),
+            AppKind::Editor => self.open_editor("untitled.txt"),
+            AppKind::Snake => self.open_window(kind, "Snake", App::Snake(Snake::new()), snake::PIXEL_WIDTH, snake::PIXEL_HEIGHT),
+            AppKind::Mines => self.open_window(kind, "Minesweeper", App::Mines(Mines::new()), mines::PIXEL_WIDTH, mines::PIXEL_HEIGHT),
+            AppKind::Calendar => {
+                self.open_window(kind, "Calendar", App::Calendar(Calendar::new()), calendar::PIXEL_WIDTH, calendar::PIXEL_HEIGHT)
+            }
+            AppKind::Clock => self.open_window(kind, "Clock", App::Clock(Clock::new()), clock::PIXEL_WIDTH, clock::PIXEL_HEIGHT),
+            AppKind::Monitor => {
+                self.open_window(kind, "System Monitor", App::Monitor(Monitor::new()), monitor::PIXEL_WIDTH, monitor::PIXEL_HEIGHT)
+            }
+            AppKind::Browser => self.open_browser(None),
+            AppKind::Web => self.open_web(None),
+            AppKind::User => self.open_terminal_app(),
+            AppKind::Viewer => self.open_files(""), // เลือกรูปจาก Files ก่อน
+            AppKind::Network => self.open_window(
+                kind,
+                "Network Settings",
+                App::Network(NetSettings::new()),
+                netsettings::PIXEL_WIDTH,
+                netsettings::PIXEL_HEIGHT,
+            ),
+            AppKind::Calculator => {
+                self.open_window(kind, "Calculator", App::Calculator(Calculator::new()), calc::PIXEL_WIDTH, calc::PIXEL_HEIGHT)
+            }
+        }
+    }
+
+    // เปิดแอป Files ที่โฟลเดอร์นี้
+    fn open_files(&mut self, dir: &str) {
+        let f = Files::new(dir);
+        let title = f.title();
+        self.open_window(AppKind::Files, &title, App::Files(f), files::PIXEL_WIDTH, files::PIXEL_HEIGHT);
+    }
+
+    // เปิดไฟล์ด้วยแอปที่เหมาะ: หน้าเว็บ → Browser, ที่เหลือ → Text Editor
+    fn open_path(&mut self, path: &str) {
+        if path.ends_with(".html") || path.ends_with(".htm") {
+            self.open_browser(Some(alloc::format!("file:{}", path)));
+        } else if crate::image::is_image_name(path) {
+            let v = Viewer::open(path);
+            let title = v.title();
+            self.open_window(AppKind::Viewer, &title, App::Viewer(v), viewer::PIXEL_WIDTH, viewer::PIXEL_HEIGHT);
+        } else {
+            self.open_editor(path);
+        }
+    }
+
+    fn files_action(&mut self, action: Option<files::Action>) {
+        match action {
+            Some(files::Action::Open(path)) => self.open_path(&path),
+            Some(files::Action::Toast(text)) => self.show_toast(text),
+            None => {}
+        }
+    }
+
+    fn open_browser(&mut self, address: Option<String>) {
+        let app = App::Browser(Browser::new(address));
+        self.open_window(AppKind::Browser, "Web Browser", app, browser::PIXEL_WIDTH, browser::PIXEL_HEIGHT);
+    }
+
+    // แอป Web: หน้าเว็บวาดโดย Edge บนเครื่องที่รัน tools/webhost.py (ดู webview.rs)
+    fn open_web(&mut self, address: Option<String>) {
+        let w = WebView::new(address);
+        let title = w.title();
+        self.open_window(AppKind::Web, &title, App::Web(w), webview::PIXEL_WIDTH, webview::PIXEL_HEIGHT);
+    }
+
+    // หน้าต่างของโปรแกรมผู้ใช้: เปิดอันที่โปรแกรมเพิ่งสร้าง, วาดส่วนที่โปรแกรมส่งภาพมา, ปิดอันที่โปรแกรมเลิกใช้
+    fn sync_program_windows(&mut self) {
+        for (id, w, h, title) in usergfx::take_new() {
+            let title = if title.is_empty() { String::from("Program") } else { title };
+            self.open_window(AppKind::User, &title, App::User(UserWin::new(id, w, h)), w, h);
+        }
+        let mut gone = Vec::new();
+        let mut changed = NO_RECT;
+        let mut title_changed = false;
+        for (slot, win) in self.windows.iter_mut().enumerate() {
+            let Some(win) = win else { continue };
+            let App::User(u) = &win.app else { continue };
+            match usergfx::take_change(u.id) {
+                usergfx::Change::Gone => gone.push(slot),
+                usergfx::Change::Update(r, title) => {
+                    if let Some(t) = title {
+                        win.title = t;
+                        title_changed = true;
+                        changed = changed.union(win.area());
+                    }
+                    if !r.is_empty() && !win.minimized {
+                        let c = win.content();
+                        changed = changed.union(Rect::new(c.x + r.x, c.y + r.y, r.w, r.h).intersect(c));
+                    }
+                }
+            }
+        }
+        for slot in gone {
+            self.close(slot);
+        }
+        self.mark(changed);
+        if title_changed {
+            self.mark(self.taskbar());
+        }
+    }
+
+    // เมาส์ขยับเหนือหน้าต่างโปรแกรมผู้ใช้ (ไม่ได้กดลาก): บอกโปรแกรม เช่น เว็บเปลี่ยนสีลิงก์ที่ชี้
+    fn pointer_over_program(&mut self) {
+        let (x, y) = (self.pointer_x, self.pointer_y);
+        let Some(slot) = self.window_at(x, y) else { return };
+        if let Some(win) = &self.windows[slot] {
+            let c = win.content();
+            if let (App::User(u), true) = (&win.app, c.contains(x, y)) {
+                u.mouse(usergfx::MOVE, x - c.x, y - c.y, 0);
+            }
+        }
+    }
+
+    // App::User จาก Dock/เมนู: ไม่มีโปรแกรมให้เปิดเอง เปิด Terminal แทน (รันโปรแกรมจากที่นั่น)
+    fn open_terminal_app(&mut self) {
+        let mut t = Terminal::new();
+        t.start();
+        self.open_window(AppKind::Terminal, "Terminal", App::Terminal(t), terminal::PIXEL_WIDTH, terminal::PIXEL_HEIGHT);
+    }
+
+    fn open_editor(&mut self, name: &str) {
+        let title = alloc::format!("{} - Text Editor", name);
+        self.open_window(AppKind::Editor, &title, App::Editor(Editor::open(name)), editor::PIXEL_WIDTH, editor::PIXEL_HEIGHT);
+    }
+
+    fn open_window(&mut self, kind: AppKind, title: &str, app: App, content_w: i32, content_h: i32) {
+        let w = content_w + 2 * BORDER;
+        let h = content_h + TITLE_HEIGHT + BORDER;
+        // วางกลางพื้นที่ทำงาน แล้วเหลื่อมบานถัดไปลงขวาทีละ 30 พิกเซล
+        let work = self.work();
+        let step = (self.opened % 5) * 30 - 60;
+        let x = ((work.w - w) / 2 + step).clamp(0, (work.w - w).max(0));
+        let y = work.y + ((work.h - h) / 2 + step).clamp(0, (work.h - h).max(0));
+        self.opened += 1;
+
+        let rect = Rect::new(x, y, w, h);
+        let window = Some(Window {
+            rect,
+            title: String::from(title),
+            app,
+            kind,
+            minimized: false,
+            placement: Placement::Normal,
+            normal_rect: rect,
+        });
+        // ใช้ช่องว่างเดิมถ้ามี ไม่มีก็ต่อท้าย Vec (Vec ขอที่เพิ่มจาก heap เอง)
+        let slot = match self.windows.iter().position(|w| w.is_none()) {
+            Some(slot) => {
+                self.windows[slot] = window;
+                slot
+            }
+            None => {
+                self.windows.push(window);
+                self.windows.len() - 1
+            }
+        };
+        self.order.push(slot);
+        self.start_open = false;
+        self.desktop_focus = false;
+        self.mark_all();
+    }
+
+    fn close(&mut self, slot: usize) {
+        if let Some(i) = self.order.iter().position(|&s| s == slot) {
+            self.order.remove(i); // เอาออกจากลำดับ ตัวที่อยู่เหนือเลื่อนลงมาเอง
+        }
+        self.windows[slot] = None; // Window (รวม Terminal ข้างใน) ถูก drop คืนหน่วยความจำให้ heap
+        self.drag = None;
+        self.snap = None;
+        self.switcher = None;
+        self.mark_all();
+    }
+
+    // ยกขึ้นบนสุด (ถ้าย่ออยู่ก็คืนกลับมาด้วย)
+    fn bring_to_front(&mut self, slot: usize) {
+        let mut changed = core::mem::take(&mut self.desktop_focus); // หน้าต่างได้ focus แทน desktop
+        if let Some(win) = &mut self.windows[slot] {
+            if win.minimized {
+                win.minimized = false;
+                changed = true;
+            }
+        }
+        if self.top_of_order() != Some(slot) {
+            if let Some(i) = self.order.iter().position(|&s| s == slot) {
+                self.order.remove(i);
+                self.order.push(slot); // ย้ายไปท้ายสุด = บนสุด
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_all();
+        }
+    }
+
+    fn top_of_order(&self) -> Option<usize> {
+        self.order.last().copied()
+    }
+
+    // ย่อลง taskbar: ซ่อนไว้ แล้วย้ายไปล่างสุด หน้าต่างถัดไปจะได้ focus แทน (แบบเดียวกับ Windows)
+    fn minimize(&mut self, slot: usize) {
+        if let Some(win) = &mut self.windows[slot] {
+            win.minimized = true;
+        }
+        if let Some(i) = self.order.iter().position(|&s| s == slot) {
+            self.order.remove(i);
+            self.order.insert(0, slot);
+        }
+        self.drag = None;
+        self.mark_all();
+    }
+
+    // กรอบของการวางแต่ละแบบ (Normal ใช้ขนาดเดิมของหน้าต่าง จึงไม่มีในนี้)
+    fn placement_rect(&self, p: Placement) -> Rect {
+        let work = self.work();
+        match p {
+            Placement::Left => Rect::new(0, work.y, work.w / 2, work.h),
+            Placement::Right => Rect::new(work.w / 2, work.y, work.w - work.w / 2, work.h),
+            _ => work,
+        }
+    }
+
+    // เปลี่ยนการวาง: ขยายเต็มจอ, snap ครึ่งจอ, หรือคืนขนาดเดิม
+    fn place(&mut self, slot: usize, p: Placement) {
+        let target = self.placement_rect(p);
+        let Some(win) = &mut self.windows[slot] else { return };
+        if !win.kind.resizable() {
+            return; // แอปขนาดตายตัวขยายไม่ได้
+        }
+        if win.placement == Placement::Normal {
+            win.normal_rect = win.rect; // จำขนาดเดิมไว้คืนทีหลัง
+        }
+        let rect = if p == Placement::Normal { win.normal_rect } else { target };
+        win.placement = p;
+        win.minimized = false;
+        win.set_rect(rect);
+        self.mark_all();
+    }
+
+    fn toggle_maximize(&mut self, slot: usize) {
+        let Some(win) = &self.windows[slot] else { return };
+        let p = if win.placement == Placement::Maximized { Placement::Normal } else { Placement::Maximized };
+        self.place(slot, p);
+    }
+
+    fn activate(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::Open(kind) => self.open(kind),
+            MenuAction::NextWallpaper => self.set_wallpaper((self.wallpaper + 1) % wallpaper::WALLPAPERS.len()),
+        }
+    }
+
+    fn set_wallpaper(&mut self, index: usize) {
+        self.wallpaper = index;
+        wallpaper::save(index); // เขียน settings.cfg แล้วงาน disksync บันทึกลงดิสก์ให้
+        self.mark_all();
+    }
+
+    fn show_toast(&mut self, text: String) {
+        self.mark(shadowed(self.toast_rect()));
+        self.toast = Some((text, crate::pic::ticks() + 400));
+        self.mark(shadowed(self.toast_rect()));
+    }
+
+    // ---------- เมาส์ ----------
+
+    pub fn mouse(&mut self, event: &MouseEvent) {
+        self.pointer_x = (self.pointer_x + event.dx).clamp(0, self.width - 1);
+        self.pointer_y = (self.pointer_y - event.dy).clamp(0, self.height - 1); // dy บวก = ขึ้น
+
+        self.update_drag();
+        if (event.dx != 0 || event.dy != 0) && self.drag.is_none() {
+            self.pointer_over_program();
+        }
+
+        let left = event.buttons.left;
+        if left && !self.left_down {
+            self.click(); // เพิ่งกดลง (เมื่อกี้ยังไม่กด)
+        }
+        if !left && self.left_down {
+            self.release(); // เพิ่งปล่อย
+        }
+        self.left_down = left;
+        self.update_hot();
+
+        if event.wheel != 0 {
+            self.wheel(event.wheel);
+        }
+
+        let right = event.buttons.right;
+        if right && !self.right_down {
+            self.right_click();
+        }
+        self.right_down = right;
+    }
+
+    // ปุ่มที่เมาส์ชี้อยู่เปลี่ยนไหม เปลี่ยนก็วาดปุ่มเก่าและใหม่ (ไฮไลต์ตามเมาส์ แบบ Windows)
+    fn update_hot(&mut self) {
+        let hot = self.hot_at(self.pointer_x, self.pointer_y);
+        if hot != self.hot {
+            if let Some(r) = self.hot {
+                self.mark(self.hot_area(r));
+            }
+            if let Some(r) = hot {
+                self.mark(self.hot_area(r));
+            }
+            self.hot = hot;
+        }
+    }
+
+    fn hot_at(&self, x: i32, y: i32) -> Option<Rect> {
+        if self.drag.is_some() || self.switcher.is_some() {
+            return None;
+        }
+        if self.menu.is_some() {
+            // เมนูคลิกขวาเปิดอยู่: ไฮไลต์ได้แค่รายการในเมนู
+            return self.menu_targets().into_iter().map(|(r, _)| r).find(|r| r.contains(x, y));
+        }
+        if self.start_open && self.start_rect().contains(x, y) {
+            return self.start_targets().into_iter().map(|(r, _)| r).find(|r| r.contains(x, y));
+        }
+        if self.net_menu_open && self.net_menu_rect().contains(x, y) {
+            return self.net_menu_items().into_iter().find(|r| r.contains(x, y));
+        }
+        if self.on_bars(x, y) {
+            return self.taskbar_targets().into_iter().map(|(r, _)| r).find(|r| r.contains(x, y));
+        }
+        let Some(slot) = self.window_at(x, y) else {
+            // ไม่มีหน้าต่างตรงนี้ = ชี้พื้นหลัง: ไอคอนที่ชี้อยู่สว่างขึ้น
+            return self.icon_at(x, y).map(|i| self.icon_rect(i));
+        };
+        let win = self.windows[slot].as_ref()?; // ? = ถ้าเป็น None ก็คืน None ออกจากฟังก์ชันเลย
+        [Caption::Close, Caption::Maximize, Caption::Minimize].into_iter().map(|b| win.caption_button(b)).find(|r| r.contains(x, y))
+    }
+
+    fn update_drag(&mut self) {
+        let Some(drag) = self.drag else { return };
+        let (px, py) = (self.pointer_x, self.pointer_y);
+        let work = self.work();
+        let width = self.width;
+        let mut changed = NO_RECT;
+        let mut new_drag = None;
+        let mut snap = None;
+        match drag {
+            Drag::Move { slot, offset_x, offset_y, start_x, start_y } => {
+                let Some(win) = &mut self.windows[slot] else { return };
+                let old = win.area();
+                if win.placement != Placement::Normal {
+                    // ลากหน้าต่างที่ขยาย/snap อยู่: คืนขนาดเดิมก่อน (จุดที่จับอยู่ตามสัดส่วนเดิม)
+                    if (px - start_x).abs() + (py - start_y).abs() < 5 {
+                        return;
+                    }
+                    let normal = win.normal_rect;
+                    let offset_x = (offset_x * normal.w / win.rect.w.max(1)).clamp(10, (normal.w - 10).max(10));
+                    win.placement = Placement::Normal;
+                    win.set_rect(Rect::new(px - offset_x, (py - offset_y).max(work.y), normal.w, normal.h));
+                    new_drag = Some(Drag::Move { slot, offset_x, offset_y, start_x, start_y });
+                    changed = work; // ทั้งพื้นที่ทำงาน (หน้าต่างเต็มจอหดลง)
+                } else {
+                    // ไม่ให้ลากจนแถบชื่อหลุดจอ จะได้ลากกลับมาได้เสมอ
+                    let x = (px - offset_x).clamp(-(win.rect.w - 80), width - 80);
+                    let y = (py - offset_y).clamp(work.y, work.bottom() - TITLE_HEIGHT);
+                    if x != win.rect.x || y != win.rect.y {
+                        win.set_rect(Rect::new(x, y, win.rect.w, win.rect.h));
+                        changed = old.union(win.area());
+                    }
+                }
+                // ชนขอบจอ = เตรียม snap (ปล่อยเมาส์แล้วค่อยวาง)
+                if win.kind.resizable() {
+                    snap = if px <= 0 {
+                        Some(Placement::Left)
+                    } else if px >= width - 1 {
+                        Some(Placement::Right)
+                    } else if py <= 0 {
+                        Some(Placement::Maximized)
+                    } else {
+                        None
+                    };
+                }
+            }
+            Drag::Resize { slot, edges, start, start_x, start_y } => {
+                let Some(win) = &mut self.windows[slot] else { return };
+                let (dx, dy) = (px - start_x, py - start_y);
+                let mut r = start;
+                if edges & LEFT != 0 {
+                    r.x = (start.x + dx).min(start.right() - MIN_W);
+                    r.w = start.right() - r.x;
+                }
+                if edges & RIGHT != 0 {
+                    r.w = (start.w + dx).max(MIN_W);
+                }
+                if edges & TOP != 0 {
+                    r.y = (start.y + dy).clamp(work.y, start.bottom() - MIN_H);
+                    r.h = start.bottom() - r.y;
+                }
+                if edges & BOTTOM != 0 {
+                    r.h = (start.h + dy).max(MIN_H);
+                }
+                if r != win.rect {
+                    let old = win.area();
+                    win.placement = Placement::Normal;
+                    win.set_rect(r);
+                    changed = old.union(win.area());
+                }
+            }
+            Drag::Icon { index, offset_x, offset_y, start_x, start_y, ghost } => {
+                if ghost.is_empty() && (px - start_x).abs() + (py - start_y).abs() < 5 {
+                    return; // ขยับนิดเดียว ยังนับเป็นคลิก ไม่ใช่ลาก
+                }
+                let r = Rect::new(px - offset_x, py - offset_y, ICON_W - 4, ICON_H - 4);
+                if r != ghost {
+                    changed = icon_paint_area(ghost).union(icon_paint_area(r)).union(self.icon_area(index));
+                    new_drag = Some(Drag::Icon { index, offset_x, offset_y, start_x, start_y, ghost: r });
+                }
+            }
+            Drag::Select { slot } => {
+                let Some(win) = &mut self.windows[slot] else { return };
+                let c = win.content();
+                match &mut win.app {
+                    App::Editor(e) => e.drag_to(px - c.x, py - c.y),
+                    App::Terminal(t) => t.drag_to(px - c.x, py - c.y),
+                    App::Browser(b) => b.drag_to(px - c.x, py - c.y),
+                    App::Web(w) => w.drag_to(px - c.x, py - c.y),
+                    App::User(u) => u.mouse(usergfx::MOVE, px - c.x, py - c.y, 1),
+                    _ => {}
+                }
+                changed = c;
+            }
+            Drag::Band { start_x, start_y, rect } => {
+                let (x0, y0) = (start_x.min(px), start_y.min(py).max(work.y));
+                let r = Rect::new(x0, y0, (start_x - px).abs() + 1, (start_y.max(py) - y0 + 1).max(1));
+                if r != rect {
+                    // ไอคอนที่กรอบแตะ = ถูกเลือก (ทำแค่ตอนกรอบเปลี่ยน)
+                    let names: Vec<String> =
+                        (0..self.icons.len()).filter(|&i| !self.icon_rect(i).intersect(r).is_empty()).map(|i| self.icons[i].name.clone()).collect();
+                    self.set_chosen(names);
+                    changed = if rect.is_empty() { r } else { rect.union(r) };
+                    new_drag = Some(Drag::Band { start_x, start_y, rect: r });
+                }
+            }
+            Drag::Row { slot, row, start_x, start_y, ghost } => {
+                if ghost.is_empty() && (px - start_x).abs() + (py - start_y).abs() < 5 {
+                    return;
+                }
+                let r = Rect::new(px + 10, py + 8, ROW_GHOST_W, 24);
+                if r != ghost {
+                    changed = if ghost.is_empty() { r } else { ghost.union(r) };
+                    new_drag = Some(Drag::Row { slot, row, start_x, start_y, ghost: r });
+                }
+            }
+        }
+        if new_drag.is_some() {
+            self.drag = new_drag;
+        }
+        if self.drag_carries_files() {
+            // ถังขยะใน Dock สว่างขึ้นตอนลากของมาชี้ (วาดใหม่แค่ส่วนถัง + ป้าย)
+            let trash = self.target_rect(Target::Trash);
+            self.mark(self.hot_area(trash));
+        }
+        if snap != self.snap {
+            if let Some(p) = self.snap {
+                self.mark(self.placement_rect(p));
+            }
+            if let Some(p) = snap {
+                self.mark(self.placement_rect(p));
+            }
+            self.snap = snap;
+        }
+        self.mark(changed);
+    }
+
+    // กำลังลากไฟล์อยู่ (ไอคอนหรือแถวใน Files) และขยับพ้นระยะคลิกแล้ว
+    fn drag_carries_files(&self) -> bool {
+        match self.drag {
+            Some(Drag::Icon { ghost, .. }) | Some(Drag::Row { ghost, .. }) => !ghost.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn release(&mut self) {
+        let (px, py) = (self.pointer_x, self.pointer_y);
+        // ปล่อยปุ่มหลังกดบนหน้าเว็บของแอป Web = ส่ง "ปล่อยเมาส์" ไปให้ Edge
+        if let Some(Drag::Select { slot }) = self.drag {
+            if let Some(Some(win)) = self.windows.get_mut(slot) {
+                let c = win.content();
+                if let App::Web(w) = &mut win.app {
+                    w.release(px - c.x, py - c.y);
+                }
+                if let App::User(u) = &win.app {
+                    u.mouse(usergfx::UP, px - c.x, py - c.y, 1);
+                }
+            }
+        }
+        if self.drag_carries_files() {
+            self.mark(self.hot_area(self.target_rect(Target::Trash)));
+        }
+        match self.drag {
+            Some(Drag::Band { rect, .. }) => self.mark(rect),
+            Some(Drag::Icon { index, ghost, .. }) if !ghost.is_empty() && self.over_trash(px, py) => {
+                self.mark(icon_paint_area(ghost));
+                let names = self.icon_group(index);
+                self.trash_paths(&names);
+            }
+            Some(Drag::Row { slot, row, ghost, .. }) if !ghost.is_empty() && self.over_trash(px, py) => {
+                self.mark(ghost);
+                let paths = self.row_group(slot, row);
+                self.trash_paths(&paths);
+            }
+            Some(Drag::Icon { index, ghost, .. }) if !ghost.is_empty() => {
+                self.mark(icon_paint_area(ghost));
+                // ปล่อยบนหน้าต่าง Files = ย้ายเข้าโฟลเดอร์นั้น, บนพื้นหลัง = วางช่องใหม่/ใส่โฟลเดอร์
+                match self.files_drop_dir(px, py) {
+                    Some(Some(dir)) => {
+                        let names = self.icon_group(index);
+                        self.move_all_into(&names, &dir);
+                    }
+                    Some(None) => {}
+                    None => self.drop_icon(index, ghost),
+                }
+            }
+            Some(Drag::Row { slot, row, ghost, .. }) if !ghost.is_empty() => {
+                self.mark(ghost);
+                let paths = self.row_group(slot, row);
+                if let Some(path) = paths.first().cloned() {
+                    match self.files_drop_dir(px, py) {
+                        Some(Some(dir)) => self.move_all_into(&paths, &dir),
+                        Some(None) => {}
+                        None if !self.on_bars(px, py) => {
+                            // ปล่อยบน desktop: บนไอคอนโฟลเดอร์ = ใส่โฟลเดอร์นั้น, ที่ว่าง = ย้ายมาที่ราก (โผล่บน desktop ตรงนั้น)
+                            let folder = self.icon_at(px, py).and_then(|i| self.icons.get(i)).map(|i| i.name.clone()).filter(|n| FS.lock().is_dir(n));
+                            match folder {
+                                Some(f) => self.move_all_into(&paths, &f),
+                                None if paths.len() > 1 => self.move_all_into(&paths, ""),
+                                None => {
+                                    self.move_into(&path, "");
+                                    self.sync_icons();
+                                    let name = String::from(crate::fs::base_name(&path));
+                                    let (col, row) = self.cell_at(px, py);
+                                    if let Some(i) = self.find_icon(&name).filter(|_| !self.cell_taken(col, row)) {
+                                        self.icons[i].col = col;
+                                        self.icons[i].row = row;
+                                        self.save_icons();
+                                    }
+                                    self.mark(self.work());
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let (Some(Drag::Move { slot, .. }), Some(p)) = (self.drag, self.snap) {
+            self.place(slot, p);
+        }
+        if self.snap.take().is_some() {
+            self.mark_all();
+        }
+        self.drag = None;
+    }
+
+    fn click(&mut self) {
+        let (x, y) = (self.pointer_x, self.pointer_y);
+        if self.switcher.is_some() {
+            // คลิกระหว่าง Alt+Tab = เลือกตัวที่ไฮไลต์อยู่ (กันแผงค้างถ้าแป้นปล่อย Alt หายไป)
+            self.finish_switch();
+            return;
+        }
+
+        // เมนูคลิกขวาเปิดอยู่: คลิกรายการ = ทำคำสั่ง, คลิกที่อื่น = ปิดเมนูเฉย ๆ
+        if let Some(menu) = &self.menu {
+            let (ox, oy) = (menu.x, menu.y);
+            let inside = self.menu_rect().contains(x, y);
+            let cmd = self
+                .menu_targets()
+                .into_iter()
+                .find(|(r, _)| r.contains(x, y))
+                .and_then(|(_, i)| menu.items.get(i))
+                .filter(|it| it.enabled) // filter บน Option = เก็บไว้ถ้าเงื่อนไขจริง ไม่งั้นกลายเป็น None
+                .map(|it| it.cmd);
+            if inside && cmd.is_none() {
+                return; // คลิกเส้นคั่นหรือรายการที่กดไม่ได้
+            }
+            self.close_menu();
+            if let Some(cmd) = cmd {
+                self.run_menu(cmd, ox, oy);
+            }
+            return;
+        }
+
+        // กำลังเปลี่ยนชื่อไอคอน: คลิกในกล่องไม่ทำอะไร คลิกที่อื่น = ใช้ชื่อใหม่
+        if let Some((i, _)) = &self.renaming {
+            if self.rename_rect(*i).contains(x, y) {
+                return;
+            }
+            self.commit_rename();
+        }
+
+        // เมนู Start เปิดอยู่: คลิกรายการ = ทำตามนั้น, คลิกที่อื่น = ปิดเมนู
+        if self.start_open {
+            let item = self.start_targets().into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, t)| t);
+            let inside = self.start_rect().contains(x, y);
+            let on_start = self.target_rect(Target::Start).contains(x, y);
+            if inside && item.is_none() {
+                return; // คลิกที่ว่างในเมนู: ไม่ทำอะไร
+            }
+            self.start_open = false;
+            self.mark(shadowed(self.start_rect()));
+            self.mark(self.taskbar());
+            match item {
+                Some(StartTarget::App(i)) => self.activate(START_APPS[i].1),
+                Some(StartTarget::Restart) => outb(0x64, 0xFE), // สั่งรีเซ็ตเครื่องผ่านชิปคีย์บอร์ด
+                Some(StartTarget::ShutDown) => {
+                    outw(0x604, 0x2000); // พอร์ตปิดเครื่องของ QEMU (เครื่องจริงต้องใช้ ACPI ซึ่งยังไม่มี)
+                    self.show_toast(String::from("Shut down needs ACPI - not supported on this PC yet"));
+                }
+                None => {}
+            }
+            if inside || on_start {
+                return;
+            }
+        }
+
+        // เมนูไอคอนเน็ตเปิดอยู่: คลิกรายการ = ทำตามนั้น, ที่อื่น = ปิดเมนู
+        if self.net_menu_open {
+            let menu = self.net_menu_rect();
+            let items = self.net_menu_items();
+            self.net_menu_open = false;
+            self.mark(shadowed(menu).union(self.target_rect(Target::Net)));
+            if items[0].contains(x, y) {
+                net::set_enabled(!net::enabled());
+            } else if items[1].contains(x, y) {
+                self.open(AppKind::Network);
+            }
+            if menu.contains(x, y) || self.target_rect(Target::Net).contains(x, y) {
+                return;
+            }
+        }
+
+        if self.on_bars(x, y) {
+            self.click_taskbar(x, y);
+            return;
+        }
+
+        // ไล่จากหน้าต่างบนสุดลงล่าง หาบานแรกที่ถูกคลิก (รวมขอบนอกที่ใช้จับปรับขนาด)
+        for i in (0..self.order.len()).rev() {
+            let slot = self.order[i];
+            let Some(win) = &self.windows[slot] else { continue };
+            if win.minimized {
+                continue;
+            }
+            let edges = win.resize_edges(x, y);
+            if edges == 0 && !win.rect.contains(x, y) {
+                continue;
+            }
+            let caption = [Caption::Close, Caption::Maximize, Caption::Minimize]
+                .into_iter()
+                .find(|&b| win.caption_button(b).contains(x, y));
+            let on_title = win.title_bar().contains(x, y);
+            let rect = win.rect;
+            let offset = (x - rect.x, y - rect.y);
+            let content = win.content();
+            self.bring_to_front(slot);
+
+            if edges != 0 && (caption.is_none() || edges & (TOP | RIGHT) != TOP | RIGHT) {
+                self.drag = Some(Drag::Resize { slot, edges, start: rect, start_x: x, start_y: y });
+                return;
+            }
+            match caption {
+                Some(Caption::Close) => self.close(slot),
+                Some(Caption::Minimize) => self.minimize(slot),
+                Some(Caption::Maximize) => self.toggle_maximize(slot),
+                None if on_title => {
+                    let now = crate::pic::ticks();
+                    if matches!(self.last_title_click, Some((s, t)) if s == slot && now - t <= DOUBLE_CLICK_TICKS) {
+                        self.last_title_click = None;
+                        self.toggle_maximize(slot);
+                    } else {
+                        self.last_title_click = Some((slot, now));
+                        self.drag = Some(Drag::Move { slot, offset_x: offset.0, offset_y: offset.1, start_x: x, start_y: y });
+                    }
+                }
+                None if content.contains(x, y) => {
+                    // คลิกในแอปอื่น: ส่งตำแหน่ง (นับจากมุมแอป) ให้แอปที่รับคลิกได้
+                    let (cx, cy) = (x - content.x, y - content.y);
+                    let mut title_changed = false;
+                    let mut action = None;
+                    let mut select = false; // กดในข้อความ = เริ่มลากเลือก
+                    if let Some(Some(win)) = self.windows.get_mut(slot) {
+                        match &mut win.app {
+                            App::Editor(e) => {
+                                e.press(cx, cy);
+                                select = true;
+                            }
+                            App::Terminal(t) => {
+                                t.press(cx, cy);
+                                select = true;
+                            }
+                            App::Files(f) => {
+                                action = f.click(cx, cy, crate::pic::ticks());
+                                win.title = f.title();
+                                title_changed = true;
+                                // กดบนแถว (ไม่ได้เปิด) = อาจจะเริ่มลาก ต้องขยับเกิน 5 จุดก่อนถึงนับ
+                                if action.is_none() && !f.is_renaming() {
+                                    if let Some(row) = f.row_at(cx, cy) {
+                                        self.drag = Some(Drag::Row { slot, row, start_x: x, start_y: y, ghost: NO_RECT });
+                                    }
+                                }
+                            }
+                            App::Calculator(calc) => calc.click(cx, cy),
+                            App::Mines(m) => m.click(cx, cy),
+                            App::Calendar(cal) => cal.click(cx, cy),
+                            App::Clock(clock) => clock.click(cx, cy),
+                            App::Browser(b) => {
+                                select = b.click(cx, cy); // กดบนเนื้อหน้าเว็บ = เริ่มลากเลือกข้อความ
+                                win.title = browser_title(b);
+                                title_changed = true;
+                            }
+                            App::Network(n) => n.click(cx, cy, crate::pic::ticks()),
+                            App::Web(w) => select = w.click(cx, cy), // กดบนหน้าเว็บ = ส่งการลากต่อ
+                            App::User(u) => {
+                                u.mouse(usergfx::DOWN, cx, cy, 1);
+                                select = true; // ลากต่อ = MOVE กดค้าง, ปล่อย = UP (ใน release)
+                            }
+                            App::Viewer(v) => {
+                                v.click(cx, cy);
+                                win.title = v.title();
+                                title_changed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if select {
+                        self.drag = Some(Drag::Select { slot });
+                    }
+                    self.mark(content.union(Rect::new(content.x, content.y - TITLE_HEIGHT, content.w, TITLE_HEIGHT)));
+                    if title_changed {
+                        self.mark(self.taskbar());
+                    }
+                    self.files_action(action);
+                }
+                None => {}
+            }
+            return;
+        }
+
+        // ไม่โดนหน้าต่างไหนเลย = คลิกพื้นหลัง (ไอคอน)
+        self.click_desktop(x, y);
+    }
+
+    fn click_taskbar(&mut self, x: i32, y: i32) {
+        let Some(target) = self.taskbar_targets().into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, t)| t) else { return };
+        match target {
+            Target::Start => {
+                self.start_open = true;
+                self.mark(shadowed(self.start_rect()));
+                self.mark(self.taskbar());
+            }
+            Target::Dock(kind) => self.dock_click(kind),
+            Target::Language => {
+                crate::keyboard::toggle_thai();
+                self.mark(self.target_rect(Target::Language));
+            }
+            Target::Net => {
+                self.net_menu_open = true;
+                self.mark(shadowed(self.net_menu_rect()).union(self.target_rect(Target::Net)));
+            }
+            Target::Clock => self.open(AppKind::Calendar),
+            Target::Trash => self.open_trash(),
+        }
+    }
+
+    // เปิดถังขยะ: มีหน้าต่าง Files ที่ดูถังอยู่แล้ว = ยกขึ้นมา ไม่งั้นเปิดใหม่
+    fn open_trash(&mut self) {
+        let existing = self.windows_of(AppKind::Files).into_iter().find(|&s| {
+            matches!(&self.windows[s], Some(Window { app: App::Files(f), .. }) if f.dir == crate::fs::TRASH)
+        });
+        match existing {
+            Some(slot) => self.bring_to_front(slot),
+            None => self.open_files(crate::fs::TRASH),
+        }
+    }
+
+    // จุดนี้คือถังขยะใน Dock ไหม (ใช้ตอนลากของมาทิ้ง)
+    fn over_trash(&self, x: i32, y: i32) -> bool {
+        self.target_rect(Target::Trash).contains(x, y)
+    }
+
+    // ล้อเมาส์: เลื่อนหน้าต่างที่อยู่ใต้ลูกศร (ไม่ต้องคลิกให้มาอยู่บนสุดก่อน แบบ Windows สมัยใหม่)
+    // หมุนหนึ่งคลิก = 3 บรรทัด
+    fn wheel(&mut self, notches: i32) {
+        let Some(slot) = self.window_at(self.pointer_x, self.pointer_y) else { return };
+        let Some(win) = &mut self.windows[slot] else { return };
+        let lines = notches * 3;
+        let c = win.content();
+        let (wx, wy) = (self.pointer_x - c.x, self.pointer_y - c.y);
+        let moved = match &mut win.app {
+            App::Web(w) => {
+                w.wheel(wx, wy, lines);
+                false // ภาพใหม่จาก Edge จะมาเอง ไม่ต้องวาดตอนนี้
+            }
+            App::User(u) => {
+                push_wheel(u, wx, wy, lines);
+                false
+            }
+            App::Browser(b) => {
+                b.wheel(lines as isize);
+                true
+            }
+            App::Editor(e) => {
+                e.scroll(lines);
+                true
+            }
+            App::Files(f) => {
+                f.wheel(lines);
+                true
+            }
+            _ => false,
+        };
+        if moved {
+            let content = win.content();
+            self.mark(content);
+        }
+    }
+
+    // คลิกขวา: เปิดเมนูตามสิ่งที่ชี้ (พื้นหลัง, ไอคอน, แถบชื่อหน้าต่าง, ปุ่มบน taskbar)
+    // ในแอป Minesweeper = ปักธง
+    fn right_click(&mut self) {
+        let (x, y) = (self.pointer_x, self.pointer_y);
+        if self.switcher.is_some() || self.drag.is_some() {
+            return;
+        }
+        self.close_menu();
+        if self.start_open || self.net_menu_open {
+            self.start_open = false;
+            self.net_menu_open = false;
+            self.mark_all();
+            return;
+        }
+        if self.renaming.is_some() {
+            self.commit_rename();
+        }
+
+        // คลิกขวาบนหน้าต่างของโปรแกรมผู้ใช้: ส่งให้โปรแกรม (ปุ่ม 2) ไม่เปิดเมนูของ desktop
+        if let Some(slot) = self.window_at(x, y) {
+            if let Some(win) = &self.windows[slot] {
+                let c = win.content();
+                if let (App::User(u), true) = (&win.app, c.contains(x, y)) {
+                    u.mouse(usergfx::DOWN, x - c.x, y - c.y, 2);
+                    u.mouse(usergfx::UP, x - c.x, y - c.y, 2);
+                    return;
+                }
+            }
+        }
+        if self.on_bars(x, y) {
+            let target = self.taskbar_targets().into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, t)| t);
+            if target == Some(Target::Trash) {
+                let y = self.dock_rect().y - 4;
+                self.open_menu(x, y, vec![
+                    item("Open", "", MenuCmd::OpenTrash, true),
+                    separator(),
+                    item("Empty Trash", "", MenuCmd::EmptyTrash, true),
+                ]);
+                return;
+            }
+            if let Some(Target::Dock(kind)) = target {
+                // เมนูของแอปใน Dock: รายการหน้าต่างที่เปิดอยู่ + เปิดใหม่ + ปิดทั้งหมด
+                let mut items = vec![item(kind.name(), "", MenuCmd::Label, false), separator()];
+                let slots = self.windows_of(kind);
+                for &slot in slots.iter() {
+                    if let Some(w) = &self.windows[slot] {
+                        items.push(item(&fit_text(&w.title, MENU_W - 24), "", MenuCmd::Focus(slot), true));
+                    }
+                }
+                if !slots.is_empty() {
+                    items.push(separator());
+                }
+                items.push(item("New window", "", MenuCmd::NewWindow(kind), true));
+                if !slots.is_empty() {
+                    items.push(item("Quit", "", MenuCmd::Quit(kind), true));
+                }
+                let y = self.dock_rect().y - 4; // ลอยเหนือ Dock (ล้นจอล่าง เมนูจะพลิกขึ้นเอง)
+                self.open_menu(x, y, items);
+            }
+            return;
+        }
+
+        if let Some(slot) = self.window_at(x, y) {
+            let Some(win) = &self.windows[slot] else { return };
+            let on_title = win.title_bar().contains(x, y);
+            let content = win.content();
+            let (placement, resizable) = (win.placement, win.kind.resizable());
+            self.bring_to_front(slot);
+            if on_title {
+                // เมนูของหน้าต่าง (แบบคลิกขวาแถบชื่อใน Windows)
+                let items = vec![
+                    item("Restore", "", MenuCmd::Restore(slot), placement != Placement::Normal),
+                    item("Minimize", "", MenuCmd::Minimize(slot), true),
+                    item("Maximize", "", MenuCmd::Maximize(slot), resizable && placement != Placement::Maximized),
+                    separator(),
+                    item("Close", "Alt+F4", MenuCmd::Close(slot), true),
+                ];
+                self.open_menu(x, y, items);
+            } else if content.contains(x, y) {
+                let mut files_menu = None;
+                match self.windows.get_mut(slot) {
+                    Some(Some(Window { app: App::Mines(m), .. })) => m.right_click(x - content.x, y - content.y),
+                    Some(Some(Window { app: App::Files(f), .. })) => files_menu = f.right_click(x - content.x, y - content.y),
+                    _ => {}
+                }
+                self.mark(content);
+                // เมนูของแอป Files: บนแถว = ทำกับแถวนั้น, ที่ว่าง = สร้างใหม่
+                let in_trash = matches!(self.windows.get(slot), Some(Some(Window { app: App::Files(f), .. })) if f.in_trash());
+                let can_paste = self.clipboard.is_some() && !in_trash;
+                match files_menu {
+                    Some(Some(_)) if in_trash => self.open_menu(x, y, vec![
+                        item("Restore", "", MenuCmd::FilesRestore(slot), true),
+                        item("Delete forever", "Del", MenuCmd::FilesDelete(slot), true),
+                        separator(),
+                        item("Properties", "", MenuCmd::FilesProperties(slot), true),
+                    ]),
+                    Some(Some(_)) => self.open_menu(x, y, vec![
+                        item("Open", "Enter", MenuCmd::FilesOpen(slot), true),
+                        separator(),
+                        item("Copy", "", MenuCmd::FilesCopy(slot), true),
+                        item("Cut", "", MenuCmd::FilesCut(slot), true),
+                        item("Rename", "", MenuCmd::FilesRename(slot), true),
+                        item("Move to Trash", "Del", MenuCmd::FilesDelete(slot), true),
+                        separator(),
+                        item("Properties", "", MenuCmd::FilesProperties(slot), true),
+                    ]),
+                    Some(None) if in_trash => self.open_menu(x, y, vec![item("Empty Trash", "", MenuCmd::FilesEmptyTrash(slot), true)]),
+                    Some(None) => self.open_menu(x, y, vec![
+                        item("New folder", "", MenuCmd::FilesNewFolder(slot), true),
+                        item("New text file", "", MenuCmd::FilesNewFile(slot), true),
+                        separator(),
+                        item("Paste", "", MenuCmd::FilesPaste(slot), can_paste),
+                    ]),
+                    None => {}
+                }
+            }
+            return;
+        }
+
+        // พื้นหลัง: บนไอคอน = เมนูของไอคอน, ที่ว่าง = เมนูของ desktop
+        self.focus_desktop();
+        let hit = self.icon_at(x, y);
+        self.select_icon(hit);
+        let hit_dir = hit.and_then(|i| self.icons.get(i)).map_or(false, |icon| FS.lock().is_dir(&icon.name));
+        let items = match hit {
+            Some(i) => vec![
+                item("Open", "Enter", MenuCmd::Open(i), true),
+                item("Open in Browser", "", MenuCmd::OpenInBrowser(i), !hit_dir),
+                separator(),
+                item("Copy", "", MenuCmd::Copy(i), true),
+                item("Cut", "", MenuCmd::Cut(i), true),
+                item("Rename", "", MenuCmd::Rename(i), true),
+                item("Move to Trash", "Del", MenuCmd::Delete(i), true),
+                separator(),
+                item("Properties", "", MenuCmd::Properties(i), true),
+            ],
+            None => vec![
+                item("Refresh", "", MenuCmd::Refresh, true),
+                item("Sort by name", "", MenuCmd::SortByName, true),
+                separator(),
+                item("New folder", "", MenuCmd::NewFolder, true),
+                item("New text file", "", MenuCmd::NewTextFile, true),
+                item("Paste", "", MenuCmd::Paste, self.clipboard.is_some()),
+                separator(),
+                item("Open Terminal", "", MenuCmd::OpenTerminal, true),
+                item("Open Trash", "", MenuCmd::OpenTrash, true),
+                item("Next wallpaper", "", MenuCmd::NextWallpaper, true),
+                separator(),
+                item("About My Rust OS", "", MenuCmd::About, true),
+            ],
+        };
+        self.open_menu(x, y, items);
+    }
+
+    // ---------- แป้นพิมพ์ ----------
+
+    pub fn key(&mut self, key: Key) {
+        // เมนูคลิกขวาเปิดอยู่: แป้นอะไรก็ปิดเมนู (Esc ปิดแล้วจบ)
+        if self.menu.is_some() && !matches!(key, Key::LanguageChanged) {
+            self.close_menu();
+            if matches!(key, Key::Escape) {
+                return;
+            }
+        }
+        // กำลังพิมพ์ชื่อไอคอนใหม่: แป้นมาที่กล่องชื่อก่อน
+        if self.renaming.is_some() && !matches!(key, Key::LanguageChanged) && self.rename_key(key) {
+            return;
+        }
+
+        // แป้นของตัวจัดการหน้าต่างเอง (ไม่ส่งให้แอป)
+        match key {
+            Key::LanguageChanged => {
+                self.mark(self.target_rect(Target::Language)); // วาดป้ายภาษาใหม่ แอปไม่ต้องรู้
+                return;
+            }
+            Key::Super => {
+                self.start_open = !self.start_open;
+                self.net_menu_open = false;
+                self.mark_all();
+                return;
+            }
+            Key::SuperArrow(dir) => {
+                if let Some(slot) = self.active_window() {
+                    let placement = self.windows[slot].as_ref().map(|w| w.placement);
+                    match dir {
+                        b'L' => self.place(slot, Placement::Left),
+                        b'R' => self.place(slot, Placement::Right),
+                        b'U' => self.place(slot, Placement::Maximized),
+                        _ if placement != Some(Placement::Normal) => self.place(slot, Placement::Normal),
+                        _ => self.minimize(slot),
+                    }
+                }
+                return;
+            }
+            Key::AltTab(back) => {
+                self.alt_tab(back);
+                return;
+            }
+            Key::AltReleased => {
+                self.finish_switch();
+                return;
+            }
+            Key::Escape if self.switcher.is_some() => {
+                self.switcher = None; // Esc = ยกเลิกการสลับ
+                self.mark_all();
+                return;
+            }
+            _ if self.switcher.is_some() => self.finish_switch(), // แป้นอื่นระหว่างสลับ = เลือกแล้วส่งแป้นต่อ
+            Key::AltF4 => {
+                if let Some(slot) = self.active_window() {
+                    self.close(slot);
+                }
+                return;
+            }
+            Key::Escape if self.start_open || self.net_menu_open => {
+                self.start_open = false;
+                self.net_menu_open = false;
+                self.mark_all();
+                return;
+            }
+            _ => {}
+        }
+
+        if self.desktop_focus {
+            // desktop รับแป้นเอง: Enter = เปิดไอคอนที่เลือก, Delete = ลบไฟล์
+            if let Some(i) = self.selected_icon {
+                match key {
+                    Key::Char('\n') => self.open_icon(i),
+                    Key::Delete => self.delete_icon(i),
+                    _ => {}
+                }
+            } else if key == Key::Delete && !self.chosen_icons.is_empty() {
+                let names = self.chosen_icons.clone();
+                self.trash_paths(&names);
+                self.chosen_icons.clear();
+            }
+            if key == Key::Ctrl('a') {
+                // เลือกไอคอนทั้งหมด
+                let names = self.icons.iter().map(|icon| icon.name.clone()).collect();
+                self.set_chosen(names);
+            }
+            return;
+        }
+
+        let Some(slot) = self.focused() else { return };
+        let mut close = false; // แอปขอปิดหน้าต่าง
+        let mut files_changed = false; // ไฟล์เปลี่ยน แอป Files ต้องวาดใหม่
+        let mut request = None; // terminal ขอให้เปิดแอปอื่น
+        let mut area = NO_RECT;
+        let mut title_changed = false;
+        let mut action = None;
+        let mut files_command: Option<MenuCmd> = None;
+        if let Some(win) = &mut self.windows[slot] {
+            area = win.area();
+            // match กับ &mut = ยืมของข้างใน enum มาแก้ไข
+            match &mut win.app {
+                App::Terminal(t) => {
+                    t.key(key);
+                    close = t.wants_close;
+                    files_changed = core::mem::take(&mut t.files_changed); // อ่านแล้วตั้งกลับเป็น false
+                    request = t.request.take(); // take = เอาค่าออกจาก Option ทิ้ง None ไว้แทน
+                }
+                App::Editor(e) => {
+                    e.key(key);
+                    close = e.wants_close;
+                    files_changed = core::mem::take(&mut e.saved);
+                }
+                App::Snake(s) => s.key(key),
+                App::Calculator(c) => c.key(key),
+                App::Mines(m) => m.key(key),
+                App::Calendar(cal) => cal.key(key),
+                App::Clock(clock) => clock.key(key),
+                App::Viewer(v) => {
+                    v.key(key);
+                    let title = v.title();
+                    if title != win.title {
+                        win.title = title;
+                        title_changed = true;
+                    }
+                }
+                App::Web(w) => w.key(key),
+                App::User(u) => u.key(key),
+                App::Browser(b) => {
+                    b.key(key);
+                    let title = browser_title(b);
+                    if title != win.title {
+                        win.title = title;
+                        title_changed = true;
+                    }
+                }
+                App::Network(n) => {
+                    if let Key::Char(c) = key {
+                        n.key(c);
+                    }
+                }
+                App::Files(f) => {
+                    // Ctrl+C / Ctrl+X / Ctrl+V = คัดลอก / ตัด / วาง (แบบ Windows/Mac) ยกเว้นตอนพิมพ์ชื่อใหม่
+                    match key {
+                        Key::Ctrl(c @ ('c' | 'x' | 'v')) if !f.is_renaming() => {
+                            files_command = Some(match c {
+                                'c' => MenuCmd::FilesCopy(slot),
+                                'x' => MenuCmd::FilesCut(slot),
+                                _ => MenuCmd::FilesPaste(slot),
+                            });
+                        }
+                        _ => action = f.key(key),
+                    }
+                    win.title = f.title();
+                    title_changed = true;
+                }
+                App::About | App::Monitor(_) => {}
+            }
+        }
+        if let Some(cmd) = files_command {
+            self.run_menu(cmd, 0, 0);
+        }
+        if close {
+            self.close(slot);
+        } else if files_changed {
+            self.mark(self.work());
+        } else {
+            self.mark(area);
+        }
+        if title_changed {
+            self.mark(self.taskbar());
+        }
+        match request {
+            Some(Request::Edit(name)) => self.open_editor(&name),
+            Some(Request::View(path)) => self.open_path(&path),
+            Some(Request::Snake) => self.open(AppKind::Snake),
+            Some(Request::Calculator) => self.open(AppKind::Calculator),
+            Some(Request::Monitor) => self.open(AppKind::Monitor),
+            Some(Request::Mines) => self.open(AppKind::Mines),
+            Some(Request::Calendar) => self.open(AppKind::Calendar),
+            Some(Request::Clock) => self.open(AppKind::Clock),
+            Some(Request::Wallpaper(index)) => self.set_wallpaper(index),
+            Some(Request::Browser(address)) => self.open_browser(address),
+            Some(Request::Web(address)) => self.open_web(address),
+            Some(Request::Network) => self.open(AppKind::Network),
+            Some(Request::Files(dir)) => self.open_files(&dir),
+            None => {}
+        }
+        self.files_action(action);
+    }
+
+    // Alt+Tab: กดครั้งแรกเปิดแผงรายการหน้าต่าง (เรียงตามที่ใช้ล่าสุด) กด Tab ซ้ำเลื่อนไปตัวถัดไป ปล่อย Alt = เลือก
+    fn alt_tab(&mut self, back: bool) {
+        if self.switcher.is_none() {
+            let list: Vec<usize> = self.order.iter().rev().copied().collect();
+            if list.is_empty() {
+                return;
+            }
+            self.start_open = false;
+            self.net_menu_open = false;
+            self.mark_all();
+            self.switcher = Some((list, 0));
+        }
+        if let Some((list, i)) = &mut self.switcher {
+            let n = list.len();
+            *i = if back { (*i + n - 1) % n } else { (*i + 1) % n };
+        }
+        self.mark(shadowed(self.switcher_rect()));
+    }
+
+    fn finish_switch(&mut self) {
+        let Some((list, i)) = self.switcher.take() else { return };
+        self.mark_all();
+        let slot = list[i];
+        if matches!(self.windows.get(slot), Some(Some(_))) {
+            self.bring_to_front(slot);
+        }
+    }
+
+    // ---------- แอปที่ขยับเองตามเวลา ----------
+
+    pub fn animate(&mut self, now: u64) {
+        let focused = self.active_window();
+        let mut changed = NO_RECT;
+        let mut title_changed = false;
+        // iter_mut = ไล่ดูทุกตัวแบบแก้ไขได้ (ช่องที่เป็น None คือหน้าต่างที่ปิดไปแล้ว ข้ามไป)
+        for (slot, win) in self.windows.iter_mut().enumerate() {
+            let Some(win) = win else { continue };
+            let moved = match &mut win.app {
+                App::Snake(game) => game.update(now, focused == Some(slot)),
+                App::Calculator(calc) => calc.update(now),
+                App::Monitor(m) => m.update(now),
+                App::Network(n) => n.update(now),
+                App::Mines(m) => m.update(now),
+                App::Clock(clock) => clock.update(now),
+                App::Viewer(v) => v.update(now),
+                App::Web(w) => {
+                    let changed = w.update(now);
+                    if changed && w.title() != win.title {
+                        win.title = w.title();
+                        title_changed = true;
+                    }
+                    changed
+                }
+                App::Browser(b) => {
+                    let changed = b.update(now);
+                    if changed {
+                        // ชื่อหน้าต่าง = ชื่อหน้าเว็บ (title bar และปุ่มบน taskbar วาดใหม่ด้วย)
+                        let title = browser_title(b);
+                        if title != win.title {
+                            win.title = title;
+                            title_changed = true;
+                        }
+                    }
+                    changed
+                }
+                _ => false,
+            };
+            if moved && !win.minimized {
+                changed = changed.union(win.area());
+            }
+        }
+        self.mark(changed);
+        if title_changed {
+            self.mark(self.taskbar());
+        }
+    }
+
+    // ---------- นาฬิกาและงานเป็นระยะ (10 ครั้งต่อวินาที) ----------
+
+    pub fn tick(&mut self) {
+        crate::sound::tick(crate::pic::ticks()); // ถึงเวลาปิดเสียง beep แล้วหรือยัง
+        self.sync_program_windows();
+        // งานเบื้องหลังที่จบแล้ว: terminal ที่สั่งงานแจ้งผล, คืน stack ของงานที่จบ
+        let mut changed = NO_RECT;
+        for win in self.windows.iter_mut().flatten() {
+            // flatten บน iterator ของ Option = ข้ามช่องที่เป็น None
+            if let App::Terminal(t) = &mut win.app {
+                if t.poll_jobs() && !win.minimized {
+                    changed = changed.union(win.content());
+                }
+            }
+        }
+        self.mark(changed);
+        crate::tasks::reap();
+
+        // ไฟล์เปลี่ยน (สร้าง/ลบ/เปลี่ยนชื่อ จาก terminal, editor, wget ...) = จัดไอคอนบน desktop ใหม่
+        if FS.lock().version() != self.fs_version {
+            self.close_menu(); // เลขไอคอนในเมนูอาจไม่ตรงแล้ว
+            self.sync_icons();
+        }
+
+        // เน็ต: สถานะเปลี่ยน = วาดไอคอนใหม่, มีข่าว = แสดงแจ้งเตือน 4 วินาที
+        let status = net::status();
+        if status != self.net_status {
+            self.net_status = status;
+            self.mark(self.target_rect(Target::Net));
+            if self.net_menu_open {
+                self.mark(shadowed(self.net_menu_rect()));
+            }
+        }
+        let ticks = crate::pic::ticks();
+        if let Some(text) = net::take_events().pop() {
+            // pop = เอาตัวท้าย (ข่าวล่าสุด) ข่าวเก่ากว่าที่ค้างไม่ต้องโชว์
+            self.show_toast(text);
+        } else if matches!(self.toast, Some((_, until)) if ticks >= until) {
+            self.mark(shadowed(self.toast_rect()));
+            self.toast = None;
+        }
+
+        // นาฬิกาบน taskbar แสดงแค่ชั่วโมง:นาที วาดใหม่เมื่อนาทีเปลี่ยนเท่านั้น
+        // อ่านชิป RTC วินาทีละครั้งพอ (อ่านแต่ละครั้งต้องเคาะ I/O port หลายสิบครั้ง ช้า)
+        static CLOCK_CHECKED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        let second = ticks / crate::pic::TIMER_HZ;
+        let due = CLOCK_CHECKED.swap(second, core::sync::atomic::Ordering::Relaxed) != second;
+        let now = if due { rtc::now() } else { self.clock.unwrap_or_else(rtc::now) };
+        let shown = self.clock.map(|c| (c.minute, c.hour, c.day));
+        if shown != Some((now.minute, now.hour, now.day)) {
+            self.mark(self.target_rect(Target::Clock));
+        }
+        self.clock = Some(now);
+    }
+
+    // ---------- วาด ----------
+
+    // วาดส่วนที่เปลี่ยน แล้ววาดลูกศรเมาส์ทับบนจอจริง
+    pub fn present(&mut self, screen: &Screen) {
+        let cursor = self.cursor_shape();
+        let (bitmap, w, h, hot_x, hot_y) = cursor_bitmap(cursor);
+        let pointer = Rect::new(self.pointer_x - hot_x, self.pointer_y - hot_y, w, h);
+        let pointer_moved = self.drawn_pointer != Some((pointer, cursor));
+        if self.dirty.is_empty() && !pointer_moved {
+            return; // ไม่มีอะไรเปลี่ยน ไม่ต้องวาด
+        }
+        if !self.dirty.is_empty() {
+            let dirty = self.dirty;
+            self.dirty = NO_RECT;
+            screen.render(dirty, |canvas| self.draw(canvas));
+        }
+        // ลบลูกศรตัวเก่า (ก๊อปฉากเดิมจาก back buffer กลับมา) แล้ววาดตัวใหม่
+        if let Some((old, _)) = self.drawn_pointer {
+            if pointer_moved {
+                screen.restore(old);
+            }
+        }
+        screen.front().draw_bitmap(pointer.x, pointer.y, bitmap, BLACK, WHITE);
+        self.drawn_pointer = Some((pointer, cursor));
+    }
+
+    // รูปลูกศรตามสิ่งที่ชี้: ขอบหน้าต่าง = ลูกศรสองหัวบอกทิศที่ปรับได้
+    fn cursor_shape(&self) -> Cursor {
+        let edges = match self.drag {
+            Some(Drag::Resize { edges, .. }) => edges,
+            Some(Drag::Move { .. }) | Some(Drag::Icon { .. }) | Some(Drag::Row { .. }) | Some(Drag::Band { .. }) | Some(Drag::Select { .. }) => 0,
+            None if self.start_open || self.net_menu_open || self.menu.is_some() || self.taskbar().contains(self.pointer_x, self.pointer_y) => 0,
+            None => {
+                let (x, y) = (self.pointer_x, self.pointer_y);
+                // หน้าต่างบนสุดที่ตำแหน่งนี้อยู่ในกรอบ (รวมขอบนอก)
+                let hit = self.order.iter().rev().find_map(|&s| {
+                    let w = self.windows[s].as_ref()?;
+                    if w.minimized {
+                        return None;
+                    }
+                    let e = w.resize_edges(x, y);
+                    if e != 0 || w.rect.contains(x, y) { Some(e) } else { None }
+                });
+                hit.unwrap_or(0)
+            }
+        };
+        match edges {
+            0 => Cursor::Arrow,
+            e if e == LEFT | TOP || e == RIGHT | BOTTOM => Cursor::DiagonalDown,
+            e if e == RIGHT | TOP || e == LEFT | BOTTOM => Cursor::DiagonalUp,
+            e if e & (LEFT | RIGHT) != 0 => Cursor::Horizontal,
+            _ => Cursor::Vertical,
+        }
+    }
+
+    fn draw(&self, c: &mut Canvas) {
+        wallpaper::draw(c, self.wallpaper, self.width, self.height);
+        self.draw_icons(c);
+
+        let focused = self.active_window();
+        for &slot in self.order.iter() {
+            if let Some(win) = &self.windows[slot] {
+                if !win.minimized {
+                    draw_window(c, win, focused == Some(slot), self.hot, self.width, self.height);
+                }
+            }
+        }
+        // กรอบตัวอย่างตอนลากไปชนขอบจอ (ปล่อยแล้วหน้าต่างจะไปอยู่ตรงนี้)
+        if let Some(p) = self.snap {
+            let r = self.placement_rect(p);
+            let r = Rect::new(r.x + 6, r.y + 6, r.w - 12, r.h - 12);
+            c.blend_rect(r, Rgb(200, 220, 255), 90);
+            c.stroke_rect(r, Rgb(220, 232, 255));
+        }
+        self.draw_taskbar(c);
+        if self.start_open {
+            self.draw_start(c);
+        }
+        if self.net_menu_open {
+            self.draw_net_menu(c);
+        }
+        if let Some((text, _)) = &self.toast {
+            let r = self.toast_rect();
+            draw_panel(c, r);
+            c.fill_rect(Rect::new(r.x + 1, r.y + 1, 4, r.h - 2), net_color(self.net_status));
+            c.draw_text(r.x + 18, r.y + 12, "Notification", TASKBAR_DIM);
+            c.draw_text(r.x + 18, r.y + 34, text, TASKBAR_TEXT);
+        }
+        if self.switcher.is_some() {
+            self.draw_switcher(c);
+        }
+        // ไอคอนที่กำลังลาก วาดทับทุกอย่างตามเมาส์
+        if let Some(Drag::Icon { index, ghost, .. }) = self.drag {
+            if let Some(icon) = self.icons.get(index).filter(|_| !ghost.is_empty()) {
+                draw_desktop_icon(c, ghost, &icon.name, true, false, None);
+            }
+        }
+        // กรอบเลือกไอคอน: ฟ้าโปร่ง + ขอบ
+        if let Some(Drag::Band { rect, .. }) = self.drag {
+            if !rect.is_empty() {
+                c.blend_rect(rect, ACCENT, 50);
+                c.stroke_rect(rect, Rgb(120, 180, 240));
+            }
+        }
+        // แถวจากแอป Files ที่กำลังลาก: ป้ายไอคอน + ชื่อ
+        if let Some(Drag::Row { slot, row, ghost, .. }) = self.drag {
+            if let (false, Some(Some(Window { app: App::Files(f), .. }))) = (ghost.is_empty(), self.windows.get(slot)) {
+                if let Some(e) = f.entry(row) {
+                    c.blend_rect(ghost, Rgb(0, 120, 212), 200);
+                    if e.is_dir {
+                        files::draw_folder(c, ghost.x + 6, ghost.y + 6, 16, false);
+                    } else {
+                        c.fill_rect(Rect::new(ghost.x + 8, ghost.y + 4, 12, 16), WHITE);
+                    }
+                    let n = if f.is_chosen(row) { f.chosen_paths().len() } else { 1 };
+                    let label = if n > 1 { files::items_text(n) } else { e.name.clone() };
+                    c.draw_text(ghost.x + 28, ghost.y + 4, &fit_text(&label, ghost.w - 34), WHITE);
+                }
+            }
+        }
+        if self.menu.is_some() {
+            self.draw_menu(c);
+        }
+    }
+
+    // แถวที่ลากในแอป Files: ถ้าอยู่ในกลุ่มที่เลือก = ทั้งกลุ่ม
+    fn row_group(&self, slot: usize, row: usize) -> Vec<String> {
+        match self.windows.get(slot) {
+            Some(Some(Window { app: App::Files(f), .. })) if f.is_chosen(row) => f.chosen_paths(),
+            Some(Some(Window { app: App::Files(f), .. })) => f.path_at(row).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    // ปล่อยของที่ลากที่จุดนี้: None = ไม่ได้อยู่บนหน้าต่าง, Some(None) = บนหน้าต่างอื่น/ที่วางไม่ได้,
+    // Some(Some(dir)) = บนแอป Files ได้โฟลเดอร์ที่จะรับ
+    fn files_drop_dir(&self, x: i32, y: i32) -> Option<Option<String>> {
+        let slot = self.window_at(x, y)?;
+        let win = self.windows[slot].as_ref()?;
+        let c = win.content();
+        match &win.app {
+            App::Files(f) if c.contains(x, y) => Some(f.drop_dir_at(x - c.x, y - c.y)),
+            _ => Some(None),
+        }
+    }
+
+    // ---------- แถบเมนูด้านบน + Dock ----------
+
+    // ทุกอย่างที่คลิกได้บนแถบเมนูและใน Dock พร้อมกรอบ ใช้ทั้งตอนวาด ตอนชี้ และตอนคลิก (คำนวณที่เดียว ไม่มีทางไม่ตรงกัน)
+    fn taskbar_targets(&self) -> Vec<(Rect, Target)> {
+        let (y, h) = (2, BAR_H - 4);
+        let mut out = Vec::new();
+        out.push((Rect::new(6, y, 34, h), Target::Start)); // ชิดซ้ายบน
+        // ขวาบน: ภาษา, เน็ต, วันเวลา
+        let clock = Rect::new(self.width - 6 - 144, y, 144, h);
+        let net = Rect::new(clock.x - 4 - 30, y, 30, h);
+        let lang = Rect::new(net.x - 4 - 44, y, 44, h);
+        out.push((lang, Target::Language));
+        out.push((net, Target::Net));
+        out.push((clock, Target::Clock));
+        // Dock: แต่ละไอคอนกินทั้งความสูงของ Dock (ไอคอนที่ชี้อยู่ยกขึ้นได้โดยไม่หลุดกรอบ)
+        let dock = self.dock_rect();
+        let items = self.dock_items();
+        for (i, kind) in items.iter().enumerate() {
+            out.push((Rect::new(dock.x + DOCK_PAD + i as i32 * DOCK_STEP, dock.y, DOCK_ICON, DOCK_H), Target::Dock(*kind)));
+        }
+        let trash_x = dock.x + DOCK_PAD + items.len() as i32 * DOCK_STEP + DOCK_SEP;
+        out.push((Rect::new(trash_x, dock.y, DOCK_ICON, DOCK_H), Target::Trash));
+        out
+    }
+
+    fn target_rect(&self, t: Target) -> Rect {
+        self.taskbar_targets().into_iter().find(|(_, x)| *x == t).map(|(r, _)| r).unwrap_or(NO_RECT)
+    }
+
+    // พื้นที่ที่ต้องวาดใหม่เมื่อไฮไลต์เปลี่ยน: ไอคอนใน Dock มีป้ายชื่อลอยอยู่ข้างบน ต้องรวมไปด้วย
+    fn hot_area(&self, r: Rect) -> Rect {
+        if r.y >= self.dock_rect().y {
+            Rect::new(r.x - 90, r.y - 34, r.w + 180, r.h + 34)
+        } else {
+            r
+        }
+    }
+
+    // หน้าต่างของแอปนี้ เรียงจากบนสุดลงล่าง
+    fn windows_of(&self, kind: AppKind) -> Vec<usize> {
+        self.order.iter().rev().copied().filter(|&s| matches!(&self.windows[s], Some(w) if w.kind == kind)).collect()
+    }
+
+    // คลิกไอคอนใน Dock: ยังไม่เปิด = เปิด, เปิดอยู่ = ยกขึ้นมา (ย่ออยู่ก็คืน), ใช้อยู่แล้ว = ย่อลง
+    fn dock_click(&mut self, kind: AppKind) {
+        let slots = self.windows_of(kind);
+        let Some(&top) = slots.first() else {
+            self.open(kind);
+            return;
+        };
+        if self.active_window() == Some(top) {
+            self.minimize(top);
+        } else {
+            // map_or(ค่าเมื่อ None, ฟังก์ชัน) = ดูค่าใน Option ถ้าไม่มีใช้ค่าแรก
+            let visible = slots.iter().copied().find(|&s| !self.windows[s].as_ref().map_or(true, |w| w.minimized));
+            self.bring_to_front(visible.unwrap_or(top));
+        }
+    }
+
+    fn draw_taskbar(&self, c: &mut Canvas) {
+        let bar = self.taskbar();
+        let targets = self.taskbar_targets();
+        if !bar.intersect(c.clip()).is_empty() {
+            // แถบเมนู: กระจกฝ้าเข้มบาง ๆ
+            c.blend_rect(bar, TASKBAR, 215);
+            c.blend_rect(Rect::new(0, bar.bottom() - 1, self.width, 1), WHITE, 24);
+            // ชื่อแอปที่ใช้อยู่ ตัวหนา (วาดซ้ำเลื่อน 1 พิกเซล) ต่อจากโลโก้ แบบ Mac
+            let name = self.active_window().and_then(|s| self.windows[s].as_ref()).map(|w| w.kind.name()).unwrap_or("Desktop");
+            c.draw_text(52, 6, name, TASKBAR_TEXT);
+            c.draw_text(53, 6, name, TASKBAR_TEXT);
+            for &(r, target) in targets.iter() {
+                let hover = self.hot == Some(r);
+                match target {
+                    Target::Start => {
+                        if hover || self.start_open {
+                            c.blend_rect(r, HOVER_DARK, 34);
+                        }
+                        // โลโก้ของเราเอง: วงกลมส้ม + R
+                        c.fill_circle(r.x + r.w / 2, r.y + r.h / 2, 10, Rgb(222, 99, 52));
+                        c.draw_char(r.x + r.w / 2 - 4, r.y + r.h / 2 - 8, b'R', WHITE, None);
+                    }
+                    Target::Language => {
+                        if hover {
+                            c.blend_rect(r, HOVER_DARK, 24);
+                        }
+                        let label = if crate::keyboard::thai_mode() { "ไทย" } else { "ENG" };
+                        c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 4, label, TASKBAR_TEXT);
+                    }
+                    Target::Net => {
+                        if hover || self.net_menu_open {
+                            c.blend_rect(r, HOVER_DARK, 24);
+                        }
+                        self.draw_net_icon(c, r);
+                    }
+                    Target::Clock => {
+                        if hover {
+                            c.blend_rect(r, HOVER_DARK, 24);
+                        }
+                        if let Some(t) = self.clock {
+                            // แบบ Mac: "Mon 21 Dec 14:05" บรรทัดเดียว
+                            let mut text: StrBuf<24> = StrBuf::new();
+                            let month = MONTHS[(t.month as usize).clamp(1, 12) - 1];
+                            let _ = write!(text, "{} {} {} {:02}:{:02}", t.weekday_name(), t.day, month, t.hour, t.minute);
+                            c.draw_text(r.right() - 8 - text_width(text.as_str()), r.y + 4, text.as_str(), TASKBAR_TEXT);
+                        }
+                    }
+                    Target::Dock(_) | Target::Trash => {}
+                }
+            }
+        }
+
+        // Dock: แผงกระจกมุมมนลอยเหนือขอบล่าง
+        let dock = self.dock_rect();
+        let hot_dock = self.hot.filter(|r| r.y >= dock.y);
+        let tooltip = hot_dock.map(|r| self.hot_area(r)).unwrap_or(NO_RECT);
+        if dock.union(tooltip).intersect(c.clip()).is_empty() {
+            return;
+        }
+        blend_round(c, dock, Rgb(60, 62, 72), 150);
+        blend_round(c, Rect::new(dock.x, dock.y, dock.w, 1), WHITE, 40);
+        for &(r, target) in targets.iter() {
+            let Target::Dock(kind) = target else { continue };
+            let lifted = self.hot == Some(r);
+            // ไอคอนที่เมาส์ชี้อยู่ยกขึ้น 6 พิกเซล + ป้ายชื่อลอยข้างบน
+            let y = dock.y + DOCK_PAD - if lifted { 6 } else { 0 };
+            draw_icon(c, r.x, y, DOCK_ICON, kind.icon());
+            if self.windows.iter().flatten().any(|w| w.kind == kind) {
+                // จุดใต้ไอคอน = แอปนี้เปิดอยู่
+                c.fill_rect(Rect::new(r.x + DOCK_ICON / 2 - 2, dock.bottom() - 5, 4, 3), TASKBAR_TEXT);
+            }
+            if lifted {
+                draw_tooltip(c, r, dock.y, kind.name());
+            }
+        }
+        // เส้นคั่น + ถังขยะ (ลากของมาวาง = ทิ้ง, สว่างขึ้นตอนลากมาชี้)
+        let trash = self.target_rect(Target::Trash);
+        c.blend_rect(Rect::new(trash.x - DOCK_SEP / 2 - 4, dock.y + 10, 1, DOCK_H - 20), WHITE, 70);
+        let dragging_over = self.drag_carries_files() && self.over_trash(self.pointer_x, self.pointer_y);
+        let lifted = self.hot == Some(trash) || dragging_over;
+        let y = dock.y + DOCK_PAD - if lifted { 6 } else { 0 };
+        let full = FS.try_lock().map_or(false, |fs| fs.list_dir(crate::fs::TRASH).iter().any(|e| !crate::fs::is_hidden(&e.name)));
+        draw_dock_trash(c, trash.x, y, full, dragging_over);
+        if lifted {
+            draw_tooltip(c, trash, dock.y, "Trash");
+        }
+    }
+
+    // ไอคอนเน็ต: แท่งสัญญาณ 4 แท่ง สีตามสถานะ ไม่มีเน็ต = แท่งเทา + ขีดกากบาท
+    fn draw_net_icon(&self, c: &mut Canvas, r: Rect) {
+        let color = net_color(self.net_status);
+        let ready = self.net_status == net::Status::Ready;
+        for i in 0..4 {
+            let h = 3 + i * 3;
+            let bar = Rect::new(r.x + 7 + i * 4, r.y + r.h - 5 - h, 3, h);
+            c.fill_rect(bar, if ready || i == 0 { color } else { Rgb(90, 92, 100) });
+        }
+        if matches!(self.net_status, net::Status::NoCard | net::Status::NoCable | net::Status::Disabled) {
+            c.draw_char(r.x + 20, r.y + 2, b'x', color, None);
+        }
+    }
+
+    // ---------- เมนู Start ----------
+
+    fn start_rect(&self) -> Rect {
+        let (w, h) = (552, 430);
+        Rect::new(6, BAR_H + 4, w, h) // กางลงจากโลโก้ซ้ายบน
+    }
+
+    fn start_targets(&self) -> Vec<(Rect, StartTarget)> {
+        let m = self.start_rect();
+        let mut out = Vec::new();
+        // ตาราง 6 คอลัมน์ ช่องละ 84x84
+        for i in 0..START_APPS.len() {
+            let (col, row) = ((i % 6) as i32, (i / 6) as i32);
+            out.push((Rect::new(m.x + 24 + col * 84, m.y + 60 + row * 88, 80, 84), StartTarget::App(i)));
+        }
+        let y = m.bottom() - 48;
+        out.push((Rect::new(m.right() - 24 - 116, y + 8, 116, 32), StartTarget::ShutDown));
+        out.push((Rect::new(m.right() - 24 - 116 - 8 - 96, y + 8, 96, 32), StartTarget::Restart));
+        out
+    }
+
+    fn draw_start(&self, c: &mut Canvas) {
+        let m = self.start_rect();
+        draw_panel(c, m);
+        c.draw_text(m.x + 32, m.y + 24, "Pinned", TASKBAR_TEXT);
+        let count = alloc::format!("{} apps", START_APPS.len());
+        c.draw_text(m.right() - 32 - text_width(&count), m.y + 24, &count, TASKBAR_DIM);
+        for (r, target) in self.start_targets() {
+            let hover = self.hot == Some(r);
+            if hover {
+                c.blend_rect(r, HOVER_DARK, 24);
+            }
+            match target {
+                StartTarget::App(i) => {
+                    let (label, action) = START_APPS[i];
+                    draw_icon(c, r.x + (r.w - 40) / 2, r.y + 10, 40, action_icon(action));
+                    c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 58, label, TASKBAR_TEXT);
+                }
+                StartTarget::Restart | StartTarget::ShutDown => {
+                    let label = if target == StartTarget::Restart { "Restart" } else { "Shut down" };
+                    // ไอคอนปุ่มเปิด/ปิด: วงกลมกลวง + ขีดตั้ง
+                    let (cx, cy) = (r.x + 16, r.y + r.h / 2);
+                    c.fill_circle(cx, cy, 7, TASKBAR_TEXT);
+                    c.fill_circle(cx, cy, 5, PANEL);
+                    c.fill_rect(Rect::new(cx - 2, cy - 9, 5, 8), PANEL);
+                    c.fill_rect(Rect::new(cx - 1, cy - 9, 2, 8), TASKBAR_TEXT);
+                    c.draw_text(r.x + 30, r.y + 8, label, TASKBAR_TEXT);
+                }
+            }
+        }
+        // แถบล่าง: ผู้ใช้
+        let y = m.bottom() - 48;
+        c.blend_rect(Rect::new(m.x + 1, y, m.w - 2, 47), BLACK, 50);
+        c.fill_circle(m.x + 40, y + 24, 13, Rgb(90, 96, 112));
+        c.draw_char(m.x + 36, y + 16, b'r', WHITE, None);
+        c.draw_text(m.x + 62, y + 16, "root", TASKBAR_TEXT);
+    }
+
+    // ---------- เมนูเน็ต ----------
+
+    fn net_menu_rect(&self) -> Rect {
+        let net = self.target_rect(Target::Net);
+        let h = NET_MENU_ACTIONS_TOP + 2 * MENU_ITEM_HEIGHT + 8;
+        Rect::new((net.right() - 270).max(0), BAR_H + 4, 270, h)
+    }
+
+    fn net_menu_items(&self) -> [Rect; 2] {
+        let m = self.net_menu_rect();
+        let item = |i: i32| Rect::new(m.x + 4, m.y + NET_MENU_ACTIONS_TOP + i * MENU_ITEM_HEIGHT, m.w - 8, MENU_ITEM_HEIGHT);
+        [item(0), item(1)]
+    }
+
+    fn draw_net_menu(&self, c: &mut Canvas) {
+        let menu = self.net_menu_rect();
+        draw_panel(c, menu);
+        let status = self.net_status;
+        c.fill_circle(menu.x + 18, menu.y + 17, 5, net_color(status));
+        c.draw_text(menu.x + 30, menu.y + 9, status.text(), TASKBAR_TEXT);
+        let detail = match net::info() {
+            Some(i) if status == net::Status::Ready => alloc::format!("{}  {}", i.card, i.ip),
+            Some(i) => String::from(i.card),
+            None => String::from("Wi-Fi is not supported"),
+        };
+        c.draw_text(menu.x + 14, menu.y + 29, &fit_text(&detail, menu.w - 28), TASKBAR_DIM);
+        c.fill_rect(Rect::new(menu.x + 8, menu.y + NET_MENU_ACTIONS_TOP - 4, menu.w - 16, 1), PANEL_EDGE);
+        let toggle = if net::enabled() { "Disconnect" } else { "Connect" };
+        for (item, label) in self.net_menu_items().iter().zip([toggle, "Network settings"]) {
+            // zip = จับคู่ตัวที่ i ของสองรายการ
+            if self.hot == Some(*item) {
+                c.blend_rect(*item, HOVER_DARK, 24);
+            }
+            c.draw_text(item.x + 10, item.y + 7, label, TASKBAR_TEXT);
+        }
+    }
+
+    fn toast_rect(&self) -> Rect {
+        let w = self.toast.as_ref().map(|(t, _)| text_width(t)).unwrap_or(0).max(text_width("Notification")) + 40;
+        Rect::new(self.width - w - 12, BAR_H + 10, w, 60) // แจ้งเตือนมุมขวาบนแบบ Mac
+    }
+
+    // ---------- Alt+Tab ----------
+
+    fn switcher_rect(&self) -> Rect {
+        let n = self.switcher.as_ref().map(|(l, _)| l.len()).unwrap_or(0) as i32;
+        let w = (n * 168 + 24).min(self.width - 40);
+        let work = self.work();
+        Rect::new((self.width - w) / 2, work.y + (work.h - 150) / 2, w, 150)
+    }
+
+    fn draw_switcher(&self, c: &mut Canvas) {
+        let Some((list, selected)) = &self.switcher else { return };
+        let r = self.switcher_rect();
+        draw_panel(c, r);
+        let fits = ((r.w - 24) / 168) as usize;
+        // เลือกตัวที่เกินจอ: เลื่อนรายการให้ตัวที่เลือกยังเห็น
+        let first = selected.saturating_sub(fits.saturating_sub(1));
+        for (i, &slot) in list.iter().enumerate().skip(first).take(fits) {
+            let Some(win) = &self.windows[slot] else { continue };
+            let item = Rect::new(r.x + 12 + (i - first) as i32 * 168, r.y + 12, 160, 126);
+            if i == *selected {
+                c.blend_rect(item, HOVER_DARK, 30);
+                c.stroke_rect(item, Rgb(76, 160, 255));
+                c.stroke_rect(Rect::new(item.x + 1, item.y + 1, item.w - 2, item.h - 2), Rgb(76, 160, 255));
+            }
+            draw_icon(c, item.x + 52, item.y + 18, 56, win.kind.icon());
+            let label = fit_text(&win.title, item.w - 12);
+            c.draw_text(item.x + (item.w - text_width(&label)) / 2, item.y + 90, &label, TASKBAR_TEXT);
+        }
+    }
+}
+
+// ---------- ไอคอนบน desktop + เมนูคลิกขวา ----------
+// impl ของ type เดียวกันแยกเป็นหลายก้อนได้ (ช่วยแบ่งโค้ดเป็นหมวด)
+impl Desktop {
+    fn icon_rows(&self) -> i32 {
+        ((self.work().h - ICON_MARGIN) / ICON_H).max(1)
+    }
+
+    // กรอบของช่อง (คอลัมน์ 0 = ชิดขวาสุด เหมือนไอคอนบน Mac)
+    fn cell_rect(&self, col: i32, row: i32) -> Rect {
+        let work = self.work();
+        Rect::new(self.width - ICON_MARGIN - (col + 1) * ICON_W + 2, work.y + ICON_MARGIN + row * ICON_H, ICON_W - 4, ICON_H - 4)
+    }
+
+    // ช่องที่ (x, y) ตกอยู่ (ใช้ตอนวางไอคอนที่ลากมา)
+    fn cell_at(&self, x: i32, y: i32) -> (i32, i32) {
+        let cols = ((self.width - ICON_MARGIN) / ICON_W).max(1);
+        // div_euclid = หารปัดลงเสมอ (ติดลบก็ปัดลง ต่างจาก / ที่ปัดเข้าหาศูนย์)
+        let col = (self.width - ICON_MARGIN - x).div_euclid(ICON_W).clamp(0, cols - 1);
+        let row = (y - self.work().y - ICON_MARGIN).div_euclid(ICON_H).clamp(0, self.icon_rows() - 1);
+        (col, row)
+    }
+
+    fn icon_rect(&self, i: usize) -> Rect {
+        let icon = &self.icons[i];
+        self.cell_rect(icon.col, icon.row)
+    }
+
+    // พื้นที่ที่ไอคอนวาดทับได้จริง (พื้นสีน้ำเงินใต้ชื่อ/กล่องเปลี่ยนชื่อ ล้นช่องออกไปนิด) ใช้ตอนสั่งวาดใหม่
+    fn icon_area(&self, i: usize) -> Rect {
+        icon_paint_area(self.icon_rect(i))
+    }
+
+    fn icon_at(&self, x: i32, y: i32) -> Option<usize> {
+        (0..self.icons.len()).find(|&i| self.icon_rect(i).contains(x, y))
+    }
+
+    fn find_icon(&self, name: &str) -> Option<usize> {
+        self.icons.iter().position(|icon| icon.name == name)
+    }
+
+    fn cell_taken(&self, col: i32, row: i32) -> bool {
+        self.icons.iter().any(|icon| icon.col == col && icon.row == row)
+    }
+
+    // ช่องว่างช่องแรก: ไล่ลงทีละแถว เต็มคอลัมน์แล้วไปคอลัมน์ถัดไปทางซ้าย
+    fn free_cell(&self) -> (i32, i32) {
+        let rows = self.icon_rows();
+        let mut n = 0;
+        loop {
+            let (col, row) = (n / rows, n % rows);
+            if !self.cell_taken(col, row) {
+                return (col, row);
+            }
+            n += 1;
+        }
+    }
+
+    // ทำให้ไอคอนตรงกับไฟล์จริง: ไฟล์ที่หายไปเอาไอคอนออก ไฟล์ใหม่ลงช่องว่าง ไอคอนเดิมอยู่ที่เดิม
+    fn sync_icons(&mut self) {
+        let (version, names) = {
+            let fs = FS.lock();
+            // ของในโฟลเดอร์ราก (ไฟล์ + โฟลเดอร์) ยกเว้นไฟล์ตั้งค่า
+            let names: Vec<String> = fs.list_dir("").into_iter().filter(|e| !crate::fs::is_hidden(&e.name)).map(|e| e.name).collect();
+            (fs.version(), names)
+        }; // ปลดล็อก FS ตรงนี้
+        let saved = saved_positions();
+        self.fs_version = version;
+        // จำ "ชื่อ" ที่เลือก/กำลังเปลี่ยนชื่อไว้ เพราะเลขลำดับอาจเลื่อนหลังลบไอคอน
+        let selected = self.selected_icon.and_then(|i| self.icons.get(i)).map(|icon| icon.name.clone());
+        let renaming = self.renaming.take().and_then(|(i, text)| self.icons.get(i).map(|icon| (icon.name.clone(), text)));
+        self.icons.retain(|icon| names.contains(&icon.name));
+        self.chosen_icons.retain(|n| names.contains(n));
+        let mut added = false;
+        for name in names {
+            if self.find_icon(&name).is_none() {
+                // เคยจำตำแหน่งไว้ (และช่องยังว่าง) = กลับไปที่เดิม ไม่งั้นช่องว่างช่องแรก
+                let remembered = saved.iter().find(|(n, ..)| *n == name).map(|&(_, c, r)| (c, r));
+                let (col, row) = match remembered {
+                    Some((c, r)) if !self.cell_taken(c, r) && r < self.icon_rows() => (c, r),
+                    _ => self.free_cell(),
+                };
+                self.icons.push(DesktopIcon { name, col, row });
+                added = true;
+            }
+        }
+        if added {
+            self.save_icons();
+        }
+        self.selected_icon = selected.and_then(|n| self.find_icon(&n));
+        self.renaming = renaming.and_then(|(n, text)| self.find_icon(&n).map(|i| (i, text)));
+        self.last_icon_click = None;
+        // แอป Files ทุกหน้าต่างอ่านรายการใหม่ (ที่นี่ = ทุกครั้งที่ระบบไฟล์เปลี่ยน ไม่ว่าใครเป็นคนเปลี่ยน)
+        for win in self.windows.iter_mut().flatten() {
+            if let App::Files(f) = &mut win.app {
+                f.refresh();
+                win.title = f.title(); // โฟลเดอร์ที่ดูอยู่หายไป = กลับไป Home ชื่อหน้าต่างเปลี่ยน
+            }
+        }
+        self.mark(self.taskbar());
+        self.mark(self.work());
+        self.mark(self.dock_rect()); // ถังขยะใน Dock อาจเปลี่ยนรูป (ว่าง/มีของ)
+    }
+
+    // เรียงชื่อตามตัวอักษร แล้ววางใหม่ตั้งแต่ช่องแรก
+    fn sort_icons(&mut self) {
+        let selected = self.selected_icon.map(|i| self.icons[i].name.clone());
+        self.renaming = None;
+        self.icons.sort_by(|a, b| a.name.cmp(&b.name)); // sort_by = เรียงด้วยวิธีเทียบที่เราให้
+        let rows = self.icon_rows();
+        for (n, icon) in self.icons.iter_mut().enumerate() {
+            icon.col = n as i32 / rows;
+            icon.row = n as i32 % rows;
+        }
+        self.selected_icon = selected.and_then(|n| self.find_icon(&n));
+        self.save_icons();
+        self.mark(self.work());
+    }
+
+    // จำตำแหน่งไอคอนลง desktop.cfg (บรรทัดละ "col row ชื่อ") ให้รีบูตแล้วอยู่ที่เดิม
+    // เขียนเฉพาะตอนเนื้อหาเปลี่ยน (ทุกครั้งที่เขียน FS เปลี่ยนรุ่น → desktop sync ใหม่ ไม่อยากให้วน)
+    fn save_icons(&mut self) {
+        let mut text = String::new();
+        for icon in &self.icons {
+            text.push_str(&alloc::format!("{} {} {}\n", icon.col, icon.row, icon.name));
+        }
+        let mut fs = FS.lock();
+        if fs.read(DESKTOP_CFG).map_or(true, |old| old != text.as_bytes()) {
+            let _ = fs.write(DESKTOP_CFG, text.as_bytes(), false);
+        }
+    }
+
+    // ปล่อยไอคอนที่ลากมา: ลงช่องใต้เมาส์ ถ้ามีไอคอนอื่นอยู่ก็สลับที่กัน
+    fn drop_icon(&mut self, index: usize, ghost: Rect) {
+        if index >= self.icons.len() {
+            return;
+        }
+        let (col, row) = self.cell_at(ghost.x + ghost.w / 2, ghost.y + ghost.h / 2);
+        // วางบนไอคอนโฟลเดอร์ (ที่ไม่ใช่ตัวเอง) = ย้ายเข้าไปในโฟลเดอร์นั้น
+        if let Some(target) = self.icons.iter().position(|icon| icon.col == col && icon.row == row) {
+            let (name, folder) = (self.icons[index].name.clone(), self.icons[target].name.clone());
+            if target != index && FS.lock().is_dir(&folder) {
+                self.move_into(&name, &folder);
+                self.mark(self.work());
+                return; // ไอคอนหายจาก desktop ตอน sync_icons ใน tick ถัดไป
+            }
+        }
+        let old = (self.icons[index].col, self.icons[index].row);
+        if let Some(other) = self.icons.iter().position(|icon| icon.col == col && icon.row == row) {
+            self.icons[other].col = old.0;
+            self.icons[other].row = old.1;
+        }
+        self.icons[index].col = col;
+        self.icons[index].row = row;
+        self.save_icons();
+        self.mark(self.work());
+    }
+
+    fn select_icon(&mut self, selected: Option<usize>) {
+        if selected == self.selected_icon {
+            return;
+        }
+        if let Some(i) = self.selected_icon {
+            self.mark(self.icon_area(i));
+        }
+        if let Some(i) = selected {
+            self.mark(self.icon_area(i));
+        }
+        self.selected_icon = selected;
+    }
+
+    // ผู้ใช้คลิกพื้นหลัง: หน้าต่างทุกบานกลายเป็นไม่ active (แถบชื่อจาง)
+    fn focus_desktop(&mut self) {
+        if !self.desktop_focus {
+            self.desktop_focus = true;
+            self.mark_all();
+        }
+    }
+
+    // คลิกซ้ายบนพื้นหลัง: โดนไอคอน = เลือก (ดับเบิลคลิก = เปิด, กดค้างลาก = ย้าย), ที่ว่าง = ยกเลิกการเลือก
+    fn click_desktop(&mut self, x: i32, y: i32) {
+        self.focus_desktop();
+        let hit = self.icon_at(x, y);
+        if let (true, Some(i)) = (crate::keyboard::ctrl_held(), hit) {
+            // Ctrl+คลิก = เพิ่ม/เอาออกจากกลุ่ม (ตัวที่เลือกอยู่เดิมก็เข้ากลุ่มด้วย)
+            let mut names = self.chosen_icons.clone();
+            if let Some(name) = self.selected_icon.and_then(|j| self.icons.get(j)).map(|icon| icon.name.clone()) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            let name = self.icons[i].name.clone();
+            match names.iter().position(|n| *n == name) {
+                Some(k) => {
+                    names.remove(k);
+                    self.select_icon(None);
+                }
+                None => {
+                    names.push(name);
+                    self.select_icon(Some(i));
+                }
+            }
+            self.set_chosen(names);
+            self.last_icon_click = None;
+            return;
+        }
+        let in_group = hit.map_or(false, |i| self.chosen_icons.len() > 1 && self.chosen_icons.contains(&self.icons[i].name));
+        if !in_group {
+            // คลิกธรรมดา = เลือกตัวเดียว (คลิกตัวในกลุ่ม = คงกลุ่มไว้ เผื่อลากทั้งกลุ่ม)
+            let names = hit.map(|i| vec![self.icons[i].name.clone()]).unwrap_or_default();
+            self.set_chosen(names);
+        }
+        self.select_icon(hit);
+        let Some(i) = hit else {
+            self.last_icon_click = None;
+            // พื้นที่ว่าง: เริ่มลากกรอบเลือก
+            self.drag = Some(Drag::Band { start_x: x, start_y: y, rect: NO_RECT });
+            return;
+        };
+        let now = crate::pic::ticks();
+        if matches!(self.last_icon_click, Some((j, t)) if j == i && now - t <= DOUBLE_CLICK_TICKS) {
+            self.last_icon_click = None;
+            self.open_icon(i);
+            return;
+        }
+        self.last_icon_click = Some((i, now));
+        let r = self.icon_rect(i);
+        self.drag = Some(Drag::Icon { index: i, offset_x: x - r.x, offset_y: y - r.y, start_x: x, start_y: y, ghost: NO_RECT });
+    }
+
+    // เปิดไฟล์: หน้าเว็บ (.html) เปิดใน Browser ที่เหลือเปิดใน Text Editor
+    fn open_icon(&mut self, i: usize) {
+        let Some(name) = self.icons.get(i).map(|icon| icon.name.clone()) else { return };
+        if FS.lock().is_dir(&name) {
+            self.open_files(&name); // โฟลเดอร์ = เปิดแอป Files ข้างใน
+        } else {
+            self.open_path(&name);
+        }
+    }
+
+    fn delete_icon(&mut self, i: usize) {
+        let names = self.icon_group(i);
+        self.trash_paths(&names);
+        self.selected_icon = None;
+        self.chosen_icons.clear();
+        self.sync_icons();
+    }
+
+    // ไอคอนนี้ + ทุกตัวที่เลือกไว้ด้วยกัน (ถ้าไอคอนนี้อยู่ในกลุ่ม) ไม่งั้นแค่ตัวนี้
+    fn icon_group(&self, i: usize) -> Vec<String> {
+        let Some(name) = self.icons.get(i).map(|icon| icon.name.clone()) else { return Vec::new() };
+        if self.chosen_icons.len() > 1 && self.chosen_icons.contains(&name) { self.chosen_icons.clone() } else { vec![name] }
+    }
+
+    fn icon_chosen(&self, i: usize) -> bool {
+        self.selected_icon == Some(i) || self.icons.get(i).map_or(false, |icon| self.chosen_icons.contains(&icon.name))
+    }
+
+    // เลือกไอคอนชุดใหม่ (ทั้งกลุ่ม) วาดใหม่เฉพาะไอคอนที่สถานะเปลี่ยน
+    fn set_chosen(&mut self, names: Vec<String>) {
+        for i in 0..self.icons.len() {
+            let before = self.chosen_icons.contains(&self.icons[i].name);
+            let after = names.contains(&self.icons[i].name);
+            if before != after {
+                self.mark(self.icon_area(i));
+            }
+        }
+        self.chosen_icons = names;
+    }
+
+    // ทิ้งหลายอย่างลงถังขยะ แจ้งผลครั้งเดียว
+    fn trash_paths(&mut self, paths: &[String]) {
+        let mut done = 0;
+        let mut error = None;
+        for path in paths {
+            // ดิสก์ USB (/mnt) ไม่มีถังขยะ: ลบจริง
+            let result = if crate::fs::is_mounted(path) { crate::fs::remove_tree_any(path).map(|_| String::new()) } else { FS.lock().trash(path) };
+            match result {
+                Ok(_) => done += 1,
+                Err(e) => error = Some(alloc::format!("Can't delete {}: {}", crate::fs::base_name(path), e)),
+            }
+        }
+        let what = if done == 1 && paths.len() == 1 { String::from(crate::fs::base_name(&paths[0])) } else { files::items_text(done) };
+        self.show_toast(error.unwrap_or_else(|| alloc::format!("Moved {} to the Trash", what)));
+    }
+
+    // วางของจาก clipboard ลงโฟลเดอร์ dir: Copy = ก๊อปใหม่ (ชื่อชนได้ -2), Cut = ย้าย (แล้วล้าง clipboard)
+    fn paste_into(&mut self, dir: &str) {
+        let Some((list, cut)) = self.clipboard.clone() else { return };
+        // ข้ามดิสก์ (RAM ↔ USB): ก๊อปข้อมูลจริง ทำในงานเบื้องหลัง
+        if list.iter().any(|from| crate::fs::cross_disk(from, dir)) {
+            self.transfer(&list, dir, cut);
+            if cut {
+                self.clipboard = None;
+            }
+            return;
+        }
+        for from in &list {
+            let name = String::from(crate::fs::base_name(from));
+            let result = {
+                let mut fs = FS.lock();
+                if cut && crate::fs::parent(from) == dir {
+                    Ok(()) // ย้ายไปที่เดิม ไม่ต้องทำอะไร
+                } else {
+                    let to = fs.free_name(dir, &name);
+                    if crate::fs::is_mounted(from) {
+                        // ภายในดิสก์ USB เดียวกัน
+                        drop(fs);
+                        if cut { crate::fs::rename_any(from, &to) } else { crate::fs::copy_any(from, &to).map(|_| ()) }
+                    } else if cut {
+                        fs.rename(from, &to)
+                    } else {
+                        fs.copy(from, &to)
+                    }
+                }
+            };
+            if let Err(e) = result {
+                self.show_toast(alloc::format!("Can't paste {}: {}", name, e));
+            }
+        }
+        if cut {
+            self.clipboard = None; // ย้ายแล้ว ของเดิมไม่อยู่ที่นั่นแล้ว
+        }
+    }
+
+    // ก๊อป/ย้ายข้ามดิสก์ (RAM ↔ USB) ในงานเบื้องหลัง "copy": หน้าจอไม่ค้างระหว่างรอดิสก์
+    // เสร็จแล้ว FS.version เปลี่ยน หน้าต่าง Files ทุกบานวาดใหม่เอง
+    fn transfer(&mut self, paths: &[String], dir: &str, cut: bool) {
+        let mut jobs: Vec<(String, String)> = Vec::new();
+        for path in paths {
+            if path == dir || dir.starts_with(&alloc::format!("{}/", path)) || dir == crate::fs::MOUNT_DIR {
+                continue;
+            }
+            let to = FS.lock().free_name(dir, crate::fs::base_name(path));
+            jobs.push((path.clone(), to));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let count = jobs.len();
+        let spawned = crate::tasks::spawn("copy", true, move || {
+            for (from, to) in &jobs {
+                let result = crate::fs::copy_any(from, to).and_then(|n| if cut { crate::fs::remove_tree_any(from).map(|_| n) } else { Ok(n) });
+                if let Err(e) = result {
+                    return alloc::format!("copy {} failed: {}", from, e);
+                }
+            }
+            String::from("done")
+        });
+        match spawned {
+            Some(task) => {
+                crate::tasks::detach(task); // ไม่มีใครรอผล จบแล้วล้างเอง
+                let verb = if cut { "Moving" } else { "Copying" };
+                let place = if dir.is_empty() { "Home" } else { crate::fs::base_name(dir) };
+                self.show_toast(alloc::format!("{} {} to {}...", verb, files::items_text(count), place));
+            }
+            None => self.show_toast(String::from("Too many tasks running")),
+        }
+    }
+
+    // ย้ายหลายอย่าง (ลากทั้งกลุ่ม) แจ้งผลครั้งเดียวถ้ามากกว่าหนึ่ง
+    fn move_all_into(&mut self, paths: &[String], dir: &str) {
+        if crate::fs::in_trash(dir) {
+            self.trash_paths(paths);
+            return;
+        }
+        if paths.iter().any(|p| crate::fs::cross_disk(p, dir)) {
+            self.transfer(paths, dir, true);
+            return;
+        }
+        if paths.len() == 1 {
+            self.move_into(&paths[0], dir);
+            return;
+        }
+        let mut moved = 0;
+        for path in paths {
+            if crate::fs::parent(path) == dir || path == dir || dir.starts_with(&alloc::format!("{}/", path)) {
+                continue; // ที่เดิม หรือย้ายโฟลเดอร์เข้าไปในตัวเอง
+            }
+            let to = FS.lock().free_name(dir, crate::fs::base_name(path));
+            if crate::fs::rename_any(path, &to).is_ok() {
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            let place = if dir.is_empty() { "Home" } else { crate::fs::base_name(dir) };
+            self.show_toast(alloc::format!("Moved {} to {}", files::items_text(moved), place));
+        }
+    }
+
+    // ย้าย path ไปไว้ในโฟลเดอร์ dir (ใช้ตอนลากวาง)
+    fn move_into(&mut self, path: &str, dir: &str) {
+        if crate::fs::parent(path) == dir || path == dir {
+            return; // ปล่อยที่เดิม
+        }
+        let name = String::from(crate::fs::base_name(path));
+        if crate::fs::cross_disk(path, dir) && !crate::fs::in_trash(dir) {
+            self.transfer(&[String::from(path)], dir, true);
+            return;
+        }
+        let result = if crate::fs::in_trash(dir) {
+            if crate::fs::is_mounted(path) { crate::fs::remove_tree_any(path).map(|_| ()) } else { FS.lock().trash(path).map(|_| ()) }
+        } else {
+            let to = FS.lock().free_name(dir, &name);
+            crate::fs::rename_any(path, &to)
+        };
+        let place = if dir.is_empty() { String::from("Home") } else if crate::fs::in_trash(dir) { String::from("the Trash") } else { String::from(crate::fs::base_name(dir)) };
+        match result {
+            Ok(()) => self.show_toast(alloc::format!("Moved {} to {}", name, place)),
+            Err(e) => self.show_toast(alloc::format!("Can't move {}: {}", name, e)),
+        }
+    }
+
+    // สร้างไฟล์ข้อความเปล่าหรือโฟลเดอร์ วางตรงจุดที่คลิกขวา แล้วให้พิมพ์ชื่อทันที (แบบ Windows/Mac)
+    fn new_item(&mut self, x: i32, y: i32, folder: bool) {
+        let (base, ext) = if folder { ("folder", "") } else { ("new", ".txt") };
+        // (1..) = นับ 1, 2, 3, ... ไม่รู้จบ แล้ว find เอาชื่อแรกที่ยังไม่มีใครใช้
+        let name = (1..)
+            .map(|n| if n == 1 { alloc::format!("{}{}", base, ext) } else { alloc::format!("{}{}{}", base, n, ext) })
+            .find(|n| !FS.lock().exists(n))
+            .unwrap_or_default();
+        let result = if folder { FS.lock().mkdir(&name) } else { FS.lock().create(&name).map(|_| ()) };
+        if let Err(e) = result {
+            self.show_toast(alloc::format!("Can't create file: {}", e));
+            return;
+        }
+        self.sync_icons();
+        let Some(i) = self.find_icon(&name) else { return };
+        let (col, row) = self.cell_at(x, y);
+        if !self.cell_taken(col, row) {
+            self.icons[i].col = col;
+            self.icons[i].row = row;
+            self.save_icons();
+        }
+        self.focus_desktop();
+        self.select_icon(Some(i));
+        self.start_rename(i);
+    }
+
+    // ---------- เปลี่ยนชื่อ ----------
+
+    // กล่องพิมพ์ชื่อใต้ไอคอน (กว้างกว่าช่องนิดหน่อย)
+    fn rename_box(&self, i: usize) -> Rect {
+        let r = self.icon_rect(i);
+        Rect::new(r.x - 14, r.y + 50, r.w + 28, 20)
+    }
+
+    fn rename_rect(&self, i: usize) -> Rect {
+        self.rename_box(i)
+    }
+
+    fn start_rename(&mut self, i: usize) {
+        let Some(name) = self.icons.get(i).map(|icon| icon.name.clone()) else { return };
+        self.renaming = Some((i, name));
+        self.rename_fresh = true;
+        self.mark(self.icon_area(i));
+    }
+
+    // แป้นระหว่างพิมพ์ชื่อ คืน true = ใช้แป้นนี้แล้ว (ไม่ต้องส่งต่อ)
+    fn rename_key(&mut self, key: Key) -> bool {
+        let Some((i, _)) = &self.renaming else { return false };
+        let i = *i;
+        self.mark(self.icon_area(i));
+        // แป้นแรกหลังเริ่มเปลี่ยนชื่อ: พิมพ์ตัวอักษร/Backspace = ลบชื่อเดิมทั้งหมดก่อน, ลูกศร = ยกเลิกการเลือก
+        let fresh = core::mem::replace(&mut self.rename_fresh, false);
+        if fresh && matches!(key, Key::Char(c) if c != '\n') {
+            if let Some((_, text)) = &mut self.renaming {
+                text.clear();
+            }
+            if key == Key::Char('\u{8}') {
+                return true;
+            }
+        }
+        match key {
+            Key::Char('\n') => self.commit_rename(),
+            Key::Escape => self.renaming = None, // ยกเลิก ชื่อเดิม
+            Key::Char('\u{8}') => {
+                if let Some((_, text)) = &mut self.renaming {
+                    text.pop(); // ลบตัวท้าย
+                }
+            }
+            Key::Char(c) if !c.is_control() && !c.is_whitespace() && c != '/' && c != '>' => {
+                if let Some((_, text)) = &mut self.renaming {
+                    // ชื่อยาวได้ไม่เกิน 24 ไบต์ (ไทยตัวละ 3 ไบต์) len_utf8 = ตัวนี้กินกี่ไบต์
+                    if text.len() + c.len_utf8() <= crate::fs::MAX_NAME {
+                        text.push(c);
+                    }
+                }
+            }
+            // แป้นของตัวจัดการหน้าต่าง (Alt+Tab, Win ...): ใช้ชื่อที่พิมพ์ไว้ แล้วให้แป้นทำงานต่อ
+            Key::AltTab(_) | Key::AltReleased | Key::AltF4 | Key::Super | Key::SuperArrow(_) => {
+                self.commit_rename();
+                return false;
+            }
+            _ => {} // แป้นอื่น (ลูกศร, Ctrl ...) ไม่ทำอะไร
+        }
+        true
+    }
+
+    fn commit_rename(&mut self) {
+        let Some((i, text)) = self.renaming.take() else { return };
+        if i >= self.icons.len() {
+            return;
+        }
+        self.mark(self.icon_area(i));
+        let old = self.icons[i].name.clone();
+        if text == old || text.is_empty() {
+            return;
+        }
+        let result = FS.lock().rename(&old, &text);
+        match result {
+            Ok(()) => {
+                self.icons[i].name = text; // เปลี่ยนชื่อไอคอนเลย จะได้อยู่ช่องเดิม
+                self.sync_icons();
+                self.save_icons();
+            }
+            Err(e) => self.show_toast(alloc::format!("Can't rename: {}", e)),
+        }
+    }
+
+    // ---------- เมนูคลิกขวา ----------
+
+    fn open_menu(&mut self, x: i32, y: i32, items: Vec<MenuItem>) {
+        self.close_menu();
+        self.menu = Some(ContextMenu { x, y, items });
+        self.mark(shadowed(self.menu_rect()));
+    }
+
+    fn close_menu(&mut self) {
+        if self.menu.is_some() {
+            self.mark(shadowed(self.menu_rect()));
+            self.menu = None;
+        }
+    }
+
+    // กรอบเมนู: กางลงขวาจากจุดคลิก ล้นจอก็พลิกไปซ้าย/ขึ้นบน
+    fn menu_rect(&self) -> Rect {
+        let Some(m) = &self.menu else { return NO_RECT };
+        // sum::<i32>() = รวมเลขทั้งหมด (บอกชนิดผลรวมใน <>)
+        let h = m.items.iter().map(|it| if it.cmd == MenuCmd::Separator { SEP_H } else { CTX_ITEM_H }).sum::<i32>() + 8;
+        let x = if m.x + MENU_W > self.width { (m.x - MENU_W).max(0) } else { m.x };
+        let y = if m.y + h > self.height { (m.y - h).max(0) } else { m.y };
+        Rect::new(x, y, MENU_W, h)
+    }
+
+    // กรอบของแต่ละรายการ + ลำดับในเมนู
+    fn menu_targets(&self) -> Vec<(Rect, usize)> {
+        let Some(m) = &self.menu else { return Vec::new() };
+        let r = self.menu_rect();
+        let mut y = r.y + 4;
+        let mut out = Vec::new();
+        for (i, it) in m.items.iter().enumerate() {
+            let h = if it.cmd == MenuCmd::Separator { SEP_H } else { CTX_ITEM_H };
+            out.push((Rect::new(r.x + 4, y, r.w - 8, h), i));
+            y += h;
+        }
+        out
+    }
+
+    // ทำตามคำสั่งในเมนู (x, y) = จุดที่คลิกขวาตอนเปิดเมนู
+    fn run_menu(&mut self, cmd: MenuCmd, x: i32, y: i32) {
+        match cmd {
+            MenuCmd::Open(i) => self.open_icon(i),
+            MenuCmd::OpenInBrowser(i) => {
+                if let Some(name) = self.icons.get(i).map(|icon| icon.name.clone()) {
+                    self.open_browser(Some(alloc::format!("file:{}", name)));
+                }
+            }
+            MenuCmd::Rename(i) => self.start_rename(i),
+            MenuCmd::Delete(i) => self.delete_icon(i),
+            MenuCmd::Properties(i) => {
+                if let Some(name) = self.icons.get(i).map(|icon| icon.name.clone()) {
+                    let text = {
+                        let fs = FS.lock();
+                        if fs.is_dir(&name) {
+                            alloc::format!("{}  -  folder, {}", name, files::items_text(fs.count_in(&name)))
+                        } else {
+                            let size = fs.read(&name).map(|d| d.len()).unwrap_or(0);
+                            alloc::format!("{}  -  {}", name, files::size_text(size))
+                        }
+                    };
+                    self.show_toast(text);
+                }
+            }
+            MenuCmd::NewTextFile => self.new_item(x, y, false),
+            MenuCmd::NewFolder => self.new_item(x, y, true),
+            MenuCmd::Copy(i) | MenuCmd::Cut(i) => {
+                let names = self.icon_group(i);
+                if !names.is_empty() {
+                    self.clipboard = Some((names, matches!(cmd, MenuCmd::Cut(_))));
+                }
+            }
+            MenuCmd::Paste => self.paste_into(""),
+            MenuCmd::OpenTrash => self.open_trash(),
+            MenuCmd::EmptyTrash => {
+                FS.lock().empty_trash();
+                self.show_toast(String::from("Trash emptied"));
+            }
+            MenuCmd::FilesCopy(slot) | MenuCmd::FilesCut(slot) | MenuCmd::FilesPaste(slot) => {
+                let (paths, dir) = match self.windows.get(slot) {
+                    Some(Some(Window { app: App::Files(f), .. })) => (f.chosen_paths(), f.dir.clone()),
+                    _ => return,
+                };
+                match cmd {
+                    MenuCmd::FilesPaste(_) => self.paste_into(&dir),
+                    _ if !paths.is_empty() => self.clipboard = Some((paths, matches!(cmd, MenuCmd::FilesCut(_)))),
+                    _ => {}
+                }
+            }
+            MenuCmd::FilesOpen(slot)
+            | MenuCmd::FilesRename(slot)
+            | MenuCmd::FilesDelete(slot)
+            | MenuCmd::FilesRestore(slot)
+            | MenuCmd::FilesEmptyTrash(slot)
+            | MenuCmd::FilesProperties(slot)
+            | MenuCmd::FilesNewFolder(slot)
+            | MenuCmd::FilesNewFile(slot) => {
+                let mut action = None;
+                if let Some(Some(win)) = self.windows.get_mut(slot) {
+                    if let App::Files(f) = &mut win.app {
+                        action = match cmd {
+                            MenuCmd::FilesOpen(_) => f.open_selected(),
+                            MenuCmd::FilesRename(_) => {
+                                f.start_rename();
+                                None
+                            }
+                            MenuCmd::FilesDelete(_) => f.delete_selected(),
+                            MenuCmd::FilesRestore(_) => f.restore_selected(),
+                            MenuCmd::FilesEmptyTrash(_) => f.empty_trash(),
+                            MenuCmd::FilesProperties(_) => f.properties(),
+                            MenuCmd::FilesNewFolder(_) => f.new_folder(),
+                            _ => f.new_file(),
+                        };
+                        win.title = f.title();
+                    }
+                    let content = win.content();
+                    self.mark(content);
+                }
+                self.mark(self.taskbar());
+                self.files_action(action);
+            }
+            MenuCmd::SortByName => self.sort_icons(),
+            MenuCmd::Refresh => {
+                self.sync_icons();
+                self.mark_all();
+            }
+            MenuCmd::OpenTerminal => self.open(AppKind::Terminal),
+            MenuCmd::NextWallpaper => self.activate(MenuAction::NextWallpaper),
+            MenuCmd::About => self.open(AppKind::About),
+            MenuCmd::Restore(slot) => self.place(slot, Placement::Normal),
+            MenuCmd::Minimize(slot) => self.minimize(slot),
+            MenuCmd::Maximize(slot) => self.place(slot, Placement::Maximized),
+            MenuCmd::Close(slot) => self.close(slot),
+            MenuCmd::Focus(slot) => self.bring_to_front(slot),
+            MenuCmd::NewWindow(kind) => self.open(kind),
+            MenuCmd::Quit(kind) => {
+                for slot in self.windows_of(kind) {
+                    self.close(slot);
+                }
+            }
+            MenuCmd::Label | MenuCmd::Separator => {}
+        }
+    }
+
+    fn draw_menu(&self, c: &mut Canvas) {
+        let Some(m) = &self.menu else { return };
+        draw_panel(c, self.menu_rect());
+        for (r, i) in self.menu_targets() {
+            let it = &m.items[i];
+            if it.cmd == MenuCmd::Separator {
+                c.fill_rect(Rect::new(r.x + 6, r.y + SEP_H / 2, r.w - 12, 1), PANEL_EDGE);
+                continue;
+            }
+            if it.enabled && self.hot == Some(r) {
+                c.blend_rect(r, ACCENT, 200); // รายการที่ชี้อยู่: แถบสีน้ำเงินแบบ Mac
+            }
+            let color = if it.enabled { TASKBAR_TEXT } else { TASKBAR_DIM };
+            c.draw_text(r.x + 12, r.y + 6, &it.label, color);
+            if !it.hint.is_empty() {
+                c.draw_text(r.right() - 10 - text_width(it.hint), r.y + 6, it.hint, TASKBAR_DIM);
+            }
+        }
+    }
+
+    fn draw_icons(&self, c: &mut Canvas) {
+        if self.work().intersect(c.clip()).is_empty() {
+            return;
+        }
+        for (i, icon) in self.icons.iter().enumerate() {
+            let r = self.icon_rect(i);
+            if icon_paint_area(r).intersect(c.clip()).is_empty() {
+                continue; // ไอคอนนี้ไม่อยู่ในส่วนที่ต้องวาด
+            }
+            // filter บน Option: เอาข้อความที่พิมพ์อยู่ถ้ากำลังเปลี่ยนชื่อไอคอนนี้
+            let rename = self.renaming.as_ref().filter(|(j, _)| *j == i).map(|(_, t)| (t.as_str(), self.rename_fresh));
+            draw_desktop_icon(c, r, &icon.name, self.icon_chosen(i), self.hot == Some(r), rename);
+        }
+    }
+}
+
+fn icon_paint_area(r: Rect) -> Rect {
+    Rect::new(r.x - 14, r.y, r.w + 28, r.h + 4)
+}
+
+// วาดไอคอนไฟล์หนึ่งตัว: รูปกระดาษ + ชื่อสองบรรทัดใต้รูป
+// เลือกอยู่ = กรอบเทารอบรูป + ชื่อมีพื้นน้ำเงิน (แบบ Mac)
+fn draw_desktop_icon(c: &mut Canvas, r: Rect, name: &str, selected: bool, hot: bool, rename: Option<(&str, bool)>) {
+    let pic = Rect::new(r.x + (r.w - 48) / 2, r.y + 2, 48, 46);
+    if selected {
+        blend_round(c, pic, BLACK, 80);
+    } else if hot {
+        blend_round(c, pic, WHITE, 36);
+    }
+    if FS.try_lock().map_or(false, |fs| fs.is_dir(name)) {
+        files::draw_folder(c, pic.x + 4, pic.y + 8, 40, false);
+    } else {
+        draw_file_icon(c, pic.x + 4, pic.y + 3, name);
+    }
+
+    if let Some((text, fresh)) = rename {
+        // กล่องพิมพ์ชื่อ: พื้นขาว ตัวดำ + เคอร์เซอร์ ยาวเกินกล่องแสดงแค่ท้าย ๆ
+        let b = Rect::new(r.x - 14, r.y + 50, r.w + 28, 20);
+        c.fill_rect(b, WHITE);
+        c.stroke_rect(b, ACCENT);
+        let mut shown = text;
+        while text_width(shown) > b.w - 10 {
+            let mut chars = shown.chars();
+            chars.next(); // ตัดตัวแรกทิ้ง
+            shown = chars.as_str();
+        }
+        if fresh {
+            // ทั้งชื่อถูกเลือก: พื้นสีฟ้า ตัวขาว (พิมพ์แล้วแทนทั้งหมด)
+            c.fill_rect(Rect::new(b.x + 3, b.y + 2, text_width(shown) + 2, 16), ACCENT);
+            c.draw_text(b.x + 4, b.y + 2, shown, WHITE);
+        } else {
+            c.draw_text(b.x + 4, b.y + 2, shown, PAGE_TEXT);
+            c.fill_rect(Rect::new(b.x + 4 + text_width(shown), b.y + 2, 1, 16), PAGE_TEXT);
+        }
+        return;
+    }
+    for (n, line) in wrap_label(name, r.w - 4, 2).iter().enumerate() {
+        let w = text_width(line);
+        let (x, y) = (r.x + (r.w - w) / 2, r.y + 50 + n as i32 * 16);
+        if selected {
+            c.fill_rect(Rect::new(x - 3, y, w + 6, 16), ACCENT);
+        } else {
+            c.draw_text(x + 1, y + 1, line, BLACK); // เงาดำให้อ่านออกบนพื้นหลังทุกสี
+        }
+        c.draw_text(x, y, line, WHITE);
+    }
+}
+
+// รูปกระดาษพับมุมขวาบน 30x38 + เส้นข้อความ ไฟล์เว็บมีแถบสีน้ำเงิน
+fn draw_file_icon(c: &mut Canvas, x: i32, y: i32, name: &str) {
+    let (px, py) = (x + 5, y + 1);
+    c.blend_rect(Rect::new(px + 2, py + 38, 30, 2), BLACK, 70); // เงาล่าง
+    c.blend_rect(Rect::new(px + 30, py + 10, 2, 30), BLACK, 70); // เงาขวา
+    for k in 0..8 {
+        c.fill_rect(Rect::new(px, py + k, 22, 1), WHITE);
+        c.fill_rect(Rect::new(px + 22, py + k, k + 1, 1), Rgb(196, 202, 214)); // มุมที่พับ
+    }
+    c.fill_rect(Rect::new(px, py + 8, 30, 30), WHITE);
+    for l in 0..5 {
+        c.fill_rect(Rect::new(px + 5, py + 14 + l * 5, if l % 2 == 0 { 20 } else { 14 }, 2), Rgb(170, 176, 190));
+    }
+    if name.ends_with(".html") || name.ends_with(".htm") {
+        c.fill_rect(Rect::new(px, py + 30, 30, 8), ACCENT);
+    }
+}
+
+// ตัดชื่อเป็นหลายบรรทัด กว้างไม่เกิน max_px บรรทัดสุดท้ายยาวเกินเติม ...
+fn wrap_label(text: &str, max_px: i32, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() && lines.len() < max_lines {
+        if lines.len() == max_lines - 1 {
+            lines.push(fit_text(rest, max_px));
+            break;
+        }
+        // char_indices = (ตำแหน่งไบต์, ตัวอักษร) ทีละตัว
+        let mut end = 0;
+        for (i, ch) in rest.char_indices() {
+            let next = i + ch.len_utf8();
+            if text_width(&rest[..next]) > max_px {
+                break;
+            }
+            end = next;
+        }
+        if end == 0 {
+            end = rest.chars().next().map_or(rest.len(), |ch| ch.len_utf8());
+        }
+        lines.push(String::from(&rest[..end]));
+        rest = &rest[end..];
+    }
+    lines
+}
+
+// สี่เหลี่ยมโปร่งแสงมุมมน (ตัดมุมเป็นขั้นบันได 3-2-1-1 พิกเซล เข้ากับสไตล์พิกเซล)
+fn blend_round(c: &mut Canvas, r: Rect, color: Rgb, alpha: u32) {
+    if r.h < 8 {
+        c.blend_rect(Rect::new(r.x + 2, r.y, r.w - 4, r.h), color, alpha);
+        return;
+    }
+    for (k, d) in [3, 2, 1, 1].into_iter().enumerate() {
+        let k = k as i32;
+        c.blend_rect(Rect::new(r.x + d, r.y + k, r.w - 2 * d, 1), color, alpha);
+        c.blend_rect(Rect::new(r.x + d, r.bottom() - 1 - k, r.w - 2 * d, 1), color, alpha);
+    }
+    c.blend_rect(Rect::new(r.x, r.y + 4, r.w, r.h - 8), color, alpha);
+}
+
+const NET_MENU_ACTIONS_TOP: i32 = 54; // รายการกดได้ในเมนูเน็ตเริ่มที่ y นี้ (เหนือขึ้นไปเป็นสถานะ)
+
+fn net_color(s: net::Status) -> Rgb {
+    match s {
+        net::Status::Ready => Rgb(90, 200, 120),
+        net::Status::NoAddress | net::Status::Starting => Rgb(240, 160, 60),
+        net::Status::Disabled => Rgb(150, 150, 160),
+        net::Status::NoCable | net::Status::NoCard => Rgb(235, 90, 80),
+    }
+}
+
+// กรอบแผง + เงาที่ยื่นออกไป (ต้องวาดใหม่ทั้งหมดตอนแผงหาย ไม่งั้นเงาค้าง)
+fn shadowed(r: Rect) -> Rect {
+    Rect::new(r.x, r.y, r.w + 4, r.h + 6)
+}
+
+// แผงเข้มโปร่งแสงขอบบาง + เงา (เมนู Start, เมนูเน็ต, แจ้งเตือน, Alt+Tab)
+fn draw_panel(c: &mut Canvas, r: Rect) {
+    c.blend_rect(Rect::new(r.x + 3, r.y + 5, r.w, r.h), BLACK, 70);
+    c.blend_rect(r, PANEL, 246);
+    c.stroke_rect(r, PANEL_EDGE);
+}
+
+// ไอคอนแอป: สี่เหลี่ยมสี + ตัวอักษร (ขนาดใหญ่ใช้ตัวอักษรขยาย 2-3 เท่า)
+// ป้ายชื่อลอยเหนือไอคอนใน Dock
+fn draw_tooltip(c: &mut Canvas, r: Rect, dock_y: i32, name: &str) {
+    let w = text_width(name) + 16;
+    let tip = Rect::new(r.x + DOCK_ICON / 2 - w / 2, dock_y - 30, w, 24);
+    blend_round(c, tip, PANEL, 235);
+    c.draw_text(tip.x + 8, tip.y + 4, name, TASKBAR_TEXT);
+}
+
+// ถังขยะใน Dock ขนาด 44x44 แบบพิกเซล: ฝา + ตัวถังมีร่อง, มีของ = เห็นกระดาษโผล่ขอบ
+fn draw_dock_trash(c: &mut Canvas, x: i32, y: i32, full: bool, highlight: bool) {
+    let body = if highlight { Rgb(214, 226, 246) } else { Rgb(186, 192, 204) };
+    let dark = Rgb(96, 102, 116);
+    if full {
+        c.fill_rect(Rect::new(x + 12, y + 4, 10, 8), WHITE);
+        c.fill_rect(Rect::new(x + 20, y + 2, 10, 10), Rgb(236, 238, 242));
+    }
+    c.fill_rect(Rect::new(x + 17, y + 6, 10, 3), dark); // หูจับ
+    c.fill_rect(Rect::new(x + 6, y + 9, 32, 4), dark); // ฝา
+    c.fill_rect(Rect::new(x + 9, y + 14, 26, 28), body); // ตัวถัง
+    c.fill_rect(Rect::new(x + 10, y + 41, 24, 2), dark);
+    for k in 0..4 {
+        c.fill_rect(Rect::new(x + 13 + k * 6, y + 18, 2, 20), dark); // ร่อง
+    }
+}
+
+fn draw_icon(c: &mut Canvas, x: i32, y: i32, size: i32, (color, letter): (Rgb, char)) {
+    c.fill_rect(Rect::new(x + 1, y, size - 2, size), color);
+    c.fill_rect(Rect::new(x, y + 1, size, size - 2), color); // มุมมนนิด ๆ: ตัดมุมละ 1 พิกเซล
+    let scale = (size / 20).max(1);
+    let mut buf = [0u8; 4];
+    let text = letter.encode_utf8(&mut buf); // char → &str (UTF-8)
+    let (gw, gh) = (8 * scale, 16 * scale);
+    c.draw_text_scaled(x + (size - gw) / 2, y + (size - gh) / 2, text, WHITE, scale);
+}
+
+// ตัดข้อความให้กว้างไม่เกิน max_px พิกเซล (ยาวไปเติม ... ท้าย)
+pub(crate) fn fit_text(text: &str, max_px: i32) -> String {
+    if text_width(text) <= max_px {
+        return String::from(text);
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(ch);
+        if text_width(&out) + 24 > max_px {
+            out.pop();
+            break;
+        }
+    }
+    out.push_str("...");
+    out
+}
+
+fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>, screen_w: i32, screen_h: i32) {
+    let r = win.rect;
+    if win.area().intersect(c.clip()).is_empty() {
+        return; // หน้าต่างนี้ไม่อยู่ในส่วนที่ต้องวาด ข้ามทั้งบาน
+    }
+    if win.placement == Placement::Normal {
+        // เงานุ่ม ๆ: ทาสีดำโปร่งแสงซ้อนกันสามชั้น ตรงกลางเข้มกว่าขอบ
+        c.blend_rect(Rect::new(r.x - 1, r.y + 1, r.w + 2, r.h + 2), BLACK, 26);
+        c.blend_rect(Rect::new(r.x + 1, r.y + 3, r.w + 2, r.h + 4), BLACK, 30);
+        c.blend_rect(Rect::new(r.x + 3, r.y + 6, r.w + 2, r.h + 4), BLACK, 22);
+    }
+    c.fill_rect(r, if focused { BORDER_ACTIVE } else { BORDER_INACTIVE });
+    let title_bg = if focused { TITLE_ACTIVE } else { TITLE_INACTIVE };
+    c.fill_rect(Rect::new(r.x + BORDER, r.y + BORDER, r.w - 2 * BORDER, TITLE_HEIGHT - BORDER), title_bg);
+
+    // ไอคอน + ชื่อ ชิดซ้ายแบบ Windows
+    draw_icon(c, r.x + 10, r.y + 7, 18, win.kind.icon());
+    let title_room = r.w - 40 - 3 * CAPTION_W - 8;
+    let title = fit_text(&win.title, title_room);
+    c.draw_text(r.x + 38, r.y + 8, &title, if focused { TITLE_TEXT_ACTIVE } else { TITLE_TEXT_INACTIVE });
+
+    // ปุ่ม ─ □ ✕ (ชี้แล้วเป็นสีเทา ปุ่มปิดเป็นสีแดง)
+    let icon_color = if focused { TITLE_TEXT_ACTIVE } else { TITLE_TEXT_INACTIVE };
+    for which in [Caption::Minimize, Caption::Maximize, Caption::Close] {
+        let b = win.caption_button(which);
+        let hover = hot == Some(b);
+        let disabled = which == Caption::Maximize && !win.kind.resizable();
+        if hover && !disabled {
+            c.fill_rect(b, if which == Caption::Close { CLOSE_HOVER } else { CAPTION_HOVER });
+        }
+        let color = if disabled {
+            Rgb(200, 200, 206)
+        } else if hover && which == Caption::Close {
+            WHITE
+        } else {
+            icon_color
+        };
+        let (cx, cy) = (b.x + b.w / 2, b.y + b.h / 2);
+        match which {
+            Caption::Minimize => c.fill_rect(Rect::new(cx - 5, cy, 10, 1), color),
+            Caption::Maximize if win.placement == Placement::Maximized => {
+                // ปุ่ม restore: สี่เหลี่ยมสองอันซ้อนกัน
+                c.fill_rect(Rect::new(cx - 3, cy - 5, 8, 1), color);
+                c.fill_rect(Rect::new(cx + 4, cy - 5, 1, 8), color);
+                c.stroke_rect(Rect::new(cx - 5, cy - 3, 8, 8), color);
+            }
+            Caption::Maximize => c.stroke_rect(Rect::new(cx - 5, cy - 5, 10, 10), color),
+            Caption::Close => {
+                // กากบาท: จุดตามเส้นทแยงสองเส้น
+                for i in 0..10 {
+                    c.put_pixel(cx - 5 + i, cy - 5 + i, color);
+                    c.put_pixel(cx + 4 - i, cy - 5 + i, color);
+                }
+            }
+        }
+    }
+
+    // เนื้อหาแอป: จำกัดการวาดไว้ในกรอบเนื้อหา (แอปวาดเกินกรอบก็ไม่ทับแถบชื่อ/หน้าต่างอื่น)
+    let content = win.content();
+    let saved = c.clip();
+    c.set_clip(saved.intersect(content));
+    if !c.clip().is_empty() {
+        match &win.app {
+            App::Terminal(t) => t.draw(c, content.x, content.y, focused),
+            App::Files(f) => f.draw(c, content),
+            App::About => draw_about(c, content, screen_w, screen_h),
+            App::Editor(e) => e.draw(c, content.x, content.y, focused),
+            App::Snake(s) => s.draw(c, content.x, content.y),
+            App::Calculator(calc) => calc.draw(c, content.x, content.y),
+            App::Monitor(m) => m.draw(c, content.x, content.y),
+            App::Network(n) => n.draw(c, content.x, content.y),
+            App::Mines(m) => m.draw(c, content.x, content.y),
+            App::Calendar(cal) => cal.draw(c, content.x, content.y),
+            App::Clock(clock) => clock.draw(c, content.x, content.y),
+            App::Browser(b) => b.draw(c, content.x, content.y, focused),
+            App::Viewer(v) => v.draw(c, content.x, content.y),
+            App::Web(w) => w.draw(c, content.x, content.y),
+            App::User(u) => u.draw(c, content.x, content.y),
+        }
+    }
+    c.set_clip(saved);
+}
+
+// ---------- รูปลูกศรเมาส์ ----------
+// '#' = ดำ, '.' = ขาว, ช่องว่าง = โปร่งใส คืนค่า (รูป, กว้าง, สูง, จุดชี้ x, จุดชี้ y)
+
+const RESIZE_H: [&str; 9] = [
+    "    .       .    ",
+    "   .#.     .#.   ",
+    "  .##.     .##.  ",
+    " .###.......###. ",
+    ".###############.",
+    " .###.......###. ",
+    "  .##.     .##.  ",
+    "   .#.     .#.   ",
+    "    .       .    ",
+];
+
+const RESIZE_V: [&str; 17] = [
+    "    .    ",
+    "   .#.   ",
+    "  .###.  ",
+    " .#####. ",
+    ".#######.",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    ".#######.",
+    " .#####. ",
+    "  .###.  ",
+    "   .#.   ",
+    "    .    ",
+];
+
+const RESIZE_DOWN: [&str; 13] = [
+    "#######.     ",
+    "#####.       ",
+    "#####.       ",
+    "###.##.      ",
+    "##. .##.     ",
+    "#.   .##.    ",
+    ".     .##.   ",
+    "       .##. #",
+    "        .##.#",
+    "         .###",
+    "       .#####",
+    "       .#####",
+    "     .#######",
+];
+
+const RESIZE_UP: [&str; 13] = [
+    "     .#######",
+    "       .#####",
+    "       .#####",
+    "      .##.###",
+    "     .##. .##",
+    "    .##.   .#",
+    "   .##.     .",
+    "# .##.       ",
+    "#.##.        ",
+    "###.         ",
+    "#####.       ",
+    "#####.       ",
+    "#######.     ",
+];
+
+fn cursor_bitmap(c: Cursor) -> (&'static [&'static str], i32, i32, i32, i32) {
+    match c {
+        Cursor::Arrow => (&ARROW, ARROW_WIDTH, ARROW_HEIGHT, 0, 0),
+        Cursor::Horizontal => (&RESIZE_H, 17, 9, 8, 4),
+        Cursor::Vertical => (&RESIZE_V, 9, 17, 4, 8),
+        Cursor::DiagonalDown => (&RESIZE_DOWN, 13, 13, 6, 6),
+        Cursor::DiagonalUp => (&RESIZE_UP, 13, 13, 6, 6),
+    }
+}
+
+// ชื่อหน้าต่าง browser = ชื่อหน้าเว็บ (ตัดให้สั้นพอใส่แถบชื่อ)
+// ล้อเมาส์ → โปรแกรมผู้ใช้ (button = จำนวนบรรทัด บวก = ลง)
+fn push_wheel(u: &UserWin, x: i32, y: i32, lines: i32) {
+    usergfx::push(u.id, usergfx::Event { kind: usergfx::WHEEL, x, y, button: lines, ..usergfx::Event::default() });
+}
+
+fn browser_title(b: &Browser) -> String {
+    let title: String = b.title().chars().take(60).collect();
+    alloc::format!("{} - Web Browser", title)
+}
+
+// แอป Files: รายการไฟล์ทั้งหมดในระบบไฟล์ RAM
+// แอป About: ข้อมูลระบบ
+fn draw_about(c: &mut Canvas, area: Rect, screen_w: i32, screen_h: i32) {
+    c.fill_rect(area, PAGE);
+    let x = area.x + 24;
+    // โลโก้: วงกลมสีส้มแบบ Rust ตัว R ตรงกลาง
+    c.fill_circle(x + 28, area.y + 48, 26, Rgb(222, 99, 52));
+    c.draw_char(x + 24, area.y + 40, b'R', WHITE, None);
+
+    c.draw_text(x + 76, area.y + 28, "My Rust OS 0.1", PAGE_TEXT);
+    c.draw_text(x + 76, area.y + 50, "A Unix-like hobby OS written in Rust", PAGE_DIM);
+
+    let mut screen: StrBuf<48> = StrBuf::new();
+    let _ = write!(screen, "Screen        {} x {}, 32-bit color", screen_w, screen_h);
+    let heap = crate::heap::stats();
+    let mut memory: StrBuf<48> = StrBuf::new();
+    let _ = write!(memory, "Memory        {} MB heap, {} KB in use", heap.size >> 20, heap.used >> 10);
+    let lines = [
+        "Kernel        x86_64, no_std, booted by GRUB",
+        screen.as_str(),
+        "Input         PS/2 keyboard and mouse (interrupts)",
+        memory.as_str(),
+        "Shell         built into the kernel (try 'help')",
+    ];
+    let mut y = area.y + 100;
+    for line in lines {
+        c.draw_text(x, y, line, PAGE_TEXT);
+        y += 22;
+    }
+}

@@ -1,0 +1,117 @@
+// disk.rs — "ดิสก์" แบบไม่สนว่าต่อผ่านอะไร
+//
+// แนวคิด OS: ดิสก์มีหลายชนิด (IDE รุ่นเก่า, SATA ผ่าน AHCI, USB) แต่ละแบบคุยกับฮาร์ดแวร์ต่างกันหมด
+// OS จึงห่อทุกแบบไว้ใต้หน้าตาเดียว "อ่าน/เขียน sector ที่ N" ส่วนที่ใช้ดิสก์ (storage.rs) ไม่ต้องรู้เลยว่าเป็นแบบไหน
+// (Linux เรียกชั้นนี้ว่า block device)
+//
+// Rust: enum ที่แต่ละแบบห่อข้อมูลคนละชนิด + match ในทุกเมธอด = ทางแทน "interface" ที่ไม่ต้องใช้ heap
+
+use crate::ahci::AhciDisk;
+use crate::ata::AtaDisk;
+pub use crate::ata::{DiskError, SECTOR_SIZE};
+use crate::usb_storage::UsbDisk;
+use crate::spin::SpinLock;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+// ดิสก์ลูกเดียวกันอาจถูกใช้สองที่พร้อมกัน (storage.rs เก็บไฟล์ของเรา + fat.rs อ่าน USB พาร์ทิชันอื่น)
+// จึงแชร์ด้วย Arc (นับคนถือ) และให้คำสั่งดิสก์ทุกคำสั่งในเครื่องทำทีละคำสั่งผ่านกุญแจนี้
+static IO: SpinLock<()> = SpinLock::new(());
+
+// ดิสก์ทุกลูกที่เจอตอนบูต
+pub static DISKS: SpinLock<Vec<Arc<Disk>>> = SpinLock::new(Vec::new());
+
+pub enum Disk {
+    Ata(AtaDisk),
+    Ahci(AhciDisk),
+    Usb(UsbDisk),
+}
+
+impl Disk {
+    pub fn sectors(&self) -> u32 {
+        match self {
+            Disk::Ata(d) => d.sectors,
+            Disk::Ahci(d) => d.sectors(),
+            Disk::Usb(d) => d.sectors(),
+        }
+    }
+
+    pub fn name(&self) -> String {
+        match self {
+            Disk::Ata(_) => String::from("IDE disk"),
+            Disk::Ahci(d) => alloc::format!("SATA disk (port {})", d.port()),
+            Disk::Usb(_) => String::from("USB drive"),
+        }
+    }
+
+    // อ่านหลาย sector ต่อกัน (buffer ยาวเป็นจำนวนเท่าของ 512) ดิสก์แบบ DMA ทำทีเดียวได้เร็วกว่ามาก
+    pub fn read_sectors(&self, lba: u32, buffer: &mut [u8]) -> Result<(), DiskError> {
+        check_range(lba, buffer.len(), self.sectors())?;
+        let _io = IO.lock(); // _io ปล่อยกุญแจเองตอนจบฟังก์ชัน
+        match self {
+            Disk::Ata(d) => {
+                for (i, chunk) in buffer.chunks_exact_mut(SECTOR_SIZE).enumerate() {
+                    // try_into = แปลง &mut [u8] (ยาวไม่รู้) เป็น &mut [u8; 512] (ยาวตายตัว) ถ้ายาวไม่ตรงได้ Err
+                    d.read(lba + i as u32, chunk.try_into().unwrap())?;
+                }
+                Ok(())
+            }
+            Disk::Ahci(d) => d.read(lba as u64, buffer),
+            Disk::Usb(d) => d.read(lba, buffer),
+        }
+    }
+
+    pub fn write_sectors(&self, lba: u32, buffer: &[u8]) -> Result<(), DiskError> {
+        check_range(lba, buffer.len(), self.sectors())?;
+        let _io = IO.lock();
+        match self {
+            Disk::Ata(d) => {
+                for (i, chunk) in buffer.chunks_exact(SECTOR_SIZE).enumerate() {
+                    d.write(lba + i as u32, chunk.try_into().unwrap())?;
+                }
+                Ok(())
+            }
+            Disk::Ahci(d) => d.write(lba as u64, buffer),
+            Disk::Usb(d) => d.write(lba, buffer),
+        }
+    }
+
+    pub fn flush(&self) -> Result<(), DiskError> {
+        let _io = IO.lock();
+        match self {
+            Disk::Ata(d) => d.flush(),
+            Disk::Ahci(d) => d.flush(),
+            Disk::Usb(_) => Ok(()), // USB stick เขียนลงจริงเมื่อคำสั่งเขียนจบ
+        }
+    }
+}
+
+fn check_range(lba: u32, bytes: usize, sectors: u32) -> Result<(), DiskError> {
+    let count = (bytes / SECTOR_SIZE) as u64;
+    if bytes % SECTOR_SIZE != 0 || lba as u64 + count > sectors as u64 {
+        return Err(DiskError::OutOfRange);
+    }
+    Ok(())
+}
+
+// หาดิสก์ทุกลูกในเครื่อง: IDE ก่อน แล้ว SATA ทุกช่อง แล้ว USB
+pub fn detect_all() -> Vec<Arc<Disk>> {
+    let disks: Vec<Arc<Disk>> = find_all().into_iter().map(Arc::new).collect();
+    *DISKS.lock() = disks.clone(); // clone ของ Vec<Arc> = ก๊อปแค่ตัวชี้ ไม่ก๊อปดิสก์
+    disks
+}
+
+fn find_all() -> Vec<Disk> {
+    let mut disks = Vec::new();
+    if let Some(d) = crate::ata::detect() {
+        disks.push(Disk::Ata(d));
+    }
+    for d in crate::ahci::detect() {
+        disks.push(Disk::Ahci(d));
+    }
+    for d in crate::usb_storage::take_disks() {
+        disks.push(Disk::Usb(d));
+    }
+    disks
+}

@@ -1,0 +1,490 @@
+// gfx.rs — เครื่องมือวาดรูป: สี, สี่เหลี่ยม, วงกลม, ตัวหนังสือ, ลูกศรเมาส์
+//
+// แนวคิด:
+// - Canvas = "ผืนผ้าใบ" คือก้อนพิกเซล (slice ของ u32) พร้อมความกว้าง ความสูง
+//   วาดลง Canvas ได้ทั้งหน่วยความจำจอจริง และ back buffer ในหน่วยความจำปกติ (ดู framebuffer.rs)
+// - stride = จำนวนพิกเซลต่อหนึ่งแถวในหน่วยความจำ (อาจมากกว่าความกว้างที่มองเห็น)
+// - พิกัดใช้ i32 (ติดลบได้) เพราะหน้าต่างอาจถูกลากจนเลยขอบจอ ส่วนที่อยู่นอกจอจะถูกตัดทิ้ง (clipping)
+
+use crate::font::{FONT, GLYPH_HEIGHT, GLYPH_WIDTH};
+use crate::font_thai::THAI_FONT;
+
+// รหัสตัวอักษรในฟอนต์ของเรา (glyph) 16 บิต:
+//   0x000-0x0FF = ฟอนต์ CP437 เดิม (ASCII + สัญลักษณ์)
+//   0x100-0x17F = ภาษาไทย U+0E00-U+0E7F (ลบ 0xE00 แล้วบวก 0x100)
+// type = ตั้งชื่อเล่นให้ชนิดข้อมูล (Glyph ก็คือ u16 นั่นแหละ แต่อ่านโค้ดแล้วรู้ว่าใช้ทำอะไร)
+pub type Glyph = u16;
+const THAI_BASE: Glyph = 0x100;
+
+// รูปของ glyph 16 แถว
+fn glyph_rows(g: Glyph) -> &'static [u8] {
+    if g >= THAI_BASE && g < THAI_BASE + 0x80 {
+        &THAI_FONT[(g - THAI_BASE) as usize]
+    } else {
+        let b = (g & 0xFF) as usize;
+        &FONT[b * GLYPH_HEIGHT..(b + 1) * GLYPH_HEIGHT]
+    }
+}
+
+// สระบน/ล่าง และวรรณยุกต์ของไทย ("ตัวซ้อน" combining mark) ไม่กินช่องของตัวเอง
+// แต่วาดซ้อนบนช่องของพยัญชนะตัวก่อนหน้า: ั ิ ี ึ ื ุ ู ฺ ็ ่ ้ ๊ ๋ ์ ํ ๎
+pub fn is_combining(g: Glyph) -> bool {
+    matches!(g, 0x131 | 0x134..=0x13A | 0x147..=0x14E)
+}
+
+pub fn is_combining_char(c: char) -> bool {
+    matches!(c as u32, 0xE31 | 0xE34..=0xE3A | 0xE47..=0xE4E)
+}
+
+// นับช่องที่ข้อความใช้บนจอ (ตัวซ้อนไม่นับ)
+pub fn cells(glyphs: &[Glyph]) -> usize {
+    glyphs.iter().filter(|&&g| !is_combining(g)).count()
+}
+
+// ตำแหน่งใน glyphs ที่ตัดได้เมื่อเอา n ช่องแรก (ไม่ตัดตัวซ้อนออกจากพยัญชนะของมัน)
+pub fn split_at_cells(glyphs: &[Glyph], n: usize) -> usize {
+    let mut seen = 0;
+    for (i, &g) in glyphs.iter().enumerate() {
+        if !is_combining(g) {
+            if seen == n {
+                return i;
+            }
+            seen += 1;
+        }
+    }
+    glyphs.len()
+}
+
+// สีแบบ RGB: tuple struct = struct ที่ช่องไม่มีชื่อ เรียกด้วยลำดับ .0 .1 .2
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Rgb(pub u8, pub u8, pub u8);
+
+// แต่ละการ์ดจอเรียงสีในพิกเซลต่างกันได้ เก็บไว้ว่าแดง เขียว น้ำเงิน อยู่บิตที่เท่าไร
+#[derive(Clone, Copy)]
+pub struct PixelFormat {
+    pub red_shift: u8,
+    pub green_shift: u8,
+    pub blue_shift: u8,
+}
+
+impl PixelFormat {
+    pub fn encode(&self, c: Rgb) -> u32 {
+        (c.0 as u32) << self.red_shift | (c.1 as u32) << self.green_shift | (c.2 as u32) << self.blue_shift
+    }
+
+    // กลับกันกับ encode: อ่านค่าพิกเซลบนจอเป็นสี (ใช้ผสมสีแบบโปร่งแสง)
+    pub fn decode(&self, v: u32) -> Rgb {
+        Rgb((v >> self.red_shift) as u8, (v >> self.green_shift) as u8, (v >> self.blue_shift) as u8)
+    }
+}
+
+// สี่เหลี่ยมบนจอ: มุมซ้ายบน (x, y) กว้าง w สูง h
+#[derive(Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    pub fn right(&self) -> i32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> i32 {
+        self.y + self.h
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+
+    // สี่เหลี่ยมเล็กที่สุดที่ครอบทั้งสองอัน (ใช้รวม "พื้นที่ที่ต้องวาดใหม่")
+    pub fn union(&self, other: Rect) -> Rect {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Rect::new(x, y, self.right().max(other.right()) - x, self.bottom().max(other.bottom()) - y)
+    }
+
+    // ส่วนที่ซ้อนทับกัน ถ้าไม่ทับกันเลยจะได้ Rect ว่าง (w หรือ h ≤ 0)
+    pub fn intersect(&self, other: Rect) -> Rect {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        Rect::new(x, y, self.right().min(other.right()) - x, self.bottom().min(other.bottom()) - y)
+    }
+}
+
+// 'a = lifetime: Canvas ยืมก้อนพิกเซลมา จึงมีอายุได้ไม่เกินเจ้าของก้อนนั้น
+pub struct Canvas<'a> {
+    pixels: &'a mut [u32],
+    width: usize,
+    height: usize,
+    stride: usize,
+    format: PixelFormat,
+    // พื้นที่ที่อนุญาตให้วาด (clip): ตอนวาดเฉพาะส่วนที่เปลี่ยน ทุกอย่างนอกกรอบนี้ถูกข้ามทันที
+    // เช่น ลากขอบหน้าต่างเล็ก ๆ ไม่ต้องเสียเวลาระบายพื้นหลังทั้งจอ = ลื่นขึ้นมาก
+    clip: Rect,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(pixels: &'a mut [u32], width: usize, height: usize, stride: usize, format: PixelFormat) -> Canvas<'a> {
+        let clip = Rect::new(0, 0, width as i32, height as i32);
+        Canvas { pixels, width, height, stride, format, clip }
+    }
+
+    // จำกัดการวาดให้อยู่ใน r (ตัดกับขอบจอด้วย)
+    pub fn set_clip(&mut self, r: Rect) {
+        self.clip = r.intersect(Rect::new(0, 0, self.width as i32, self.height as i32));
+    }
+
+    pub fn clip(&self) -> Rect {
+        self.clip
+    }
+
+    // พื้นที่ที่วาดได้จริง (fill_rect ตัดกับกรอบนี้)
+    pub fn bounds(&self) -> Rect {
+        self.clip
+    }
+
+    // ระบายสี่เหลี่ยม (ตัดส่วนที่เกินจอออกก่อน)
+    pub fn fill_rect(&mut self, r: Rect, color: Rgb) {
+        let r = r.intersect(self.bounds());
+        if r.is_empty() {
+            return;
+        }
+        let value = self.format.encode(color);
+        for y in r.y..r.bottom() {
+            let start = y as usize * self.stride + r.x as usize;
+            // .fill() = ใส่ค่าเดียวกันทั้ง slice เร็วกว่าวนใส่ทีละตัวเอง
+            self.pixels[start..start + r.w as usize].fill(value);
+        }
+    }
+
+    // ระบายแบบโปร่งแสง (เหมือนกระจกฝ้าของ Windows): สีใหม่ = สีเดิม + (สีที่ทา - สีเดิม) * alpha / 256
+    // alpha 0 = ใสหมด, 255 = ทึบเกือบเต็ม ต้องอ่านพิกเซลเดิมทุกตัว จึงช้ากว่า fill_rect เล็กน้อย
+    pub fn blend_rect(&mut self, r: Rect, color: Rgb, alpha: u32) {
+        let r = r.intersect(self.clip);
+        if r.is_empty() {
+            return;
+        }
+        let a = alpha as i32;
+        let mix = |old: u8, new: u8| -> u8 { (old as i32 + (new as i32 - old as i32) * a / 256) as u8 };
+        for y in r.y..r.bottom() {
+            let start = y as usize * self.stride + r.x as usize;
+            for p in &mut self.pixels[start..start + r.w as usize] {
+                let old = self.format.decode(*p);
+                *p = self.format.encode(Rgb(mix(old.0, color.0), mix(old.1, color.1), mix(old.2, color.2)));
+            }
+        }
+    }
+
+    // ระบายสีพื้นหลังแบบไล่สีจากบนลงล่าง ระหว่างสี top กับ bottom
+    pub fn fill_gradient(&mut self, r: Rect, top: Rgb, bottom: Rgb) {
+        for i in 0..r.h {
+            // mix = ผสมสีตามสัดส่วน i / h
+            let mix = |a: u8, b: u8| -> u8 { (a as i32 + (b as i32 - a as i32) * i / r.h.max(1)) as u8 };
+            let c = Rgb(mix(top.0, bottom.0), mix(top.1, bottom.1), mix(top.2, bottom.2));
+            self.fill_rect(Rect::new(r.x, r.y + i, r.w, 1), c);
+        }
+    }
+
+    // วาดเส้นขอบสี่เหลี่ยมหนา 1 พิกเซล
+    pub fn stroke_rect(&mut self, r: Rect, color: Rgb) {
+        self.fill_rect(Rect::new(r.x, r.y, r.w, 1), color);
+        self.fill_rect(Rect::new(r.x, r.bottom() - 1, r.w, 1), color);
+        self.fill_rect(Rect::new(r.x, r.y, 1, r.h), color);
+        self.fill_rect(Rect::new(r.right() - 1, r.y, 1, r.h), color);
+    }
+
+    // วาดรูป (พิกเซล 0x00RRGGBB ขนาด src_w x src_h) ให้เต็มกรอบ dest ย่อ/ขยายแบบหยิบจุดที่ใกล้ที่สุด
+    // (nearest neighbor: ขยายแล้วเห็นพิกเซลเป็นสี่เหลี่ยมคม ๆ ไม่เบลอ) วาดเฉพาะส่วนที่อยู่ใน clip
+    pub fn draw_image(&mut self, dest: Rect, src_w: usize, src_h: usize, pixels: &[u32]) {
+        let r = dest.intersect(self.clip);
+        if r.is_empty() || src_w == 0 || src_h == 0 || pixels.len() < src_w * src_h {
+            return;
+        }
+        // การ์ดจอส่วนใหญ่เรียงสีแบบ 0x00RRGGBB เหมือนเรา ก๊อปค่าได้เลย ไม่ต้องแปลง
+        let same = self.format.red_shift == 16 && self.format.green_shift == 8 && self.format.blue_shift == 0;
+        for y in r.y..r.bottom() {
+            let sy = (y - dest.y) as usize * src_h / dest.h as usize;
+            let src_row = &pixels[sy * src_w..sy * src_w + src_w];
+            let start = y as usize * self.stride;
+            for x in r.x..r.right() {
+                let p = src_row[(x - dest.x) as usize * src_w / dest.w as usize];
+                self.pixels[start + x as usize] = if same { p } else { self.format.encode(Rgb((p >> 16) as u8, (p >> 8) as u8, p as u8)) };
+            }
+        }
+    }
+
+    // ก๊อปภาพขนาด w x h (แถวละ w พิกเซล 0x00RRGGBB) มาวางที่ (x, y) แบบ 1:1 เฉพาะส่วนที่อยู่ทั้งใน clip และ limit
+    // (หน้าต่างของโปรแกรมผู้ใช้: ภาพอาจใหญ่กว่ากรอบหน้าต่างชั่วครู่ ห้ามล้นออกไปทับหน้าต่างอื่น)
+    pub fn blit(&mut self, x: i32, y: i32, w: i32, h: i32, pixels: &[u32], limit: Rect) {
+        let r = Rect::new(x, y, w, h).intersect(self.clip).intersect(limit);
+        if r.is_empty() || pixels.len() < (w * h) as usize {
+            return;
+        }
+        let same = self.format.red_shift == 16 && self.format.green_shift == 8 && self.format.blue_shift == 0;
+        for row in r.y..r.bottom() {
+            let src = ((row - y) * w + (r.x - x)) as usize;
+            let dst = row as usize * self.stride + r.x as usize;
+            let n = r.w as usize;
+            if same {
+                self.pixels[dst..dst + n].copy_from_slice(&pixels[src..src + n]);
+            } else {
+                for i in 0..n {
+                    let p = pixels[src + i];
+                    self.pixels[dst + i] = self.format.encode(Rgb((p >> 16) as u8, (p >> 8) as u8, p as u8));
+                }
+            }
+        }
+    }
+
+    pub fn put_pixel(&mut self, x: i32, y: i32, color: Rgb) {
+        let c = self.clip;
+        if x >= c.x && y >= c.y && x < c.right() && y < c.bottom() {
+            let value = self.format.encode(color);
+            self.pixels[y as usize * self.stride + x as usize] = value;
+        }
+    }
+
+    // วงกลมทึบ: ระบายพิกเซลที่ห่างจากศูนย์กลางไม่เกิน r (dx² + dy² ≤ r²)
+    pub fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, color: Rgb) {
+        if Rect::new(cx - r, cy - r, 2 * r + 1, 2 * r + 1).intersect(self.clip).is_empty() {
+            return;
+        }
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx * dx + dy * dy <= r * r {
+                    self.put_pixel(cx + dx, cy + dy, color);
+                }
+            }
+        }
+    }
+
+    // วาดตัวอักษรหนึ่งตัวจากฟอนต์ 8x16: ไล่ 16 แถว แต่ละแถวดู 8 บิต บิตไหนเป็น 1 ก็ระบาย
+    // bg = Some(สี) จะระบายพื้นหลังด้วย, None = พื้นหลังโปร่งใส (เห็นของที่อยู่ข้างใต้)
+    pub fn draw_char(&mut self, x: i32, y: i32, byte: u8, fg: Rgb, bg: Option<Rgb>) {
+        self.draw_glyph(x, y, byte as Glyph, fg, bg);
+    }
+
+    pub fn draw_glyph(&mut self, x: i32, y: i32, g: Glyph, fg: Rgb, bg: Option<Rgb>) {
+        if Rect::new(x, y, GLYPH_WIDTH as i32, GLYPH_HEIGHT as i32).intersect(self.clip).is_empty() {
+            return; // ตัวนี้อยู่นอกพื้นที่ที่ต้องวาด ข้ามเลย
+        }
+        if let Some(bg) = bg {
+            self.fill_rect(Rect::new(x, y, GLYPH_WIDTH as i32, GLYPH_HEIGHT as i32), bg);
+        }
+        for (row, bits) in glyph_rows(g).iter().enumerate() {
+            for col in 0..GLYPH_WIDTH {
+                // 0x80 >> col = บิตที่ col นับจากซ้าย
+                if bits & (0x80 >> col) != 0 {
+                    self.put_pixel(x + col as i32, y + row as i32, fg);
+                }
+            }
+        }
+    }
+
+    // วาดข้อความแบบขยาย scale เท่า: แต่ละจุดของฟอนต์กลายเป็นสี่เหลี่ยม scale x scale พิกเซล
+    // (ฟอนต์เรามีขนาดเดียว 8x16 ขยายแบบนี้ได้ตัวใหญ่ที่ขอบเป็นขั้นบันไดนิดหน่อย แต่อ่านง่าย)
+    pub fn draw_text_scaled(&mut self, x: i32, y: i32, text: &str, fg: Rgb, scale: i32) {
+        let mut cx = x;
+        for c in text.chars() {
+            let g = to_glyph(c);
+            if is_combining(g) && cx > x {
+                // ตัวซ้อน: วาดทับช่องก่อนหน้า ไม่ขยับไปช่องถัดไป
+                self.draw_glyph_scaled(cx - GLYPH_WIDTH as i32 * scale, y, g, fg, scale);
+                continue;
+            }
+            self.draw_glyph_scaled(cx, y, g, fg, scale);
+            cx += GLYPH_WIDTH as i32 * scale;
+        }
+    }
+
+    pub fn draw_glyph_scaled(&mut self, x: i32, y: i32, g: Glyph, fg: Rgb, scale: i32) {
+        if scale == 1 {
+            self.draw_glyph(x, y, g, fg, None);
+            return;
+        }
+        for (row, bits) in glyph_rows(g).iter().enumerate() {
+            for col in 0..GLYPH_WIDTH {
+                if bits & (0x80 >> col) != 0 {
+                    self.fill_rect(Rect::new(x + col as i32 * scale, y + row as i32 * scale, scale, scale), fg);
+                }
+            }
+        }
+    }
+
+    // วาดข้อความทั้งบรรทัด คืนค่าความกว้างที่ใช้ไป (พิกเซล)
+    pub fn draw_text(&mut self, x: i32, y: i32, text: &str, fg: Rgb) -> i32 {
+        let mut cx = x;
+        for c in text.chars() {
+            let g = to_glyph(c);
+            if is_combining(g) && cx > x {
+                self.draw_glyph(cx - GLYPH_WIDTH as i32, y, g, fg, None);
+                continue;
+            }
+            self.draw_glyph(cx, y, g, fg, None);
+            cx += GLYPH_WIDTH as i32;
+        }
+        cx - x
+    }
+
+    // วาด glyph ที่แปลงแล้ว (เช่นจาก browser) ตัวซ้อนวาดทับช่องก่อนหน้า คืนความกว้างที่ใช้ไป
+    pub fn draw_glyphs(&mut self, x: i32, y: i32, glyphs: &[Glyph], fg: Rgb, scale: i32) -> i32 {
+        let step = GLYPH_WIDTH as i32 * scale;
+        let mut cx = x;
+        for &g in glyphs {
+            if is_combining(g) && cx > x {
+                self.draw_glyph_scaled(cx - step, y, g, fg, scale);
+                continue;
+            }
+            self.draw_glyph_scaled(cx, y, g, fg, scale);
+            cx += step;
+        }
+        cx - x
+    }
+
+    // วาดรูปจาก "ภาพตัวอักษร": '#' = สี dark, '.' = สี light, ช่องว่าง = โปร่งใส
+    pub fn draw_bitmap(&mut self, x: i32, y: i32, rows: &[&str], dark: Rgb, light: Rgb) {
+        for (dy, row) in rows.iter().enumerate() {
+            for (dx, c) in row.bytes().enumerate() {
+                match c {
+                    b'#' => self.put_pixel(x + dx as i32, y + dy as i32, dark),
+                    b'.' => self.put_pixel(x + dx as i32, y + dy as i32, light),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+// ความกว้างของข้อความเป็นพิกเซล (ทุกช่องกว้าง 8 เท่ากัน ตัวซ้อนของไทยไม่กินช่อง)
+pub fn text_width(text: &str) -> i32 {
+    (text.chars().filter(|&c| !is_combining_char(c)).count() * GLYPH_WIDTH) as i32
+}
+
+// แปลงตัวอักษร Rust (char) เป็นรหัสในฟอนต์ ASCII ใช้ตรง ๆ ได้ ไทยอยู่ช่วง 0x100
+// ฟอนต์ CP437 มีสัญลักษณ์คณิตศาสตร์บางตัวด้วย ที่เหลือแสดงเป็น ■ (0xFE)
+pub fn to_glyph(c: char) -> Glyph {
+    match c as u32 {
+        0xE01..=0xE5B => THAI_BASE + (c as u32 - 0xE00) as Glyph,
+        _ => to_font_byte(c) as Glyph,
+    }
+}
+
+// ตรงข้ามกับ to_glyph: glyph → ตัวอักษร Unicode (ใช้ตอนคัดลอกข้อความจากจอไปคลิปบอร์ด)
+// ฟอนต์ของเราเป็น CP437 (ชุดตัวอักษรของ PC ยุค DOS) ตารางข้างล่างคือ Unicode ของ glyph 0x00-0x1F และ 0x80-0xFF
+const CP437_LOW: &str = " ☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕‼¶§▬↨↑↓→←∟↔▲▼";
+const CP437_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
+
+pub fn glyph_char(g: Glyph) -> char {
+    match g {
+        0x20..=0x7E => g as u8 as char,
+        0x00..=0x1F => CP437_LOW.chars().nth(g as usize).unwrap_or('?'),
+        0x80..=0xFF => CP437_HIGH.chars().nth(g as usize - 0x80).unwrap_or('?'),
+        THAI_BASE..=0x17F => char::from_u32(0xE00 + (g as u32 - THAI_BASE as u32)).unwrap_or('?'),
+        _ => '?',
+    }
+}
+
+pub fn to_font_byte(c: char) -> u8 {
+    match c {
+        c if (c as u32) < 0x80 => c as u8,
+        '÷' => 0xF6,
+        '±' => 0xF1,
+        '√' => 0xFB,
+        '²' => 0xFD,
+        '·' => 0xFA,
+        _ => 0xFE,
+    }
+}
+
+// ลูกศรเมาส์ขนาด 12x19: '#' = ขอบดำ, '.' = เนื้อขาว
+pub const ARROW: [&str; 19] = [
+    "#           ",
+    "##          ",
+    "#.#         ",
+    "#..#        ",
+    "#...#       ",
+    "#....#      ",
+    "#.....#     ",
+    "#......#    ",
+    "#.......#   ",
+    "#........#  ",
+    "#.........# ",
+    "#..........#",
+    "#......#####",
+    "#...#..#    ",
+    "#..# #..#   ",
+    "#.#  #..#   ",
+    "##    #..#  ",
+    "      #..#  ",
+    "       ##   ",
+];
+pub const ARROW_WIDTH: i32 = 12;
+pub const ARROW_HEIGHT: i32 = 19;
+
+// ---------- ตำแหน่งในข้อความที่มีภาษาไทย ----------
+// String ของ Rust เก็บเป็น UTF-8: ตัวไทยหนึ่งตัวกิน 3 ไบต์ และสระบน/ล่าง/วรรณยุกต์ไม่กินช่องบนจอ
+// ตำแหน่งเคอร์เซอร์จึงเก็บเป็น "เลขไบต์" ที่ต้องอยู่ต้นตัวอักษรเสมอ แล้วแปลงเป็นช่องบนจอตอนวาด
+// "กลุ่มตัวอักษร" (cluster) = ตัวที่กินช่อง + ตัวซ้อนที่ตามมา เช่น "นี้" = น + ี + ้ (1 ช่อง)
+
+// จำนวนช่องที่ข้อความใช้บนจอ
+pub fn str_cells(text: &str) -> usize {
+    text.chars().filter(|&c| !is_combining_char(c)).count()
+}
+
+// ไบต์ที่ช่องที่ n เริ่ม (เกินความยาว = ท้ายข้อความ)
+pub fn byte_at_cell(text: &str, n: usize) -> usize {
+    let mut seen = 0;
+    for (i, c) in text.char_indices() {
+        if !is_combining_char(c) {
+            if seen == n {
+                return i;
+            }
+            seen += 1;
+        }
+    }
+    text.len()
+}
+
+// ต้นตัวอักษรก่อนหน้า (ใช้กับ Backspace: ลบทีละตัว เหมือนพิมพ์ไทยบน Windows ที่ลบวรรณยุกต์ก่อน)
+pub fn prev_char(text: &str, at: usize) -> usize {
+    text[..at].char_indices().last().map_or(0, |(i, _)| i)
+}
+
+// ต้นกลุ่มตัวอักษรก่อนหน้า (ลูกศรซ้าย: ข้ามสระบน/ล่างไปทั้งกลุ่ม)
+pub fn prev_cluster(text: &str, at: usize) -> usize {
+    let mut i = prev_char(text, at);
+    while i > 0 && text[i..].chars().next().map_or(false, is_combining_char) {
+        i = prev_char(text, i);
+    }
+    i
+}
+
+// ต้นกลุ่มตัวอักษรถัดไป (ลูกศรขวา, Delete)
+pub fn next_cluster(text: &str, at: usize) -> usize {
+    let mut chars = text[at..].char_indices();
+    chars.next(); // ข้ามตัวแรก
+    for (i, c) in chars {
+        if !is_combining_char(c) {
+            return at + i;
+        }
+    }
+    text.len()
+}

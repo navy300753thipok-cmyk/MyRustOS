@@ -1,0 +1,334 @@
+// interrupts.rs — IDT: ตารางบอก CPU ว่าเกิดเหตุการณ์แต่ละแบบแล้วให้กระโดดไปที่ไหน
+//
+// แนวคิด OS:
+// - interrupt = สัญญาณที่ทำให้ CPU หยุดงานที่ทำอยู่ชั่วคราว ไปทำ "handler" แล้วกลับมาทำต่อตรงจุดเดิม
+//   มีสองแบบ: exception (CPU เจอข้อผิดพลาดเอง เช่น คำสั่งที่ไม่รู้จัก, เข้าหน่วยความจำที่ไม่มี)
+//   และ IRQ (อุปกรณ์ส่งสัญญาณมา เช่น ตัวจับเวลา, กดแป้น, ขยับเมาส์)
+// - หมายเลข 0-31 Intel จองไว้ให้ exception, เราย้าย IRQ ของอุปกรณ์ไปไว้ที่ 32-47 (ดู pic.rs)
+// - IDT มี 256 ช่อง ช่องละ 16 ไบต์ เก็บ address ของ handler + ใช้ stack ไหน (IST)
+//
+// ทำไมมี assembly: ตอน interrupt เกิด CPU บันทึกแค่ RIP, CS, RFLAGS, RSP, SS ให้
+// รีจิสเตอร์อื่นทั้งหมดเราต้องบันทึกเองก่อนเรียกโค้ด Rust แล้วคืนค่าก่อนกลับ (iretq)
+// ไม่อย่างนั้นโค้ดที่ถูกขัดจะพบว่ารีจิสเตอร์ของตัวเองถูกเปลี่ยนไปเฉย ๆ
+
+use crate::gdt::{IST_DOUBLE_FAULT, IST_INTERRUPTS, TablePointer};
+use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+// ---------- assembly: ทางเข้าของ interrupt ทุกตัว ----------
+// ISR = Interrupt Service Routine
+// แต่ละหมายเลขมี "stub" สั้น ๆ ดันหมายเลขของตัวเองลง stack แล้วไปรวมที่ isr_common
+// exception บางตัว CPU ดัน "error code" มาให้ด้วย ตัวที่ไม่มีเราดัน 0 แทน stack จะได้หน้าตาเหมือนกันทุกตัว
+global_asm!(
+    r#"
+.section .text
+
+.macro ISR num, has_error
+isr_stub_\num:
+.if \has_error == 0
+    push 0
+.endif
+    push \num
+    jmp isr_common
+.endm
+
+ISR 0, 0
+ISR 1, 0
+ISR 2, 0
+ISR 3, 0
+ISR 4, 0
+ISR 5, 0
+ISR 6, 0
+ISR 7, 0
+ISR 8, 1
+ISR 9, 0
+ISR 10, 1
+ISR 11, 1
+ISR 12, 1
+ISR 13, 1
+ISR 14, 1
+ISR 15, 0
+ISR 16, 0
+ISR 17, 1
+ISR 18, 0
+ISR 19, 0
+ISR 20, 0
+ISR 21, 1
+ISR 22, 0
+ISR 23, 0
+ISR 24, 0
+ISR 25, 0
+ISR 26, 0
+ISR 27, 0
+ISR 28, 0
+ISR 29, 1
+ISR 30, 1
+ISR 31, 0
+ISR 32, 0
+ISR 33, 0
+ISR 34, 0
+ISR 35, 0
+ISR 36, 0
+ISR 37, 0
+ISR 38, 0
+ISR 39, 0
+ISR 40, 0
+ISR 41, 0
+ISR 42, 0
+ISR 43, 0
+ISR 44, 0
+ISR 45, 0
+ISR 46, 0
+ISR 47, 0
+ISR 48, 0   // 0x30 = yield: งานขอคืน CPU ให้ scheduler (ดู tasks.rs)
+.global isr_stub_128
+ISR 128, 0  // 0x80 = system call จากโปรแกรมผู้ใช้ (ดู process.rs)
+
+isr_common:
+    // บันทึกรีจิสเตอร์ทั่วไปทั้ง 15 ตัว
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbp, rsp            // rbp = ชี้ไปที่ข้อมูลที่บันทึกไว้ (InterruptFrame)
+    // บันทึกรีจิสเตอร์ SSE/FPU (512 ไบต์) เพราะโค้ด Rust ใน handler อาจใช้รีจิสเตอร์ xmm
+    sub rsp, 512
+    and rsp, -16            // fxsave ต้องการ address หาร 16 ลงตัว
+    fxsave [rsp]
+    mov rdi, rbp            // พารามิเตอร์ตัวแรกของฟังก์ชัน Rust = pointer ไปที่ InterruptFrame
+    mov rsi, rsp            // พารามิเตอร์ตัวที่สอง = pointer ไปที่รีจิสเตอร์ FPU ที่ fxsave ไว้ (scheduler ก๊อปตอนสลับงาน)
+    cld                     // ABI ของ C/Rust ต้องการ direction flag = 0
+    call interrupt_dispatch
+    fxrstor [rsp]
+    mov rsp, rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
+    pop rdx
+    pop rcx
+    pop rax
+    add rsp, 16             // ทิ้งหมายเลข interrupt และ error code
+    iretq                   // กลับไปทำงานต่อจุดเดิม (CPU คืน RIP, CS, RFLAGS, RSP, SS ให้)
+
+// ตาราง address ของ stub ทั้ง 49 ตัว ให้โค้ด Rust ใช้ใส่ IDT
+.section .rodata
+.global isr_table
+.balign 8
+isr_table:
+.irp n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48
+    .quad isr_stub_\n
+.endr
+.section .text
+"#
+);
+
+const STUB_COUNT: usize = 49;
+
+// extern = "มีของชิ้นนี้อยู่ที่อื่น (ใน assembly) ตัวลิงก์จะหาให้"
+extern "C" {
+    static isr_table: [u64; STUB_COUNT];
+    fn isr_stub_128();
+}
+
+pub const SYSCALL_VECTOR: u64 = 0x80;
+
+// ข้อมูลบน stack ตอนเข้า handler เรียงตามที่ isr_common ดันไว้ (ตัวที่ดันทีหลังอยู่ address ต่ำกว่า)
+#[repr(C)]
+#[derive(Clone, Copy)] // ก๊อปได้: ตอนสลับงานเราก๊อปทั้งก้อนเก็บไว้ในตารางงาน
+pub struct InterruptFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+    pub vector: u64,     // หมายเลข interrupt ที่ stub ดันไว้
+    pub error_code: u64, // จาก CPU หรือ 0
+    // ห้าตัวล่างนี้ CPU ดันให้เอง
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+// หนึ่งช่องของ IDT (16 ไบต์) address ของ handler ถูกแบ่งเป็นสามท่อน (รูปแบบสืบทอดจากยุค 32 บิต)
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,        // ใช้ stack ช่องไหนใน IST
+    type_attr: u8,  // 0x8E = present, ring 0, "interrupt gate" (CPU ปิด interrupt ให้ระหว่างอยู่ใน handler)
+    offset_mid: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+impl IdtEntry {
+    const EMPTY: IdtEntry =
+        IdtEntry { offset_low: 0, selector: 0, ist: 0, type_attr: 0, offset_mid: 0, offset_high: 0, reserved: 0 };
+
+    fn new(handler: u64, ist: u8) -> IdtEntry {
+        IdtEntry {
+            offset_low: handler as u16,
+            selector: 0x08, // segment โค้ดใน GDT ของเรา
+            ist,
+            type_attr: 0x8E,
+            offset_mid: (handler >> 16) as u16,
+            offset_high: (handler >> 32) as u32,
+            reserved: 0,
+        }
+    }
+}
+
+static mut IDT: [IdtEntry; 256] = [IdtEntry::EMPTY; 256];
+
+// นับว่าเกิด breakpoint (int3) ไปกี่ครั้งแล้ว ใช้กับคำสั่ง int3 ใน terminal
+pub static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
+
+pub fn init() {
+    unsafe {
+        let idt = &raw mut IDT;
+        let table = &raw const isr_table;
+        for i in 0..STUB_COUNT {
+            // double fault (8) ใช้ stack ของตัวเอง ที่เหลือใช้ stack interrupt ร่วมกัน
+            let ist = if i == 8 { IST_DOUBLE_FAULT } else { IST_INTERRUPTS };
+            (*idt)[i] = IdtEntry::new((*table)[i], ist);
+        }
+        // system call: 0xEE = เหมือน 0x8E แต่ DPL 3 (โปรแกรม ring 3 สั่ง int 0x80 ได้ ช่องอื่นสั่งแล้วโดน exception)
+        let mut syscall = IdtEntry::new(isr_stub_128 as *const () as u64, IST_INTERRUPTS);
+        syscall.type_attr = 0xEE;
+        (*idt)[SYSCALL_VECTOR as usize] = syscall;
+        let pointer = TablePointer { limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16, base: idt as u64 };
+        asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
+    }
+}
+
+// เปิดรับ interrupt (sti = set interrupt flag)
+pub fn enable() {
+    unsafe { asm!("sti", options(nomem, nostack)) }
+}
+
+// (การหลับรอ interrupt ย้ายไปอยู่ที่ tasks::wait_for_work แล้ว เพราะต้องให้งานอื่นทำระหว่างรอ)
+
+const EXCEPTION_NAMES: [&str; 32] = [
+    "Divide error",
+    "Debug",
+    "Non-maskable interrupt",
+    "Breakpoint",
+    "Overflow",
+    "Bound range exceeded",
+    "Invalid opcode",
+    "Device not available",
+    "Double fault",
+    "Coprocessor segment overrun",
+    "Invalid TSS",
+    "Segment not present",
+    "Stack-segment fault",
+    "General protection fault",
+    "Page fault",
+    "Reserved",
+    "x87 floating-point error",
+    "Alignment check",
+    "Machine check",
+    "SIMD floating-point error",
+    "Virtualization error",
+    "Control protection error",
+    "Reserved",
+    "Reserved",
+    "Reserved",
+    "Reserved",
+    "Reserved",
+    "Reserved",
+    "Hypervisor injection",
+    "VMM communication",
+    "Security exception",
+    "Reserved",
+];
+
+// โค้ด Rust ที่ isr_common เรียก: แยกงานตามหมายเลข interrupt
+#[no_mangle]
+extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame, fx: *mut u8) {
+    use crate::tasks::{self, Event};
+    match frame.vector {
+        3 => {
+            // breakpoint: ไม่ร้ายแรง บันทึกแล้วกลับไปทำงานต่อได้เลย (rip ชี้คำสั่งถัดจาก int3 อยู่แล้ว)
+            BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
+        }
+        0..=31 => exception(frame, fx),
+        32..=47 => {
+            let irq = (frame.vector - 32) as u8;
+            crate::pic::handle_irq(irq); // ส่ง EOI ให้ PIC แล้ว จึงสลับงานต่อได้
+            match irq {
+                0 => {
+                    // งานของโปรแกรม user กำลังทำงานอยู่ตรงไหน (คำสั่ง prof): ใน ring 3 เอง หรือในเคอร์เนลระหว่าง system call
+                    if frame.cs & 3 == 3 || crate::tasks::current_is_user() {
+                        crate::profile::sample(frame.rip);
+                    }
+                    tasks::on_interrupt(frame, fx, Event::Timer)
+                }
+                1 | 12 => tasks::on_interrupt(frame, fx, Event::Input),
+                _ => {}
+            }
+        }
+        tasks::YIELD_VECTOR => tasks::on_interrupt(frame, fx, Event::Yield),
+        SYSCALL_VECTOR => crate::process::trap(frame, fx),
+        _ => {}
+    }
+}
+
+// exception อื่น ๆ ยังกู้คืนไม่ได้ จึงหยุดระบบพร้อมแสดงรายละเอียด (panic handler วาดกล่องแดงให้)
+fn exception(frame: &mut InterruptFrame, fx: *mut u8) {
+    let name = EXCEPTION_NAMES[frame.vector as usize];
+    if frame.vector == 14 {
+        // page fault: CR2 เก็บ address ที่พยายามเข้าถึงแล้วพลาด
+        let address: u64;
+        unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+        // ถ้าเกิดในงานเบื้องหลัง: ปิดแค่งานนั้น ระบบทำต่อได้ (format_args! = จัดข้อความโดยไม่ใช้ heap)
+        let rip = frame.rip;
+        if crate::tasks::crash_current(frame, fx, format_args!("{} at {:#x} (rip {:#x})", name, address, rip)) {
+            return;
+        }
+        panic!(
+            "CPU exception {} ({}) accessing {:#x}, error code {:#x}, at rip {:#x}",
+            frame.vector, name, address, frame.error_code, frame.rip
+        );
+    }
+    let rip = frame.rip;
+    // double fault (8) อยู่บน stack คนละอัน และ machine check (18) คือฮาร์ดแวร์เสีย: หยุดทั้งระบบเสมอ
+    let recoverable = frame.vector != 8 && frame.vector != 18;
+    if recoverable && crate::tasks::crash_current(frame, fx, format_args!("{} (rip {:#x})", name, rip)) {
+        return;
+    }
+    panic!("CPU exception {} ({}), error code {:#x}, at rip {:#x}", frame.vector, name, frame.error_code, frame.rip);
+}

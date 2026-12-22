@@ -1,0 +1,31 @@
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+# LTO = ให้คอมไพเลอร์มองโค้ดทุก crate รวมกันตอนท้าย ตัดส่วนที่ไม่ได้ใช้ทิ้งได้มากขึ้น เคอร์เนลเล็กลง
+# (เคอร์เนลต้องยัดลงที่ว่างในไฟล์ ISO ซึ่งมีจำกัด ~2.4 MB) แลกกับ build ช้าลงหน่อย
+lto = true
+codegen-units = 1
+
+# ไลบรารีภายนอก (rustls และเพื่อน) คอมไพล์แบบเน้นขนาดเล็ก ("s") แทนเน้นเร็วสุด
+[profile.release.package."*"]
+opt-level = "s"
+
+# ไลบรารีจากภายนอก (crates.io) ทุกตัวเป็น Rust ล้วน ใช้ได้โดยไม่มี std (no_std)
+[dependencies]
+sha2 = { version = "0.11", default-features = false }        # SHA-256 สำหรับตัวสุ่มเลข
+getrandom = { version = "0.4", default-features = false }    # ช่องทางที่ rustls ขอเลขสุ่ม (เราเป็นผู้ให้ใน random.rs)
+rustls = { version = "0.23", default-features = false, features = ["tls12"] }  # TLS (HTTPS)
+rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["alloc", "tls12"] }  # อัลกอริทึมเข้ารหัสแบบ Rust ล้วน
+webpki-roots = "1"                                            # รายชื่อผู้ออกใบรับรองที่เชื่อถือได้ (จาก Mozilla)

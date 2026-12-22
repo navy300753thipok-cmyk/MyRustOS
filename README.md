@@ -1,0 +1,32 @@
+# My Rust OS
+
+ระบบปฏิบัติการแนว Unix สำหรับ x86_64 เขียนด้วย Rust ตั้งแต่ศูนย์ ทำเพื่อเรียนรู้ว่า OS ทำงานยังไง
+A Unix-like x86_64 operating system written from scratch in Rust, as a learning project.
+
+- Kernel: preemptive multitasking, own heap, ring-3 programs with system calls, ATA/AHCI/USB (xHCI) drivers, FAT32
+- Desktop: windows, Dock, Files, Terminal, Text Editor, System Monitor, games, Thai font and keyboard
+- Network: own TCP/IP stack, HTTPS (rustls), text browser, NetSurf with basic JavaScript
+- Boots from BIOS (GRUB) and UEFI (own loader)
+
+## Build (Windows)
+
+Needs Rust stable with the targets `x86_64-unknown-linux-gnu` and `x86_64-unknown-uefi`, LLVM in `C:\Program Files\LLVM`,
+Python 3, Git for Windows (perl) and QEMU in `C:\Program Files\qemu`.
+
+```powershell
+.\build.ps1
+.\run.ps1
+```
+
+`build.ps1` makes `os.iso` (BIOS) and `os-uefi.img` (USB stick). In the terminal inside the OS, type `help`, or `netsurf example.com`.
+Trying it on a real PC: [docs/real-hardware.md](docs/real-hardware.md) (Thai). Details of every part: [CLAUDE.md](CLAUDE.md) (Thai).
+
+## Third-party parts
+
+| Part | Licence |
+|---|---|
+| `third_party/netsurf` (NetSurf 3.11 and its libraries, Duktape, nsgenbind) | NetSurf GPL v2, the rest MIT, see [its README](third_party/netsurf/README.md) |
+| `user/lua` (Lua 5.4.7) | MIT |
+| `src/font_thai.rs` (GNU Unifont) | GPL v2+ with font exception / OFL |
+| `src/font.rs` (SeaBIOS VGA font) | public domain |
+| `base.iso` (GRUB 2 boot image, used as a template) | GPL v3+, source: https://ftp.gnu.org/gnu/grub/ |

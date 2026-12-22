@@ -1,0 +1,139 @@
+/* sys.c - system call wrappers, program start/exit, and small parts of the C library
+   that have little to do on My Rust OS (environment, signals, locale). */
+#include <myos.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <signal.h>
+#include <locale.h>
+
+int errno;
+
+/* The kernel returns -errno on failure; C programs expect -1 with errno set. */
+static long check(long r) {
+    if (r < 0) {
+        errno = (int)-r;
+        return -1;
+    }
+    return r;
+}
+
+int open(const char *path, int flags, ...) { return (int)check(__syscall(SYS_OPEN, (long)path, (long)strlen(path), flags, 0)); }
+int close(int fd) { return (int)check(__syscall(SYS_CLOSE, fd, 0, 0, 0)); }
+long read(int fd, void *buf, size_t n) { return check(__syscall(SYS_READ, fd, (long)buf, (long)n, 0)); }
+long write(int fd, const void *buf, size_t n) { return check(__syscall(SYS_WRITE_FD, fd, (long)buf, (long)n, 0)); }
+long lseek(int fd, long offset, int whence) {
+    if (fd <= 2) { errno = ESPIPE; return -1; }
+    return check(__syscall(SYS_LSEEK, fd, offset, whence, 0));
+}
+int isatty(int fd) { return fd <= 2; }
+unsigned long myos_uptime_ms(void) { return (unsigned long)__syscall(SYS_UPTIME, 0, 0, 0, 0); }
+void myos_sleep_ms(unsigned long ms) { __syscall(SYS_SLEEP, (long)ms, 0, 0, 0); }
+
+/* sbrk: grow the heap. The kernel maps the new pages right away. */
+void *sbrk(long increment) {
+    static unsigned long end;
+    if (!end) end = (unsigned long)__syscall(SYS_BRK, 0, 0, 0, 0);
+    unsigned long old = end;
+    if (increment == 0) return (void *)old;
+    unsigned long want = old + (unsigned long)increment;
+    unsigned long got = (unsigned long)__syscall(SYS_BRK, (long)want, 0, 0, 0);
+    if (got != want) { errno = ENOMEM; return (void *)-1; }
+    end = got;
+    return (void *)old;
+}
+
+int remove(const char *path) { return (int)check(__syscall(SYS_REMOVE, (long)path, (long)strlen(path), 0, 0)); }
+int rename(const char *a, const char *b) {
+    return (int)check(__syscall(SYS_RENAME, (long)a, (long)strlen(a), (long)b, (long)strlen(b)));
+}
+
+/* ---- start and exit ---- */
+int main(int argc, char **argv);
+void __stdio_flush_all(void);
+
+static void (*exit_handlers[32])(void);
+static int exit_count;
+
+int atexit(void (*f)(void)) {
+    if (exit_count >= 32) return -1;
+    exit_handlers[exit_count++] = f;
+    return 0;
+}
+
+_Noreturn void exit(int code) {
+    while (exit_count > 0) exit_handlers[--exit_count]();
+    __stdio_flush_all();
+    for (int fd = 3; fd < 32; fd++) __syscall(SYS_CLOSE, fd, 0, 0, 0); /* saves files the program left open */
+    __syscall(SYS_EXIT, code, 0, 0, 0);
+    for (;;) {}
+}
+
+_Noreturn void abort(void) {
+    fputs("abort() called\n", stderr);
+    exit(134);
+}
+
+void __assert_fail(const char *expr, const char *file, int line) {
+    fprintf(stderr, "assertion failed: %s (%s:%d)\n", expr, file, line);
+    abort();
+}
+
+/* The kernel gives the whole command line ("lua test.lua 1 2"); split it at spaces.
+   "double quotes" keep spaces inside one argument. */
+extern unsigned long __program_start_ms;
+
+_Noreturn void __libc_start_main(void) {
+    static char line[1024];
+    __program_start_ms = myos_uptime_ms();
+    static char *argv[64];
+    long n = __syscall(SYS_ARGS, (long)line, sizeof line - 1, 0, 0);
+    if (n < 0) n = 0;
+    if (n > (long)sizeof line - 1) n = sizeof line - 1;
+    line[n] = 0;
+    int argc = 0;
+    char *p = line;
+    while (*p && argc < 63) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        if (*p == '"') {
+            argv[argc++] = ++p;
+            while (*p && *p != '"') p++;
+        } else {
+            argv[argc++] = p;
+            while (*p && *p != ' ') p++;
+        }
+        if (*p) *p++ = 0;
+    }
+    if (argc == 0) argv[argc++] = "program";
+    argv[argc] = 0;
+    /* constructors (C __attribute__((constructor)), C++ globals): user.ld collects them in .init_array */
+    extern void (*__init_array_start[])(void), (*__init_array_end[])(void);
+    for (void (**f)(void) = __init_array_start; f < __init_array_end; f++) (*f)();
+    exit(main(argc, argv));
+}
+
+/* ---- things this OS does not have (yet) ---- */
+char *getenv(const char *name) { (void)name; return 0; }
+int system(const char *cmd) { return cmd ? -1 : 0; } /* system(NULL) = 0 means "no shell" */
+sighandler_t signal(int sig, sighandler_t handler) { (void)sig; (void)handler; return SIG_DFL; }
+int raise(int sig) { if (sig == SIGABRT) abort(); return 0; }
+
+static struct lconv c_locale = { ".", "", "" };
+char *setlocale(int category, const char *locale) {
+    (void)category;
+    if (!locale || !*locale || !strcmp(locale, "C") || !strcmp(locale, "POSIX")) return "C";
+    return 0;
+}
+struct lconv *localeconv(void) { return &c_locale; }
+
+/* ---- random numbers (xorshift, not for cryptography) ---- */
+static unsigned long rand_state = 88172645463325252UL;
+void srand(unsigned seed) { rand_state = seed ? seed : 1; }
+int rand(void) {
+    rand_state ^= rand_state << 13;
+    rand_state ^= rand_state >> 7;
+    rand_state ^= rand_state << 17;
+    return (int)(rand_state & RAND_MAX);
+}

@@ -1,0 +1,72 @@
+# NetSurf on My Rust OS
+
+NetSurf 3.11 (framebuffer frontend) runs as a ring-3 program (`netsurf` in the terminal / the "C" icon area).
+It draws into its own window through our window syscalls (18-23) and loads pages through our HTTP syscalls (24, 28, 31).
+Built by `tools/build_netsurf.py` (called from `build.ps1`), output `user/out/netsurf.elf`, packed into `programs.pak`.
+
+## Sources (downloaded 2026-12-21, user approved)
+
+From `https://codeload.github.com/netsurf-browser/<name>/tar.gz/refs/tags/release/<version>`, unpacked unchanged except where listed below.
+
+| Package | Version | sha256 of tarball | Licence |
+|---|---|---|---|
+| netsurf | 3.11 | 380f5bd7ec5cb51746b38a14de86b0a40d6fe9f1fee3261f904c0e099d1483b9 | GPL v2 (artwork + font: MIT) |
+| libcss | 0.9.2 | eea107218f4ec53911bbeca9c3eb897f2636c129db299a68ff52c01e73decb22 | MIT |
+| libdom | 0.4.2 | d0865df7a4e1782653a7dd69649221d5ab007f78b5bf623009aaf7c8b95ce045 | MIT |
+| libhubbub | 0.3.8 | 524129b9a767cfae357201e713b4bc1da415ccef2acd7e010a93a020240a442a | MIT |
+| libnsbmp | 0.1.7 | 602c2d8eb20a11236754a9d182fe12ffbef20dbd01d74a94aaf7dfd3157fb6bc | MIT |
+| libnsfb | 0.2.2 | 015437fb258256ec082f0c2b2475ea751b0275fd4d6f243f638c5dbd4f100764 | MIT |
+| libnsgif | 1.0.0 | 269a0860e24be3de29eff1b91dd0c93adbc86b0225816d48da9b51d585d1b359 | MIT |
+| libnslog | 0.1.3 | c8c40edc8952d3fc2602a4da561fced353bbc40c7d04e90fe1c32845dd1d18d4 | MIT |
+| libnspsl | 0.1.7 | 7da142c0603b16ab12dcc1e164b8dadb600e834281f6e2fd9c49a11162b92008 | MIT |
+| libnsutils | 0.1.1 | 863b21ca159391002c4e63418b22b1c7955db6f393427d2d34572198192b7111 | MIT |
+| libparserutils | 0.2.5 | 4c7c45b8c0e2c8c911ecfe6f19c96fbdec9df2d49751f1b6b6b1528f8de3dc65 | MIT |
+| libutf8proc | 1.3.1 | 936d3e3fda5e8490c10554626b2129c85268180d6e0729bf9f276c5768fb3eeb | MIT (utf8proc licence) |
+| nsgenbind | 0.9 | e4220374563b06437604c68dac2bd7949300ec80df73165366ad26e8b3bef486 | MIT (build tool, runs on the PC only; downloaded 2026-12-22) |
+| libwapcaplet | 0.4.3 | be2acf216143b8bb6c2c9ba4111bdfba2ec0f5a671b8f1ed7f9f024df6230e8d | MIT |
+
+Each package keeps its own `COPYING` / `LICENSE.md`.
+
+JavaScript engine: Duktape (MIT, `netsurf/content/handlers/javascript/duktape/duktape.c`), shipped inside the NetSurf release.
+
+**GPL note:** `netsurf.elf` is NetSurf (GPL v2) linked with our libc and the MIT libraries, so that program as a whole is GPL v2:
+anyone who gets `netsurf.elf` must be able to get its source (all of it is in this folder + `user/libc` + `tools/build_netsurf.py`).
+The kernel is a separate program; it only runs netsurf.elf, like Linux runs a GPL program.
+
+## Our own files (`myos/`, written for this port)
+
+- `surface_myos.c` — libnsfb surface: window create/resize/present, events → NetSurf input (mouse, wheel, keys, resize, close).
+- `fetch_myos.c` — NetSurf fetcher for http/https using the kernel's async HTTP (syscalls 24/28/31): headers, cookies, POST, redirects, 304, auth.
+- `image_myos.c` — PNG/JPEG content handler using the kernel decoder (syscalls 29/30).
+- `main_myos.c` — installs the embedded resources to `/.netsurf/res`, then starts NetSurf with `-f myos`.
+- `zlib_myos.c`, `include/zlib.h`, `include/curl/curl.h` — tiny stand-ins (no compression; only a type name for curl).
+- `relayout_myos.c` — lays the page out again after a script changed the DOM (upstream NetSurf lays out once, so nothing a script did later was visible). Keeps form controls, focus and fetched images; several changes share one relayout; the pause between two grows with their cost.
+- `host/` — getopt/unistd shims to build `convert_font` and nsgenbind on Windows; `nsgenbind_lexers.c` + `*-lexer.h` = hand-written scanners that replace flex.
+- `tools/minibison.py` — our small LALR(1) parser generator, replaces bison for nsgenbind's two grammars.
+
+Generated at build time (in `user/obj/netsurf/gen`): font tables (`convert_font`), images (pure-Python PNG decoder), `resources.inc`, Messages, `testament.h`, `duktape/` (JavaScript bindings written by nsgenbind from the `.bnd` and WebIDL files).
+
+## Changes to upstream files
+
+- `netsurf/utils/config.h` — `#if defined(__myos__)` block at the end: what our libc has and has not (no strptime, mmap, regex, IPv6 ...).
+- `netsurf/utils/utf8.c` — `utf8_prev`/`utf8_next` clamp instead of `assert` (bad offset from textarea crashed on some Wikipedia pages).
+- `netsurf/frontends/framebuffer/fbtk/widget.h` + `fbtk/text.c` — click on the address bar selects all text (highlighted); typing replaces it.
+- `netsurf/frontends/framebuffer/schedule.c` — timer is due when `now >= due` (was `>`): our clock moves in 10 ms steps, and `>` made the main loop spin at 100% CPU.
+
+JavaScript (2026-12-22), all marked `myos` in the source:
+
+- `nsgenbind/src/utils.c` — the buffer for a temporary file name was too short for a real process id (on Windows every output file was deleted).
+- `libdom/src/core/node.c` — listeners on the clicked element ran twice (at target, then again while bubbling).
+- `netsurf/content/handlers/html/` — hooks for the relayout: `html.c`, `private.h`, `html.h`, `dom_event.c`, `css.c`, `object.c`, `forms.c`, `form.c`, `form_internal.h`, `box_special.c`, `box_textarea.c`, `box_construct.c/.h`, `box_manipulate.c`; also `../css/select.c/.h` and `desktop/textarea.c/.h`.
+- `box.h`, `box_construct.c`, `interaction.c` — a click on text goes to the element the text is in (was the enclosing block, so `onclick` on links never ran); `preventDefault()` / `return false` stops links and form buttons.
+- `javascript/duktape/HTMLElement.bnd` + `generics.js` — `element.style` reads and writes the `style` attribute (was an empty dummy).
+- `javascript/duktape/duk_custom.h` — `Date.now()` in milliseconds.
+
+## JavaScript: what works and what does not
+
+Works: ES5 + a few ES6 parts (Duktape), DOM changes, innerHTML, document.write while loading, events, timers, `element.style`.
+A script that runs longer than 10 seconds is stopped; the page freezes until then.
+
+Does not work: modern syntax (`let` in all forms, arrow functions, template strings, classes, modules, async), `fetch`/XMLHttpRequest,
+`localStorage`, `input`/`change`/`submit` events, canvas beyond the basics, relayout of pages with frames or iframes.
+So sites built as JavaScript apps (YouTube, Facebook, Gmail) still do not work here; the Web app (`tools/webhost.py`) shows those.

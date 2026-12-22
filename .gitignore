@@ -1,0 +1,12 @@
+# build output
+target/
+os.iso
+os-uefi.img
+iso/boot/kernel.bin
+user/obj/
+user/out/
+__pycache__/
+# the virtual disk: holds the user's own files
+disk.img
+*.ppm
+serial.log

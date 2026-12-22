@@ -1,0 +1,2 @@
+# keep every file byte for byte: some build tools stop at CRLF line endings
+* -text

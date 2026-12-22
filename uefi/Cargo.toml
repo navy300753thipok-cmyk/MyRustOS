@@ -1,0 +1,20 @@
+# ตัวบูต UEFI ของ My Rust OS (โปรแกรม .efi ที่ firmware ของเครื่องรุ่นใหม่เรียกตอนเปิดเครื่อง)
+# build แยกจากเคอร์เนล: cargo build --release --target x86_64-unknown-uefi (build.ps1 ทำให้)
+[package]
+name = "bootx64"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "bootx64"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+
+# ไม่ใช่ส่วนหนึ่งของ workspace เคอร์เนล
+[workspace]

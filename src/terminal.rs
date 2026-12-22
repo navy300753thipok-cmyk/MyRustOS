@@ -1,0 +1,1630 @@
+// terminal.rs — แอป Terminal: ตารางตัวอักษร + shell ที่รันคำสั่งแบบ Unix
+//
+// แนวคิด:
+// - terminal = ตารางตัวอักษร COLS x ROWS เก็บว่าแต่ละช่องมีตัวอะไร สีอะไร (หลักการเดียวกับ VGA text mode)
+//   ตอนวาดค่อยแปลงเป็นพิกเซลด้วยฟอนต์ ทำให้ย้ายหน้าต่างไปไหนก็วาดใหม่ได้
+// - shell = โปรแกรมที่อ่านบรรทัดคำสั่ง แยกชื่อคำสั่งกับพารามิเตอร์ แล้วทำงานตามนั้น
+// - แก้บรรทัดคำสั่งได้แบบ bash: ลูกศรซ้าย/ขวา, Home/End, Delete, ลูกศรขึ้น/ลง = ประวัติคำสั่ง,
+//   Tab = เติมชื่อคำสั่ง/ไฟล์ให้, Ctrl+C = ยกเลิกบรรทัด, Ctrl+L = ล้างจอ
+//   ใน Linux shell (เช่น bash) เป็นโปรแกรมแยก แต่ OS เรายังไม่มีโปรเซส shell จึงอยู่ในเคอร์เนลไปก่อน
+
+use crate::jobs;
+use crate::net;
+use crate::net_jobs;
+use crate::tasks::{self, Exit, Outcome};
+use crate::fs::FS;
+use crate::gfx::{glyph_char, is_combining, next_cluster, prev_char, prev_cluster, str_cells, to_glyph, Canvas, Glyph, Rect, Rgb};
+
+const BLANK: Glyph = b' ' as Glyph; // ช่องว่าง
+use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
+use crate::keyboard::Key;
+use crate::port::{outb, outw};
+use crate::rtc;
+use crate::strbuf::StrBuf;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::{self, Write};
+
+// ขนาดเริ่มต้น 72x22 ช่อง ปรับได้เมื่อผู้ใช้ลากขอบหน้าต่าง (resize) สูงสุด MAX_COLS ช่องต่อแถว
+pub const COLS: usize = 72;
+pub const ROWS: usize = 22;
+const MAX_COLS: usize = 240; // จอกว้าง 1920 = 240 ช่อง
+pub const PADDING: i32 = 8; // ระยะขอบรอบตัวหนังสือ
+
+// ขนาดพื้นที่ที่ terminal ใช้วาด (พิกเซล) ตอนเปิด
+pub const PIXEL_WIDTH: i32 = COLS as i32 * GLYPH_WIDTH as i32 + 2 * PADDING;
+pub const PIXEL_HEIGHT: i32 = ROWS as i32 * GLYPH_HEIGHT as i32 + 2 * PADDING;
+
+pub const BACKGROUND: Rgb = Rgb(22, 22, 26);
+
+// สีของตัวอักษร เก็บในแต่ละช่องเป็นเลขลำดับ (ประหยัดที่กว่าเก็บ Rgb ทั้งก้อน)
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)] // ให้แต่ละค่าใน enum เก็บเป็น u8 หนึ่งไบต์
+enum Color {
+    Normal,
+    Green,
+    Blue,
+    Red,
+    Yellow,
+}
+
+impl Color {
+    fn rgb(self) -> Rgb {
+        match self {
+            Color::Normal => Rgb(220, 220, 220),
+            Color::Green => Rgb(110, 210, 130),
+            Color::Blue => Rgb(110, 160, 240),
+            Color::Red => Rgb(240, 100, 90),
+            Color::Yellow => Rgb(230, 200, 100),
+        }
+    }
+}
+
+const HELP: &str = "Commands:
+  help              show this list
+  clear             clear the screen
+  echo TEXT         print TEXT   (echo TEXT > FILE writes, >> appends)
+  ls [-l] [-a] [DIR] list a folder (-l sizes, -a hidden too)
+  cd DIR, pwd       go into a folder (cd .. = up, cd = top) / show where
+  mkdir, rmdir DIR  make a folder / delete an empty folder
+  mv OLD NEW        rename, or move into a folder (mv a.txt docs)
+  cp [-r] FROM TO   copy a file (-r: a whole folder)
+  trash [empty]     list the trash / empty it (Files app can restore)
+  files [DIR]       open the Files app here
+  cat FILE...       print files
+  touch FILE        create an empty file
+  rm [-r] FILE      delete a file (-r: a folder and all inside)
+  date              show date and time (from the PC clock)
+  uptime            time since the computer started
+  free, mem, df     memory use / memory map / disk use
+  uname [-a]        show system name
+  whoami            who you are
+  history           commands you typed before
+  exit              close this terminal
+  reboot            restart the computer
+  poweroff          turn off (works in QEMU)
+  int3, crash       test CPU exceptions (crash stops the OS!)
+  edit FILE         open FILE in the text editor
+  view PICTURE      show a PNG/JPEG/BMP picture (Left/Right = next picture)
+  snake             play snake
+  calc [EXPR]       calculate, e.g. calc (2+3)*4/3  (no EXPR = open app)
+Background jobs (run while you keep working):
+  primes N, sleep N, spin, crashjob, panicjob
+  ps, kill PID, top  list tasks / stop one / open System Monitor
+Disks: mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
+Sound (PC speaker): beep [HZ] [MS], play [NOTES]  e.g. play C D E F G:2 - C5
+User programs (ring 3, own memory, talk to the kernel by system calls):
+  hello, count, segv, loop, chello, paint (C), lua [FILE]  or  run FILE [ARGS]  (Ctrl+C stops)
+Apps: cal [M Y], calendar, clock, mines, wallpaper [NAME]
+Network: ifconfig, netsettings, ping HOST, nslookup NAME, wget URL [FILE], browser [URL], web [URL]
+Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears
+Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
+";
+
+// ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
+const COMMANDS: &[&str] = &[
+    "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "snake", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "paint", "lua", "df", "ps", "kill", "top", "netsettings", "primes", "sleep", "spin", "beep", "play", "mount",
+    "crashjob", "panicjob", "cal", "calendar", "clock", "mines", "wallpaper",
+    "ifconfig", "ping", "nslookup", "wget", "browser", "web",
+];
+
+const MAX_LINE: usize = 160;
+const MAX_HISTORY: usize = 100;
+
+// สิ่งที่ terminal ขอให้ desktop ทำแทน (terminal เปิดหน้าต่างเองไม่ได้ เพราะอยู่ข้างใน desktop)
+pub enum Request {
+    Edit(String),
+    Snake,
+    Calculator,
+    Monitor,
+    Mines,
+    Calendar,
+    Clock,
+    Wallpaper(usize),
+    Browser(Option<String>),
+    Web(Option<String>), // แอป Web (เว็บหน้าตาจริงผ่าน webhost)
+    Network,
+    Files(String), // เปิดแอป Files ที่โฟลเดอร์นี้
+    View(String),  // เปิดรูปใน Image Viewer
+}
+
+pub struct Terminal {
+    // ตาราง: Vec ของแถว (จำนวนแถวเปลี่ยนได้) แต่ละแถวเป็น array ยาว MAX_COLS ใช้จริงแค่ cols ช่องแรก
+    chars: Vec<[Glyph; MAX_COLS]>,
+    marks: Vec<[[Glyph; 2]; MAX_COLS]>, // สระบน/ล่าง วรรณยุกต์ ที่ซ้อนบนช่องนั้น (0 = ไม่มี) สูงสุด 2 ตัว เช่น "นี้"
+    colors: Vec<[Color; MAX_COLS]>,
+    cols: usize,
+    rows: usize,
+    width: i32, // ขนาดพื้นที่วาด (พิกเซล)
+    height: i32,
+    row: usize,
+    col: usize,
+    color: Color,
+    line: String,              // บรรทัดที่กำลังพิมพ์ (ยังไม่กด Enter) มีแต่ตัว ASCII จึงนับไบต์ = นับตัวอักษร
+    cursor: usize,             // เคอร์เซอร์อยู่ตัวที่เท่าไรในบรรทัด
+    input_row: usize,          // ตำแหน่งบนจอที่บรรทัดคำสั่งเริ่ม (ต่อจาก prompt)
+    input_col: usize,
+    history: Vec<String>,      // คำสั่งที่เคยพิมพ์
+    history_pos: usize,        // กำลังดูประวัติตัวที่เท่าไร (= history.len() คือบรรทัดใหม่)
+    draft: String,             // บรรทัดที่พิมพ์ค้างไว้ก่อนกดลูกศรขึ้น
+    pub wants_close: bool,     // สั่ง exit แล้ว ให้ desktop ปิดหน้าต่างนี้
+    pub files_changed: bool,   // มีการแก้ไฟล์ ให้ desktop วาดแอป Files ใหม่
+    pub request: Option<Request>,
+    jobs: Vec<(u32, String)>,  // งานเบื้องหลังที่สั่งจาก terminal นี้: (pid, คำสั่ง)
+    select: Option<((usize, usize), (usize, usize))>, // ลากเมาส์เลือกข้อความบนจอ: (จุดเริ่ม, จุดปลาย) แบบ (แถว, ช่อง)
+    cwd: String,               // โฟลเดอร์ปัจจุบัน (path เต็ม "" = ราก) แต่ละ terminal มีของตัวเอง แบบ shell ของ Unix
+    foreground: Option<(u32, String)>, // โปรแกรมผู้ใช้ (ring 3) ที่กำลังรันอยู่หน้าจอ: (pid, ชื่อ) แป้นพิมพ์ส่งให้มัน
+}
+
+impl Terminal {
+    pub fn new() -> Terminal {
+        Terminal {
+            // vec![ค่า; n] = Vec ที่มีค่านี้ n ตัว (สร้างบน heap)
+            chars: vec![[BLANK; MAX_COLS]; ROWS],
+            marks: vec![[[0; 2]; MAX_COLS]; ROWS],
+            colors: vec![[Color::Normal; MAX_COLS]; ROWS],
+            cols: COLS,
+            rows: ROWS,
+            width: PIXEL_WIDTH,
+            height: PIXEL_HEIGHT,
+            row: 0,
+            col: 0,
+            color: Color::Normal,
+            line: String::new(),
+            cursor: 0,
+            input_row: 0,
+            input_col: 0,
+            history: Vec::new(),
+            history_pos: 0,
+            draft: String::new(),
+            wants_close: false,
+            files_changed: false,
+            request: None,
+            jobs: Vec::new(),
+            cwd: String::new(),
+            select: None,
+            foreground: None,
+        }
+    }
+
+    // ข้อความต้อนรับ + prompt แรก
+    pub fn start(&mut self) {
+        self.color = Color::Yellow;
+        let _ = writeln!(self, "My Rust OS 0.1 - terminal");
+        self.color = Color::Normal;
+        let _ = writeln!(self, "Type 'help' to see the commands.\n");
+        self.prompt();
+    }
+
+    // prompt แบบ Linux: root@myos:/$
+    fn prompt(&mut self) {
+        self.color = Color::Green;
+        let _ = write!(self, "root@myos");
+        self.color = Color::Normal;
+        let _ = write!(self, ":");
+        self.color = Color::Blue;
+        let _ = write!(self, "/");
+        let cwd = self.cwd.clone();
+        let _ = write!(self, "{}", cwd);
+        self.color = Color::Normal;
+        let _ = write!(self, "$ ");
+        // จำตำแหน่งเริ่มของบรรทัดคำสั่ง ไว้วาดบรรทัดใหม่เวลาแก้กลางบรรทัด
+        self.input_row = self.row;
+        self.input_col = self.col;
+        self.line.clear();
+        self.cursor = 0;
+    }
+
+    // ---------- ข้อความจากงานเบื้องหลัง ----------
+
+    // พิมพ์ข้อความแทรก "เหนือ" บรรทัดคำสั่งที่กำลังพิมพ์ค้าง แล้ววาด prompt + บรรทัดเดิมกลับมา (แบบ bash)
+    fn notify(&mut self, text: &str, color: Color) {
+        let line = core::mem::take(&mut self.line);
+        let cursor = self.cursor;
+        // ล้างแถวที่บรรทัดคำสั่งเดิมใช้อยู่ (บรรทัดยาวอาจกินหลายแถว)
+        let last = (self.input_row + (self.input_col + str_cells(&line)) / self.cols).min(self.rows - 1);
+        for row in self.input_row..=last {
+            self.chars[row] = [BLANK; MAX_COLS];
+            self.marks[row] = [[0; 2]; MAX_COLS];
+            self.colors[row] = [Color::Normal; MAX_COLS];
+        }
+        self.row = self.input_row;
+        self.col = 0;
+        self.color = color;
+        let _ = writeln!(self, "{}", text);
+        self.color = Color::Normal;
+        self.prompt();
+        self.line = line;
+        self.cursor = cursor;
+        self.redraw_input(0);
+    }
+
+    // desktop เรียกเป็นระยะ: งานไหนจบแล้ว แจ้งผล (คืน true ถ้ามีอะไรขึ้นจอ)
+    pub fn poll_jobs(&mut self) -> bool {
+        let mut printed = self.poll_program();
+        let mut i = 0;
+        while i < self.jobs.len() {
+            let (pid, _) = self.jobs[i];
+            match tasks::collect(pid) {
+                Outcome::Running => i += 1,
+                outcome => {
+                    let (_, command) = self.jobs.remove(i);
+                    let (text, color) = match outcome {
+                        Outcome::Ended { exit: Exit::Finished, result, .. } => {
+                            (alloc::format!("[{}] Done     {}: {}", pid, command, result.unwrap_or_default()), Color::Green)
+                        }
+                        Outcome::Ended { exit: Exit::Stopped, result, .. } => {
+                            (alloc::format!("[{}] Stopped  {}: {}", pid, command, result.unwrap_or_default()), Color::Yellow)
+                        }
+                        Outcome::Ended { exit: Exit::Crashed, note, .. } => (
+                            alloc::format!("[{}] Crashed  {}: {} (the rest of the OS is fine)", pid, command, note.as_str()),
+                            Color::Red,
+                        ),
+                        _ => (alloc::format!("[{}] gone   {}", pid, command), Color::Yellow),
+                    };
+                    self.notify(&text, color);
+                    printed = true;
+                }
+            }
+        }
+        printed
+    }
+
+    // ---------- โปรแกรมผู้ใช้ (process.rs) ----------
+
+    // รันไฟล์ ELF เป็นโปรแกรม ring 3 อยู่หน้าจอ (แบบ shell ของ Unix: รอโปรแกรมจบก่อนค่อยขึ้น prompt)
+    fn start_program(&mut self, name: &str, args: &str) {
+        let elf = match crate::programs::find(name) {
+            Some(bytes) => bytes.to_vec(),
+            None => match crate::fs::read_any(&self.path(name)) {
+                Ok(data) => data,
+                Err(_) => {
+                    let _ = writeln!(self, "run: {}: no such program (installed: {})", name, crate::programs::names().join(", "));
+                    return;
+                }
+            },
+        };
+        let cwd = self.cwd.clone();
+        let task_name = String::from(crate::fs::base_name(name));
+        let args = String::from(args);
+        match tasks::spawn(&task_name, true, move || crate::process::run(elf, cwd, args)) {
+            Some(pid) => self.foreground = Some((pid, String::from(name))),
+            None => self.error("too many tasks running, stop one first (ps, kill PID)"),
+        }
+    }
+
+    // ข้อความจากโปรแกรม: \u{8} = ถอยลบหนึ่งช่อง, ตัวควบคุมอื่นทิ้ง
+    fn program_text(&mut self, text: &str) {
+        for c in text.chars() {
+            if c == '\u{8}' {
+                if self.col > 0 {
+                    self.col -= 1;
+                    self.chars[self.row][self.col] = BLANK;
+                    self.marks[self.row][self.col] = [0; 2];
+                }
+            } else if c == '\t' {
+                // Tab = เว้นไปถึงคอลัมน์ถัดไปที่หาร 8 ลงตัว (print ของ Lua คั่นค่าด้วย Tab)
+                self.put_char(' ');
+                while self.col % 8 != 0 && self.col > 0 {
+                    self.put_char(' ');
+                }
+            } else if c == '\n' || !c.is_control() {
+                self.put_char(c);
+            }
+        }
+    }
+
+    // ดึงข้อความที่โปรแกรมพิมพ์มาแสดง และเช็กว่าจบหรือยัง (คืน true ถ้ามีอะไรขึ้นจอ)
+    fn poll_program(&mut self) -> bool {
+        let Some((pid, _)) = self.foreground else { return false };
+        let output = crate::process::take_output(pid);
+        let mut printed = !output.is_empty();
+        self.program_text(&output);
+        let outcome = tasks::collect(pid);
+        if let Outcome::Running = outcome {
+            return printed;
+        }
+        let rest = crate::process::take_output(pid); // ข้อความที่พิมพ์ก่อนจบพอดี
+        self.program_text(&rest);
+        crate::process::forget(pid);
+        let (_, name) = self.foreground.take().unwrap();
+        if self.col > 0 {
+            self.put_char('\n');
+        }
+        let (color, text) = match outcome {
+            Outcome::Ended { exit: Exit::Finished, result, .. } => (Color::Green, alloc::format!("[{}] {} {}", pid, name, result.unwrap_or_default())),
+            Outcome::Ended { exit: Exit::Stopped, .. } => (Color::Yellow, alloc::format!("[{}] {} stopped", pid, name)),
+            Outcome::Ended { exit: Exit::Crashed, note, .. } => {
+                (Color::Red, alloc::format!("[{}] {} crashed: {} (the rest of the OS is fine)", pid, name, note.as_str()))
+            }
+            _ => (Color::Yellow, alloc::format!("[{}] {} gone", pid, name)),
+        };
+        self.color = color;
+        let _ = writeln!(self, "{}", text);
+        self.color = Color::Normal;
+        self.prompt();
+        printed = true;
+        printed
+    }
+
+    // แป้นที่กดระหว่างโปรแกรมรันอยู่: Ctrl+C = สั่งหยุด, ที่เหลือส่งให้โปรแกรมอ่านด้วย system call read
+    fn program_key(&mut self, pid: u32, key: Key) {
+        match key {
+            Key::Ctrl('c') => {
+                let _ = tasks::stop(pid);
+                let _ = write!(self, "^C");
+            }
+            Key::Char(c) => {
+                let mut buffer = [0u8; 4];
+                crate::process::send_input(pid, c.encode_utf8(&mut buffer));
+            }
+            _ => {}
+        }
+    }
+
+    // เริ่มงานเบื้องหลัง แล้วจำไว้ว่าเป็นของ terminal นี้
+    fn start_job(&mut self, command: &str, job: impl FnOnce() -> String + Send + 'static) {
+        let name = command.split(' ').next().unwrap_or(command);
+        match tasks::spawn(name, true, job) {
+            Some(pid) => {
+                let _ = writeln!(self, "[{}] {} started in the background (kill {} stops it)", pid, command, pid);
+                self.jobs.push((pid, String::from(command)));
+            }
+            None => self.error("too many tasks running, stop one first (ps, kill PID)"),
+        }
+    }
+
+    // cal = ปฏิทินเดือนนี้ หรือ cal เดือน ปี (เช่น cal 2 2028)
+    fn cal(&mut self, args: &str) {
+        let today = rtc::now();
+        let mut parts = args.split_whitespace();
+        let month = parts.next().map(|m| m.parse::<u8>());
+        let year = parts.next().map(|y| y.parse::<u16>());
+        let (month, year) = match (month, year) {
+            (None, _) => (today.month, today.year),
+            (Some(Ok(m)), None) if (1..=12).contains(&m) => (m, today.year),
+            (Some(Ok(m)), Some(Ok(y))) if (1..=12).contains(&m) && y >= 1 => (m, y),
+            _ => {
+                self.error("usage: cal [MONTH [YEAR]]   e.g. cal 2 2028");
+                return;
+            }
+        };
+        for line in crate::calendar::month_text(year, month) {
+            let _ = writeln!(self, "{}", line);
+        }
+    }
+
+    fn ps(&mut self) {
+        let _ = writeln!(self, "  PID  NAME          STATE      CPU%   TIME  AGE  PROGRESS");
+        for t in tasks::list() {
+            let progress = if t.killable { alloc::format!("{}%", t.progress) } else { String::from("-") };
+            let _ = writeln!(
+                self,
+                "{:5}  {:<12}  {:<9} {:4}% {:5}s {:4}s  {}",
+                t.id,
+                t.name.as_str(),
+                t.state.name(),
+                t.cpu_percent,
+                t.cpu_seconds,
+                t.age_seconds,
+                progress
+            );
+        }
+        let _ = writeln!(self, "context switches so far: {}", tasks::switches());
+    }
+
+    // ---------- แสดงผลลงตาราง ----------
+
+    fn put_char(&mut self, c: char) {
+        if c == '\n' {
+            self.new_line();
+            return;
+        }
+        let g = to_glyph(c);
+        // สระบน/ล่าง วรรณยุกต์: ซ้อนบนช่องก่อนหน้า ไม่กินช่องใหม่
+        if is_combining(g) && self.col > 0 {
+            let slots = &mut self.marks[self.row][self.col - 1];
+            if slots[0] == 0 {
+                slots[0] = g;
+            } else {
+                slots[1] = g; // ตัวที่สามขึ้นไปทับตัวที่สอง (ภาษาไทยปกติซ้อนไม่เกินสองตัว)
+            }
+            return;
+        }
+        if self.col >= self.cols {
+            self.new_line();
+        }
+        self.chars[self.row][self.col] = g;
+        self.marks[self.row][self.col] = [0; 2];
+        self.colors[self.row][self.col] = self.color;
+        self.col += 1;
+    }
+
+    fn new_line(&mut self) {
+        self.col = 0;
+        if self.row + 1 < self.rows {
+            self.row += 1;
+        } else {
+            self.scroll();
+        }
+    }
+
+    // เลื่อนทุกแถวขึ้นหนึ่งแถว แล้วล้างแถวล่างสุด
+    fn scroll(&mut self) {
+        // copy_within = ก๊อปข้อมูลภายใน array เดียวกัน จากช่วง 1.. ไปเริ่มที่ 0
+        self.chars.copy_within(1.., 0);
+        self.marks.copy_within(1.., 0);
+        self.colors.copy_within(1.., 0);
+        self.chars[self.rows - 1] = [BLANK; MAX_COLS];
+        self.marks[self.rows - 1] = [[0; 2]; MAX_COLS];
+        self.colors[self.rows - 1] = [Color::Normal; MAX_COLS];
+        // จุดเริ่มบรรทัดคำสั่งเลื่อนขึ้นตามไปด้วย
+        self.input_row = self.input_row.saturating_sub(1); // saturating_sub = ลบแต่ไม่ต่ำกว่า 0
+    }
+
+    fn clear(&mut self) {
+        self.chars = vec![[BLANK; MAX_COLS]; self.rows];
+        self.marks = vec![[[0; 2]; MAX_COLS]; self.rows];
+        self.colors = vec![[Color::Normal; MAX_COLS]; self.rows];
+        self.row = 0;
+        self.col = 0;
+    }
+
+    // วาดบรรทัดคำสั่งใหม่ทั้งบรรทัด (หลังแทรก/ลบกลางบรรทัด) old_len = จำนวนช่องก่อนแก้ ไว้ลบตัวที่เกิน
+    fn redraw_input(&mut self, old_len: usize) {
+        self.row = self.input_row;
+        self.col = self.input_col;
+        self.color = Color::Normal;
+        // mem::take = เอาค่าออกมาแล้วทิ้งค่าว่างไว้แทน (ยืม self.line ค้างไว้ระหว่างเรียก put_char ไม่ได้)
+        let line = core::mem::take(&mut self.line);
+        for c in line.chars() {
+            self.put_char(c);
+        }
+        for _ in str_cells(&line)..old_len {
+            self.put_char(' ');
+        }
+        self.line = line;
+        self.place_cursor();
+    }
+
+    // ย้ายเคอร์เซอร์บนจอไปตรงตำแหน่ง cursor ในบรรทัด (บรรทัดยาวอาจข้ามหลายแถว)
+    fn place_cursor(&mut self) {
+        let offset = self.input_col + str_cells(&self.line[..self.cursor]); // cursor เป็นเลขไบต์ แปลงเป็นช่อง
+        while self.input_row + offset / self.cols >= self.rows {
+            self.scroll();
+        }
+        self.row = self.input_row + offset / self.cols;
+        self.col = offset % self.cols;
+    }
+
+    // เปลี่ยนบรรทัดทั้งบรรทัด (ใช้กับประวัติคำสั่ง)
+    fn replace_line(&mut self, text: String) {
+        let old_len = str_cells(&self.line);
+        self.line = text;
+        self.cursor = self.line.len();
+        self.redraw_input(old_len);
+    }
+
+    // ---------- รับแป้นพิมพ์ ----------
+
+    pub fn key(&mut self, key: Key) {
+        let old_len = str_cells(&self.line);
+        // มีข้อความที่เลือกอยู่ + Ctrl+C = คัดลอก (แบบ Windows Terminal) ไม่ใช่ยกเลิกบรรทัด
+        if key == Key::Ctrl('c') {
+            if let Some(text) = self.selected_text() {
+                crate::clipboard::set(&text);
+                self.select = None;
+                return;
+            }
+        }
+        self.select = None; // แป้นอื่น = เลิกเลือก
+        if let Some((pid, _)) = self.foreground {
+            self.program_key(pid, key);
+            return;
+        }
+        match key {
+            Key::Ctrl('v') => {
+                // วางจากคลิปบอร์ด: เอาแค่บรรทัดแรก (กันวางหลายบรรทัดแล้วรันคำสั่งที่ไม่ได้ตั้งใจ)
+                let text = crate::clipboard::get();
+                let first = text.lines().next().unwrap_or("");
+                for c in first.chars().filter(|c| !c.is_control()) {
+                    if self.line.len() + c.len_utf8() > MAX_LINE {
+                        break;
+                    }
+                    self.line.insert(self.cursor, c);
+                    self.cursor += c.len_utf8();
+                }
+                self.redraw_input(old_len);
+            }
+            Key::Char('\n') => {
+                self.cursor = self.line.len();
+                self.place_cursor();
+                self.put_char('\n');
+                let line = core::mem::take(&mut self.line);
+                // จำคำสั่งไว้ในประวัติ (ไม่จำบรรทัดว่าง และไม่จำซ้ำกับคำสั่งก่อนหน้า)
+                let command = line.trim();
+                if !command.is_empty() && self.history.last().map(|s| s.as_str()) != Some(command) {
+                    if self.history.len() == MAX_HISTORY {
+                        self.history.remove(0);
+                    }
+                    self.history.push(String::from(command));
+                }
+                self.history_pos = self.history.len();
+                self.run(&line);
+                if !self.wants_close && self.foreground.is_none() {
+                    self.prompt();
+                }
+            }
+            Key::Char('\u{8}') => {
+                // Backspace: ลบตัวก่อนเคอร์เซอร์
+                if self.cursor > 0 {
+                    // ลบทีละตัว (ไทย: ลบวรรณยุกต์/สระก่อน แล้วค่อยพยัญชนะ)
+                    self.cursor = prev_char(&self.line, self.cursor);
+                    self.line.remove(self.cursor);
+                    self.redraw_input(old_len);
+                }
+            }
+            Key::Delete => {
+                // Delete: ลบตัวที่เคอร์เซอร์ทับอยู่
+                if self.cursor < self.line.len() {
+                    let end = next_cluster(&self.line, self.cursor);
+                    self.line.replace_range(self.cursor..end, ""); // ลบทั้งกลุ่ม
+                    self.redraw_input(old_len);
+                }
+            }
+            Key::Char('\t') => self.complete(),
+            Key::Char(c) if !c.is_control() => {
+                // Key::Char(c) if ... = match แบบมีเงื่อนไขเพิ่ม (match guard)
+                if self.line.len() < MAX_LINE {
+                    self.line.insert(self.cursor, c); // แทรกตรงเคอร์เซอร์ (ไม่จำเป็นต้องอยู่ท้ายบรรทัด)
+                    self.cursor += c.len_utf8(); // ไทยกิน 3 ไบต์
+                    self.redraw_input(old_len);
+                }
+            }
+            Key::Left => {
+                if self.cursor > 0 {
+                    self.cursor = prev_cluster(&self.line, self.cursor);
+                    self.place_cursor();
+                }
+            }
+            Key::Right => {
+                if self.cursor < self.line.len() {
+                    self.cursor = next_cluster(&self.line, self.cursor);
+                    self.place_cursor();
+                }
+            }
+            Key::Home => {
+                self.cursor = 0;
+                self.place_cursor();
+            }
+            Key::End => {
+                self.cursor = self.line.len();
+                self.place_cursor();
+            }
+            Key::Up => {
+                if self.history_pos > 0 {
+                    if self.history_pos == self.history.len() {
+                        self.draft = self.line.clone(); // clone = ก๊อปทั้งก้อน (String ก๊อปด้วย = ไม่ได้)
+                    }
+                    self.history_pos -= 1;
+                    let text = self.history[self.history_pos].clone();
+                    self.replace_line(text);
+                }
+            }
+            Key::Down => {
+                if self.history_pos < self.history.len() {
+                    self.history_pos += 1;
+                    let text = if self.history_pos == self.history.len() {
+                        core::mem::take(&mut self.draft)
+                    } else {
+                        self.history[self.history_pos].clone()
+                    };
+                    self.replace_line(text);
+                }
+            }
+            Key::Ctrl('c') => {
+                // ยกเลิกบรรทัดนี้ แสดง ^C แล้วขึ้น prompt ใหม่ (แบบ bash)
+                self.cursor = self.line.len();
+                self.place_cursor();
+                let _ = writeln!(self, "^C");
+                self.history_pos = self.history.len();
+                self.prompt();
+            }
+            Key::Ctrl('l') => {
+                // ล้างจอ แต่เก็บบรรทัดที่พิมพ์ค้างไว้
+                let line = core::mem::take(&mut self.line);
+                let cursor = self.cursor;
+                self.clear();
+                self.prompt();
+                self.line = line;
+                self.cursor = cursor;
+                self.redraw_input(0);
+            }
+            _ => {}
+        }
+    }
+
+    // Tab: เติมคำที่พิมพ์ค้างให้ครบ คำแรก = ชื่อคำสั่ง, คำถัดไป = ชื่อไฟล์
+    // ถ้ามีหลายตัวเลือก เติมส่วนที่เหมือนกันให้ แล้วแสดงตัวเลือกทั้งหมด
+    fn complete(&mut self) {
+        if self.cursor != self.line.len() {
+            return; // เติมได้เฉพาะตอนเคอร์เซอร์อยู่ท้ายบรรทัด
+        }
+        // rfind = หาจากด้านหลัง: ช่องว่างตัวสุดท้ายอยู่ไหน คำที่กำลังพิมพ์เริ่มถัดจากนั้น
+        let start = self.line.rfind(' ').map(|i| i + 1).unwrap_or(0);
+        let word = String::from(&self.line[start..]);
+        let first_word = self.line[..start].trim().is_empty();
+        let candidates: Vec<String> = if first_word {
+            COMMANDS.iter().filter(|c| c.starts_with(word.as_str())).map(|c| String::from(*c)).collect()
+        } else {
+            // เติม path: ส่วนก่อน / ตัวสุดท้าย = โฟลเดอร์ที่จะดู, ส่วนหลัง = ชื่อที่พิมพ์ค้าง
+            let (dir_part, prefix) = match word.rfind('/') {
+                Some(i) => (&word[..=i], &word[i + 1..]),
+                None => ("", word.as_str()),
+            };
+            let dir = crate::fs::resolve(&self.cwd, dir_part);
+            FS.lock()
+                .list_dir(&dir)
+                .into_iter()
+                .filter(|e| e.name.starts_with(prefix))
+                .map(|e| alloc::format!("{}{}{}", dir_part, e.name, if e.is_dir { "/" } else { "" }))
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        // ส่วนต้นที่ทุกตัวเลือกเหมือนกัน
+        let mut common = candidates[0].clone();
+        for c in &candidates[1..] {
+            let mut same = common.bytes().zip(c.bytes()).take_while(|(a, b)| a == b).count();
+            while !common.is_char_boundary(same) {
+                same -= 1; // ห้ามตัดกลางตัวไทย (ตัวละ 3 ไบต์)
+            }
+            common.truncate(same);
+        }
+        let old_len = str_cells(&self.line);
+        if candidates.len() == 1 && !common.ends_with('/') {
+            common.push(' '); // โฟลเดอร์ไม่เติมช่องว่าง จะได้กด Tab ต่อเข้าไปข้างในได้
+        }
+        if common.len() > word.len() && start + common.len() <= MAX_LINE {
+            self.line.truncate(start);
+            self.line.push_str(&common);
+            self.cursor = self.line.len();
+            self.redraw_input(old_len);
+        } else if candidates.len() > 1 {
+            // แสดงตัวเลือก แล้วขึ้น prompt ใหม่พร้อมบรรทัดเดิม
+            self.cursor = self.line.len();
+            self.place_cursor(); // ไปท้ายบรรทัดก่อน แล้วค่อยขึ้นบรรทัดใหม่
+            let line = core::mem::take(&mut self.line);
+            self.put_char('\n');
+            for c in &candidates {
+                let _ = write!(self, "{}  ", c);
+            }
+            self.put_char('\n');
+            self.prompt();
+            self.line = line;
+            self.cursor = self.line.len();
+            self.redraw_input(0);
+        }
+    }
+
+    // ---------- shell: แยกคำสั่งแล้วทำงาน ----------
+
+    fn run(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        // split_once(' ') = แยกที่ช่องว่างแรก ได้ (ชื่อคำสั่ง, ส่วนที่เหลือ)
+        let (command, args) = match line.split_once(' ') {
+            Some((c, a)) => (c, a.trim()),
+            None => (line, ""),
+        };
+
+        match command {
+            "help" => {
+                let _ = write!(self, "{}", HELP);
+            }
+            "clear" => self.clear(),
+            "echo" => self.echo(args),
+            "ls" => self.ls(args),
+            "cd" => self.cd(args),
+            "mkdir" => self.mkdir(args),
+            "rmdir" => self.rmdir(args),
+            "mv" => self.mv(args),
+            "cp" => self.cp(args),
+            "trash" => self.trash(args),
+            "files" => {
+                let dir = self.path(args);
+                if FS.lock().is_dir(&dir) {
+                    self.request = Some(Request::Files(dir));
+                } else {
+                    self.error("files: no such folder");
+                }
+            }
+            "cat" => self.cat(args),
+            "touch" => self.touch(args),
+            "rm" => self.rm(args),
+            "date" => {
+                let t = rtc::now();
+                let _ = writeln!(
+                    self,
+                    "{} {} {:2} {:02}:{:02}:{:02} {}",
+                    t.weekday_name(),
+                    t.month_name(),
+                    t.day,
+                    t.hour,
+                    t.minute,
+                    t.second,
+                    t.year
+                );
+            }
+            // prof = ดูว่าโปรแกรม user ใช้เวลาอยู่ที่ไหน (ที่อยู่คำสั่งที่เจอบ่อยสุด) ส่งออก serial ด้วย, prof reset = เริ่มจดใหม่
+            "prof" => {
+                if args == "reset" {
+                    crate::profile::reset();
+                    let _ = writeln!(self, "profile cleared");
+                } else {
+                    let report = crate::profile::report(25);
+                    serial_println!("{}", report);
+                    let _ = write!(self, "{}", report);
+                }
+            }
+            "uptime" => {
+                // นับจากจำนวนครั้งที่ตัวจับเวลา (PIT) ส่ง interrupt มา: 100 ครั้ง = 1 วินาที
+                let ticks = crate::pic::ticks();
+                let seconds = ticks / crate::pic::TIMER_HZ;
+                let _ = writeln!(
+                    self,
+                    "up {}:{:02}:{:02}  ({} timer interrupts)",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60,
+                    ticks
+                );
+            }
+            "int3" => {
+                // int3 = คำสั่ง breakpoint ของ CPU (ที่ debugger ใช้) ทำให้เกิด exception 3
+                // handler นับจำนวนแล้วกลับมาทำงานต่อ แสดงว่า exception กลับมาได้โดยไม่พัง
+                unsafe { core::arch::asm!("int3") };
+                let count = crate::interrupts::BREAKPOINTS.load(core::sync::atomic::Ordering::Relaxed);
+                let _ = writeln!(self, "breakpoint handled, came back safely (count {})", count);
+            }
+            "crash" => {
+                // อ่าน address ที่ไม่ได้ map ไว้ (เกิน 4 GiB) → page fault (exception 14) → จอแดง
+                // read_volatile = บังคับให้อ่านจริง ไม่ให้คอมไพเลอร์ตัดทิ้ง
+                let address = 0xDEAD_BEEF_000 as *const u8;
+                let value = unsafe { core::ptr::read_volatile(address) };
+                let _ = writeln!(self, "read {} (should not get here)", value);
+            }
+            "free" => self.free(),
+            "history" => {
+                // แสดงประวัติคำสั่ง มีเลขลำดับนำหน้าแบบ bash
+                let lines: Vec<String> =
+                    self.history.iter().enumerate().map(|(i, h)| alloc::format!("{:4}  {}", i + 1, h)).collect();
+                for line in lines {
+                    let _ = writeln!(self, "{}", line);
+                }
+            }
+            "edit" => {
+                if args.is_empty() {
+                    self.error("usage: edit FILE");
+                } else {
+                    let path = self.path(args);
+                    self.request = Some(Request::Edit(path));
+                }
+            }
+            "view" => {
+                if args.is_empty() {
+                    self.error("usage: view PICTURE   (PNG, JPEG or BMP)");
+                } else if !FS.lock().exists(&self.path(args)) {
+                    self.error("view: no such file");
+                } else {
+                    let path = self.path(args);
+                    self.request = Some(Request::View(path));
+                }
+            }
+            "snake" => self.request = Some(Request::Snake),
+            "calc" => {
+                if args.is_empty() {
+                    self.request = Some(Request::Calculator);
+                } else {
+                    // ใช้ตัวคำนวณเดียวกับแอป Calculator
+                    match crate::calc::evaluate(args) {
+                        Ok(value) => {
+                            let _ = writeln!(self, "{}", crate::calc::format_number(value));
+                        }
+                        Err(e) => {
+                            let message = alloc::format!("calc: {}", e.message());
+                            self.error(&message);
+                        }
+                    }
+                }
+            }
+            "mem" => self.mem(),
+            "ps" => self.ps(),
+            "calendar" => self.request = Some(Request::Calendar),
+            "clock" => self.request = Some(Request::Clock),
+            "mines" => self.request = Some(Request::Mines),
+            "cal" => self.cal(args),
+            "wallpaper" => {
+                if args.is_empty() {
+                    let current = crate::wallpaper::load();
+                    for (i, w) in crate::wallpaper::WALLPAPERS.iter().enumerate() {
+                        let mark = if i == current { "*" } else { " " };
+                        let _ = writeln!(self, "{} {}", mark, w.name);
+                    }
+                    let _ = writeln!(self, "usage: wallpaper NAME   (saved in settings.cfg)");
+                } else {
+                    match crate::wallpaper::find(args) {
+                        Some(index) => {
+                            self.request = Some(Request::Wallpaper(index));
+                            self.files_changed = true;
+                        }
+                        None => self.error("wallpaper: unknown name (type wallpaper to see the list)"),
+                    }
+                }
+            }
+            "top" => self.request = Some(Request::Monitor),
+            "netsettings" => self.request = Some(Request::Network),
+            "kill" => match args.parse::<u32>() {
+                // parse::<u32>() = แปลงข้อความเป็นตัวเลข ได้ Result (Ok(เลข) หรือ Err ถ้าไม่ใช่ตัวเลข)
+                Ok(pid) => match tasks::stop(pid) {
+                    Ok(()) => {
+                        let _ = writeln!(self, "kill: asked task {} to stop", pid);
+                    }
+                    Err(e) => {
+                        let message = alloc::format!("kill: {}: {}", pid, e);
+                        self.error(&message);
+                    }
+                },
+                Err(_) => self.error("usage: kill PID   (see ps for the numbers)"),
+            },
+            "primes" => {
+                let limit = if args.is_empty() { Ok(300_000) } else { args.parse::<u64>() };
+                match limit {
+                    Ok(n) if n >= 2 && n <= 100_000_000 => {
+                        let command = alloc::format!("primes {}", n);
+                        // move = closure เอา n ไปเป็นของตัวเอง (งานรันทีหลังในอีก task ยืมของจากที่นี่ไม่ได้)
+                        self.start_job(&command, move || jobs::primes(n));
+                    }
+                    _ => self.error("usage: primes N   (N from 2 to 100000000)"),
+                }
+            }
+            "sleep" => match args.parse::<u64>() {
+                Ok(n) if n <= 3600 => {
+                    let command = alloc::format!("sleep {}", n);
+                    self.start_job(&command, move || jobs::sleep(n));
+                }
+                _ => self.error("usage: sleep SECONDS   (up to 3600)"),
+            },
+            "spin" => self.start_job("spin", jobs::spin),
+            "beep" => {
+                // beep [ความถี่ Hz] [นานกี่ ms]
+                let mut parts = args.split_whitespace().map(|p| p.parse::<u64>());
+                match (parts.next(), parts.next()) {
+                    (None, _) => crate::sound::beep(880, 200),
+                    (Some(Ok(hz)), None) if (20..=20000).contains(&hz) => crate::sound::beep(hz as u32, 200),
+                    (Some(Ok(hz)), Some(Ok(ms))) if (20..=20000).contains(&hz) && ms <= 10_000 => crate::sound::beep(hz as u32, ms),
+                    _ => self.error("usage: beep [HZ 20-20000] [MS]   e.g. beep 440 500"),
+                }
+            }
+            "play" => {
+                // play โน้ต... (ไม่ใส่ = ทำนองตัวอย่าง) เล่นในงานเบื้องหลัง พิมพ์ต่อได้ระหว่างเล่น
+                let text = if args.is_empty() { crate::sound::DEMO } else { args };
+                match crate::sound::parse_melody(text) {
+                    Ok(notes) if !notes.is_empty() => {
+                        let command = alloc::format!("play {}", args);
+                        self.start_job(command.trim_end(), move || crate::sound::play(&notes, 250));
+                    }
+                    Ok(_) => self.error("play: no notes"),
+                    Err(e) => self.error(&alloc::format!("play: {}", e)),
+                }
+            }
+            "crashjob" => self.start_job("crashjob", jobs::crash),
+            "panicjob" => self.start_job("panicjob", jobs::panic_job),
+            "ifconfig" => self.ifconfig(),
+            "ping" if !args.is_empty() => {
+                let host = String::from(args);
+                let command = alloc::format!("ping {}", host);
+                self.start_job(&command, move || net_jobs::ping(&host));
+            }
+            "ping" => self.error("usage: ping HOST   (e.g. ping 10.0.2.2 or ping example.com)"),
+            "nslookup" if !args.is_empty() => {
+                let host = String::from(args);
+                let command = alloc::format!("nslookup {}", host);
+                self.start_job(&command, move || net_jobs::nslookup(&host));
+            }
+            "browser" => {
+                let address = if args.is_empty() { None } else { Some(String::from(args)) };
+                self.request = Some(Request::Browser(address));
+            }
+            "web" => {
+                let address = if args.is_empty() { None } else { Some(String::from(args)) };
+                self.request = Some(Request::Web(address));
+            }
+            "wget" if !args.is_empty() => {
+                let mut words = args.split_whitespace();
+                let address = String::from(words.next().unwrap_or(""));
+                // ไม่ได้บอกชื่อไฟล์ = ตั้งชื่อเองแล้วเก็บในโฟลเดอร์ปัจจุบัน
+                let file = words.next().map(|f| self.path(f));
+                let dir = self.cwd.clone();
+                let command = alloc::format!("wget {}", address);
+                self.files_changed = true;
+                self.start_job(&command, move || net_jobs::wget(&address, file, &dir));
+            }
+            "wget" => self.error("usage: wget URL [FILE]   (e.g. wget example.com, wget https://example.com)"),
+            "nslookup" => self.error("usage: nslookup NAME   (e.g. nslookup example.com)"),
+            "mount" => self.mount(args),
+            "df" => match crate::storage::info() {
+                // df = disk free: ใช้ดิสก์ไปเท่าไร
+                Some(d) => {
+                    let _ = writeln!(self, "disk      {:>10}  ({})", Size(d.disk_bytes as usize), d.place);
+                    let _ = writeln!(self, "  usable  {:>10}  (half is kept as a safe copy)", Size(d.capacity));
+                    let _ = writeln!(self, "  used    {:>10}  {}%", Size(d.used), d.used * 100 / d.capacity.max(1));
+                    let _ = writeln!(self, "  saved {} times", d.generation);
+                }
+                None if crate::storage::foreign_disk() => {
+                    self.error("df: the disk belongs to another system (e.g. Windows), so it is left untouched");
+                    self.error("    files are in RAM only and are lost on restart");
+                }
+                None => self.error("df: no disk - files are in RAM only and are lost on restart"),
+            },
+            "uname" => {
+                if args == "-a" {
+                    let _ = writeln!(self, "MyRustOS myos 0.1.0 x86_64");
+                } else {
+                    let _ = writeln!(self, "MyRustOS");
+                }
+            }
+            "whoami" => {
+                let _ = writeln!(self, "root");
+            }
+            "pwd" => {
+                let cwd = self.cwd.clone();
+                let _ = writeln!(self, "/{}", cwd);
+            }
+            "exit" => self.wants_close = true,
+            "reboot" => {
+                // สั่งชิปคีย์บอร์ดให้ส่งสัญญาณรีเซ็ต CPU (วิธีดั้งเดิมของเครื่อง PC)
+                outb(0x64, 0xFE);
+            }
+            "poweroff" | "shutdown" => {
+                // พอร์ตปิดเครื่องของ QEMU (เครื่องจริงต้องใช้ ACPI ซึ่งยังไม่มี)
+                outw(0x604, 0x2000);
+                self.error("poweroff: not supported on this machine yet, just turn it off :)");
+            }
+            "run" if !args.is_empty() => {
+                let name = args.split_whitespace().next().unwrap_or("");
+                self.start_program(name, args);
+            }
+            // ชื่อโปรแกรมที่มากับ OS พิมพ์ตรง ๆ ได้ (แบบ /bin ของ Unix)
+            _ if crate::programs::find(command).is_some() => self.start_program(command, line),
+            _ => {
+                self.color = Color::Red;
+                let _ = writeln!(self, "{}: command not found", command);
+                self.color = Color::Normal;
+            }
+        }
+    }
+
+    // ifconfig = ดูการ์ดแลนและที่อยู่ IP ของเรา
+    fn ifconfig(&mut self) {
+        match (net::status(), net::info()) {
+            (net::Status::NoCard, _) => self.error("ifconfig: no network card (start QEMU with .\\run.ps1, it adds one)"),
+            (_, None) => self.error("ifconfig: the network is still starting, try again"),
+            (status, Some(i)) => {
+                let _ = writeln!(self, "eth0  {}  MAC {}  ({})", i.card, i.mac, status.text());
+                if status == net::Status::Ready {
+                    let _ = writeln!(self, "      inet {}  netmask {}", i.ip, i.netmask);
+                    let dns_note = if i.custom_dns { " (custom)" } else { "" };
+                    let _ = writeln!(self, "      gateway {}  dns {}{}", i.gateway, i.dns, dns_note);
+                }
+                let _ = writeln!(self, "      RX {} packets ({} bytes)  TX {} packets ({} bytes)", i.rx_packets, i.rx_bytes, i.tx_packets, i.tx_bytes);
+                let _ = writeln!(self, "      open TCP connections: {}", i.sockets);
+            }
+        }
+    }
+
+    fn error(&mut self, message: &str) {
+        self.color = Color::Red;
+        let _ = writeln!(self, "{}", message);
+        self.color = Color::Normal;
+    }
+
+    // echo TEXT, echo TEXT > FILE, echo TEXT >> FILE
+    fn echo(&mut self, args: &str) {
+        let Some(pos) = args.find('>') else {
+            // let ... else = ถ้าไม่ตรงรูปแบบ ให้ทำบล็อก else (ซึ่งต้องออกจากฟังก์ชัน)
+            let _ = writeln!(self, "{}", args);
+            return;
+        };
+        let text = args[..pos].trim();
+        let rest = &args[pos..];
+        let (append, name) = match rest.strip_prefix(">>") {
+            Some(name) => (true, name.trim()),
+            None => (false, rest[1..].trim()),
+        };
+        let path = self.path(name);
+        let name = path.as_str();
+        let result = if crate::fs::is_mounted(name) {
+            // ดิสก์ FAT: ต่อท้าย = อ่านของเดิมมาต่อ แล้วเขียนทั้งไฟล์ใหม่
+            let mut data = if append { crate::fs::read_any(name).unwrap_or_default() } else { Vec::new() };
+            data.extend_from_slice(text.as_bytes());
+            data.push(b'\n');
+            crate::fs::write_any(name, &data)
+        } else {
+            let mut fs = FS.lock();
+            fs.write(name, text.as_bytes(), append).and_then(|_| fs.write(name, b"\n", true))
+        }; // ปลดล็อก FS ตรงนี้ ก่อนเขียนข้อความลง terminal
+        self.files_changed = true;
+        if let Err(e) = result {
+            let mut msg: StrBuf<80> = StrBuf::new();
+            let _ = write!(msg, "echo: {}: {}", name, e);
+            self.error(msg.as_str());
+        }
+    }
+
+    // แปลงสิ่งที่พิมพ์เป็น path เต็ม (นับจากโฟลเดอร์ปัจจุบัน)
+    fn path(&self, input: &str) -> String {
+        crate::fs::resolve(&self.cwd, input)
+    }
+
+    // แสดง error แบบ "คำสั่ง: ชื่อ: สาเหตุ"
+    fn fs_error(&mut self, command: &str, name: &str, e: crate::fs::FsError) {
+        let message = alloc::format!("{}: {}: {}", command, name, e);
+        self.error(&message);
+    }
+
+    // ls [-l] [DIR]: โฟลเดอร์แสดงเป็นสีฟ้ามี / ต่อท้าย (แบบ ls --color ของ Linux)
+    fn ls(&mut self, args: &str) {
+        let mut long = false;
+        let mut all = false;
+        let mut target = "";
+        for word in args.split_whitespace() {
+            match word {
+                "-l" => long = true,
+                "-a" => all = true,
+                "-la" | "-al" => {
+                    long = true;
+                    all = true;
+                }
+                _ => target = word,
+            }
+        }
+        let dir = self.path(target);
+        // ก๊อปรายชื่อออกมาก่อน แล้วค่อยปลดล็อก FS (ระหว่างถือล็อกห้ามทำงานนาน)
+        let entries = {
+            let fs = FS.lock();
+            if !fs.is_dir(&dir) {
+                None
+            } else {
+                let mut entries = fs.list_dir(&dir);
+                if !all {
+                    entries.retain(|e| !e.name.starts_with('.')); // ชื่อขึ้นต้นด้วยจุด = ซ่อน (แบบ Unix)
+                }
+                Some(entries)
+            }
+        };
+        let Some(entries) = entries else {
+            self.fs_error("ls", target, crate::fs::FsError::NoFolder);
+            return;
+        };
+        let count = entries.len();
+        if long {
+            let _ = writeln!(self, "total {}", count);
+        }
+        for (i, e) in entries.iter().enumerate() {
+            let shown = if e.is_dir { alloc::format!("{}/", e.name) } else { e.name.clone() };
+            if long {
+                if e.is_dir {
+                    let _ = write!(self, "drwxr-xr-x 1 root root {:5} ", e.size);
+                } else {
+                    let _ = write!(self, "-rw-r--r-- 1 root root {:5} ", e.size);
+                }
+            } else if self.col + str_cells(&shown) + 2 > self.cols && self.col > 0 {
+                // หลายชื่อต่อบรรทัด ขึ้นบรรทัดใหม่ถ้าไม่พอ
+                self.put_char('\n');
+            }
+            if e.is_dir {
+                self.color = Color::Blue;
+            }
+            let _ = write!(self, "{}", shown);
+            self.color = Color::Normal;
+            if long {
+                self.put_char('\n');
+            } else {
+                let _ = write!(self, "  ");
+                if i + 1 == count {
+                    self.put_char('\n');
+                }
+            }
+        }
+    }
+
+    fn cd(&mut self, args: &str) {
+        // cd เฉย ๆ = กลับไปราก (แบบ cd ที่พากลับ home ของ Unix)
+        let dir = if args.is_empty() { String::new() } else { self.path(args) };
+        if FS.lock().is_dir(&dir) {
+            self.cwd = dir;
+        } else {
+            self.fs_error("cd", args, crate::fs::FsError::NoFolder);
+        }
+    }
+
+    fn mkdir(&mut self, args: &str) {
+        if args.is_empty() {
+            self.error("usage: mkdir NAME");
+            return;
+        }
+        let path = self.path(args);
+        let result = crate::fs::mkdir_any(&path);
+        self.files_changed = true;
+        if let Err(e) = result {
+            self.fs_error("mkdir", args, e);
+        }
+    }
+
+    fn rmdir(&mut self, args: &str) {
+        if args.is_empty() {
+            self.error("usage: rmdir NAME   (the folder must be empty)");
+            return;
+        }
+        let path = self.path(args);
+        let result = if crate::fs::is_mounted(&path) { crate::fs::remove_any(&path) } else { FS.lock().rmdir(&path) };
+        self.files_changed = true;
+        match result {
+            Ok(()) => {
+                // ลบโฟลเดอร์ที่เราอยู่ข้างใน: ถอยออกมาที่แม่
+                if self.cwd == path || self.cwd.starts_with(&alloc::format!("{}/", path)) {
+                    self.cwd = String::from(crate::fs::parent(&path));
+                }
+            }
+            Err(e) => self.fs_error("rmdir", args, e),
+        }
+    }
+
+    // cp [-r] FROM TO: ถ้า TO เป็นโฟลเดอร์ที่มีอยู่ = ก๊อปเข้าไปข้างใน (ชื่อเดิม)
+    fn cp(&mut self, args: &str) {
+        let recursive = args.split_whitespace().any(|w| w == "-r");
+        let names: Vec<&str> = args.split_whitespace().filter(|w| *w != "-r").collect();
+        let [from, to] = names[..] else {
+            // [a, b] = names[..] : แยก slice ที่มี 2 ตัวพอดี ไม่ใช่ 2 ตัว → else
+            self.error("usage: cp [-r] FROM TO   (TO can be a folder)");
+            return;
+        };
+        let old = self.path(from);
+        let mut new = self.path(to);
+        if crate::fs::is_mounted(&old) || crate::fs::is_mounted(&new) {
+            // เกี่ยวกับดิสก์ FAT: อาจนาน ทำในงานเบื้องหลัง พิมพ์คำสั่งอื่นต่อได้
+            let (old_dir, new_dir) = { let fs = FS.lock(); (fs.is_dir(&old), fs.is_dir(&new)) };
+            if old_dir && !recursive {
+                self.error("cp: that is a folder, use cp -r");
+                return;
+            }
+            if new_dir {
+                new = crate::fs::join(&new, crate::fs::base_name(&old));
+            }
+            self.start_job(&alloc::format!("cp {} {}", from, to), move || match crate::fs::copy_any(&old, &new) {
+                Ok(n) => alloc::format!("copied {} file(s) to /{}", n, new),
+                Err(e) => alloc::format!("cp failed: {}", e),
+            });
+            return;
+        }
+        let result = {
+            let mut fs = FS.lock();
+            if fs.is_dir(&new) {
+                new = crate::fs::join(&new, crate::fs::base_name(&old));
+            }
+            if fs.is_dir(&old) && !recursive {
+                Err(crate::fs::FsError::IsFolder)
+            } else {
+                fs.copy(&old, &new)
+            }
+        };
+        self.files_changed = true;
+        match result {
+            Err(crate::fs::FsError::IsFolder) => self.error("cp: that is a folder, use cp -r"),
+            Err(e) => self.fs_error("cp", from, e),
+            Ok(()) => {}
+        }
+    }
+
+    // trash = ดูของในถังขยะ, trash empty = เทถัง (ลบถาวร)
+    fn trash(&mut self, args: &str) {
+        if args == "empty" {
+            FS.lock().empty_trash();
+            self.files_changed = true;
+            let _ = writeln!(self, "trash is empty");
+            return;
+        }
+        let entries: Vec<crate::fs::Entry> = {
+            let fs = FS.lock();
+            fs.list_dir(crate::fs::TRASH).into_iter().filter(|e| !e.name.starts_with('.')).collect()
+        };
+        if entries.is_empty() {
+            let _ = writeln!(self, "trash is empty");
+        }
+        for e in &entries {
+            let _ = writeln!(self, "{}{}", e.name, if e.is_dir { "/" } else { "" });
+        }
+    }
+
+    // mv OLD NEW: ถ้า NEW เป็นโฟลเดอร์ที่มีอยู่ = ย้ายเข้าไปข้างใน (ชื่อเดิม) ไม่งั้น = เปลี่ยนชื่อ
+    fn mv(&mut self, args: &str) {
+        let mut words = args.split_whitespace();
+        let (Some(from), Some(to), None) = (words.next(), words.next(), words.next()) else {
+            self.error("usage: mv OLD NEW   (NEW can be a folder)");
+            return;
+        };
+        let old = self.path(from);
+        let mut new = self.path(to);
+        if crate::fs::is_mounted(&old) || crate::fs::is_mounted(&new) {
+            if FS.lock().is_dir(&new) {
+                new = crate::fs::join(&new, crate::fs::base_name(&old));
+            }
+            // ดิสก์เดียวกัน = แค่ย้ายรายการในโฟลเดอร์ (เร็ว ข้อมูลไม่ขยับ)
+            if !crate::fs::cross_disk(&old, &new) {
+                let result = crate::fs::rename_any(&old, &new);
+                self.files_changed = true;
+                if let Err(e) = result {
+                    self.fs_error("mv", from, e);
+                }
+                return;
+            }
+            // ข้ามดิสก์ = ก๊อปแล้วลบต้นฉบับ (ก๊อปไม่ครบ = ไม่ลบ)
+            self.start_job(&alloc::format!("mv {} {}", from, to), move || {
+                match crate::fs::copy_any(&old, &new).and_then(|n| crate::fs::remove_tree_any(&old).map(|_| n)) {
+                    Ok(n) => alloc::format!("moved {} file(s) to /{}", n, new),
+                    Err(e) => alloc::format!("mv failed: {}", e),
+                }
+            });
+            return;
+        }
+        let result = {
+            let mut fs = FS.lock();
+            if fs.is_dir(&new) {
+                new = crate::fs::join(&new, crate::fs::base_name(&old));
+            }
+            fs.rename(&old, &new)
+        };
+        self.files_changed = true;
+        if let Err(e) = result {
+            self.fs_error("mv", from, e);
+        }
+    }
+
+    fn cat(&mut self, args: &str) {
+        if args.is_empty() {
+            self.error("usage: cat FILE...");
+            return;
+        }
+        for name in args.split_whitespace() {
+            // ก๊อปเนื้อหาออกมาเป็น String ก่อน แล้วค่อยปลดล็อก FS
+            // from_utf8_lossy = แปลงไบต์เป็นข้อความ ตัวที่ไม่ใช่ UTF-8 แทนด้วยเครื่องหมาย ? แทนที่จะ error
+            let path = self.path(name);
+            let result = crate::fs::read_any(&path).map(|data| String::from_utf8_lossy(&data).into_owned());
+            match result {
+                Ok(content) => {
+                    let _ = write!(self, "{}", content.as_str());
+                    if !content.as_str().ends_with('\n') && !content.is_empty() {
+                        self.put_char('\n');
+                    }
+                }
+                Err(e) => {
+                    let mut msg: StrBuf<80> = StrBuf::new();
+                    let _ = write!(msg, "cat: {}: {}", name, e);
+                    self.error(msg.as_str());
+                }
+            }
+        }
+    }
+
+    // คำสั่ง free: ใช้หน่วยความจำ heap ไปเท่าไร (คล้าย free ของ Linux)
+    fn free(&mut self) {
+        let s = crate::heap::stats();
+        let _ = writeln!(self, "heap at {:#x}", s.start);
+        let _ = writeln!(self, "  total  {:>10}", Size(s.size));
+        let _ = writeln!(self, "  used   {:>10}  in {} blocks (peak {})", Size(s.used), s.allocations, Size(s.peak));
+        let _ = writeln!(
+            self,
+            "  free   {:>10}  in {} pieces (largest {})",
+            Size(s.size - s.used),
+            s.free_blocks,
+            Size(s.largest_free)
+        );
+        let (count, bytes) = {
+            let fs = FS.lock();
+            (fs.count(), fs.total_bytes())
+        };
+        let _ = writeln!(self, "files    {:>10}  in {} files", Size(bytes), count);
+    }
+
+    // คำสั่ง mem: แผนที่หน่วยความจำที่ GRUB บอกมา
+    fn mem(&mut self) {
+        let heap = crate::heap::stats();
+        let mut lines: Vec<String> = Vec::new();
+        let mut usable = 0u64;
+        crate::heap::for_each_region(|r| {
+            if r.kind == 1 {
+                usable += r.length;
+            }
+            let end = r.base + r.length;
+            let mut line = alloc::format!("{:#012x}-{:#012x} {:>10}  {}", r.base, end - 1, Size(r.length as usize), r.kind_name());
+            if (heap.start as u64) >= r.base && (heap.start as u64) < end {
+                line.push_str(" <- heap");
+            }
+            lines.push(line);
+        });
+        for line in &lines {
+            let _ = writeln!(self, "{}", line);
+        }
+        let _ = writeln!(self, "usable RAM: {}", Size(usable as usize));
+    }
+
+    // mount = ดูดิสก์ FAT ทั้งหมด, mount -w NAME = อนุญาตให้เขียน, mount -r NAME = กลับเป็นอ่านอย่างเดียว
+    fn mount(&mut self, args: &str) {
+        let mut words = args.split_whitespace();
+        match (words.next(), words.next()) {
+            (None, _) => {
+                let lines = crate::fat::describe();
+                if lines.is_empty() {
+                    let _ = writeln!(self, "no FAT disks found (plug in a USB stick formatted as FAT32, then reboot)");
+                }
+                for line in lines {
+                    let _ = writeln!(self, "{}", line);
+                }
+            }
+            (Some(flag @ ("-w" | "-r")), Some(name)) => {
+                let name = name.trim_start_matches("/mnt/").trim_start_matches("mnt/").trim_end_matches('/');
+                match crate::fat::set_writable(name, flag == "-w") {
+                    Ok(()) => {
+                        let _ = writeln!(self, "/mnt/{} is now {}", name, if flag == "-w" { "read-write" } else { "read-only" });
+                    }
+                    Err(why) => self.error(&alloc::format!("mount: {}: {}", name, why)),
+                }
+            }
+            _ => self.error("usage: mount | mount -w NAME | mount -r NAME"),
+        }
+    }
+
+    fn touch(&mut self, args: &str) {
+        if args.is_empty() {
+            self.error("usage: touch FILE");
+            return;
+        }
+        let path = self.path(args);
+        let result = if crate::fs::is_mounted(&path) {
+            if FS.lock().exists(&path) { Ok(0) } else { crate::fs::write_any(&path, &[]).map(|_| 0) }
+        } else {
+            FS.lock().create(&path)
+        };
+        self.files_changed = true;
+        if let Err(e) = result {
+            let mut msg: StrBuf<80> = StrBuf::new();
+            let _ = write!(msg, "touch: {}: {}", args, e);
+            self.error(msg.as_str());
+        }
+    }
+
+    fn rm(&mut self, args: &str) {
+        if args.is_empty() {
+            self.error("usage: rm [-r] FILE");
+            return;
+        }
+        let (recursive, name) = match args.strip_prefix("-r ") {
+            Some(rest) => (true, rest.trim()),
+            None => (false, args),
+        };
+        let path = self.path(name);
+        let result = if crate::fs::is_mounted(&path) {
+            if recursive { crate::fs::remove_tree_any(&path).map(|_| ()) } else if FS.lock().is_dir(&path) { Err(crate::fs::FsError::IsFolder) } else { crate::fs::remove_any(&path) }
+        } else if recursive && !path.is_empty() {
+            FS.lock().remove_tree(&path)
+        } else {
+            FS.lock().remove(&path)
+        };
+        self.files_changed = true;
+        if !FS.lock().is_dir(&self.cwd) {
+            self.cwd = String::new(); // ลบโฟลเดอร์ที่ตัวเองอยู่ไปแล้ว: กลับไปราก
+        }
+        if let Err(e) = result {
+            let mut msg: StrBuf<80> = StrBuf::new();
+            let _ = write!(msg, "rm: {}: {}", args, e);
+            self.error(msg.as_str());
+        }
+    }
+
+    // ---------- วาด ----------
+
+    // วาดตารางตัวอักษรลง canvas ที่มุมซ้ายบน (x, y) focused = แสดงเคอร์เซอร์
+    fn pixel_size(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+
+    // หน้าต่างเปลี่ยนขนาด: คำนวณจำนวนช่องใหม่จากพิกเซล (แบบ Windows Terminal แต่ไม่จัดบรรทัดเก่าใหม่)
+    pub fn resize(&mut self, w: i32, h: i32) {
+        self.width = w;
+        self.height = h;
+        let cols = (((w - 2 * PADDING) / GLYPH_WIDTH as i32).max(20) as usize).min(MAX_COLS);
+        let rows = ((h - 2 * PADDING) / GLYPH_HEIGHT as i32).max(4) as usize;
+        // แถวลดลง: ตัดแถวบนสุดทิ้ง ให้บรรทัดที่กำลังพิมพ์ยังอยู่ในจอ
+        while self.rows > rows {
+            if self.row + 1 >= self.rows {
+                self.chars.remove(0);
+                self.marks.remove(0);
+                self.colors.remove(0);
+                self.row = self.row.saturating_sub(1);
+                self.input_row = self.input_row.saturating_sub(1);
+            } else {
+                self.chars.pop();
+                self.marks.pop();
+                self.colors.pop();
+            }
+            self.rows -= 1;
+        }
+        // แถวเพิ่ม: เติมแถวว่างด้านล่าง
+        while self.rows < rows {
+            self.chars.push([BLANK; MAX_COLS]);
+            self.marks.push([[0; 2]; MAX_COLS]);
+            self.colors.push([Color::Normal; MAX_COLS]);
+            self.rows += 1;
+        }
+        if cols != self.cols {
+            // ช่องที่เกินความกว้างใหม่ (แต่ยังอยู่ใน array) ล้างทิ้ง จะได้ไม่โผล่กลับมาตอนขยาย
+            for r in 0..self.rows {
+                for c in cols.min(self.cols)..MAX_COLS {
+                    self.chars[r][c] = BLANK;
+                    self.marks[r][c] = [0; 2];
+                }
+            }
+            self.cols = cols;
+            self.col = self.col.min(cols);
+            self.input_col = self.input_col.min(cols - 1);
+            self.redraw_input(0);
+        }
+    }
+
+    // ---------- เลือกข้อความด้วยเมาส์ ----------
+
+    fn cell_at(&self, x: i32, y: i32) -> (usize, usize) {
+        let row = ((y - PADDING).max(0) / GLYPH_HEIGHT as i32) as usize;
+        let col = ((x - PADDING).max(0) / GLYPH_WIDTH as i32) as usize;
+        (row.min(self.rows - 1), col.min(self.cols))
+    }
+
+    pub fn press(&mut self, x: i32, y: i32) {
+        let p = self.cell_at(x, y);
+        self.select = Some((p, p));
+    }
+
+    pub fn drag_to(&mut self, x: i32, y: i32) {
+        let p = self.cell_at(x, y);
+        if let Some((start, _)) = self.select {
+            self.select = Some((start, p));
+        }
+    }
+
+    // ช่วงที่เลือก เรียงแล้ว (ต้น, ท้าย) ท้าย = ไม่รวม
+    fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (a, b) = self.select?;
+        if a == b {
+            return None;
+        }
+        Some(if a < b { (a, b) } else { (b, a) })
+    }
+
+    fn selected(&self, row: usize, col: usize) -> bool {
+        self.selection().map_or(false, |(a, b)| (row, col) >= a && (row, col) < b)
+    }
+
+    // แปลงช่องบนจอกลับเป็นข้อความ (glyph → ตัวอักษร Unicode)
+    fn selected_text(&self) -> Option<String> {
+        let ((r1, c1), (r2, c2)) = self.selection()?;
+        let mut out = String::new();
+        for row in r1..=r2 {
+            let from = if row == r1 { c1 } else { 0 };
+            let to = if row == r2 { c2 } else { self.cols };
+            let mut line = String::new();
+            for col in from..to.min(self.cols) {
+                line.push(glyph_char(self.chars[row][col]));
+                for &m in &self.marks[row][col] {
+                    if m != 0 {
+                        line.push(glyph_char(m));
+                    }
+                }
+            }
+            out.push_str(line.trim_end()); // ช่องว่างท้ายบรรทัดไม่เอา
+            if row != r2 {
+                out.push('\n');
+            }
+        }
+        Some(out)
+    }
+
+    pub fn draw(&self, canvas: &mut Canvas, x: i32, y: i32, focused: bool) {
+        let (w, h) = self.pixel_size();
+        canvas.fill_rect(Rect::new(x, y, w, h), BACKGROUND);
+        let gw = GLYPH_WIDTH as i32;
+        let gh = GLYPH_HEIGHT as i32;
+        if self.selection().is_some() {
+            for row in 0..self.rows {
+                for col in 0..self.cols {
+                    if self.selected(row, col) {
+                        let px = x + PADDING + col as i32 * gw;
+                        let py = y + PADDING + row as i32 * gh;
+                        canvas.fill_rect(Rect::new(px, py, gw, gh), Rgb(60, 90, 150));
+                    }
+                }
+            }
+        }
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                let ch = self.chars[row][col];
+                let px = x + PADDING + col as i32 * gw;
+                let py = y + PADDING + row as i32 * gh;
+                let color = self.colors[row][col].rgb();
+                if ch != BLANK {
+                    canvas.draw_glyph(px, py, ch, color, None);
+                }
+                for &mark in &self.marks[row][col] {
+                    if mark != 0 {
+                        canvas.draw_glyph(px, py, mark, color, None);
+                    }
+                }
+            }
+        }
+        if focused && self.col < self.cols {
+            // เคอร์เซอร์เป็นขีดหนา 2 พิกเซลใต้ตำแหน่งที่จะพิมพ์ตัวถัดไป
+            let px = x + PADDING + self.col as i32 * gw;
+            let py = y + PADDING + self.row as i32 * gh + gh - 3;
+            canvas.fill_rect(Rect::new(px, py, gw, 2), Color::Normal.rgb());
+        }
+    }
+}
+
+
+// ให้ write!/writeln! เขียนลง terminal ได้
+impl fmt::Write for Terminal {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for c in s.chars() {
+            self.put_char(c);
+        }
+        Ok(())
+    }
+}
+
+// แสดงจำนวนไบต์แบบอ่านง่าย: 512 B, 12 KB, 117 MB
+// struct ที่มีแค่ค่าเดียวข้างใน (tuple struct) ใช้ "ห่อ" ตัวเลข เพื่อกำหนดวิธีแสดงผลของมันเองด้วย Display
+struct Size(usize);
+
+impl fmt::Display for Size {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let b = self.0;
+        let text = if b >= 10 << 20 {
+            alloc::format!("{} MB", b >> 20)
+        } else if b >= 10 << 10 {
+            alloc::format!("{} KB", b >> 10)
+        } else {
+            alloc::format!("{} B", b)
+        };
+        // f.pad = แสดงโดยเคารพความกว้างที่ขอมา เช่น {:>10} ชิดขวา 10 ช่อง
+        f.pad(&text)
+    }
+}
+
+// Drop = โค้ดที่ทำตอน Terminal ถูกทิ้ง (ปิดหน้าต่าง): งานที่ยังรันอยู่ไม่มีใครรอผลแล้ว ขอให้หยุด
+// (เหมือนปิดหน้าต่าง terminal บน Linux แล้วงานเบื้องหลังได้สัญญาณ SIGHUP)
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        for (pid, _) in &self.jobs {
+            tasks::detach(*pid);
+        }
+        if let Some((pid, _)) = self.foreground {
+            tasks::detach(pid); // ปิด terminal = หยุดโปรแกรมด้วย
+            crate::process::forget(pid);
+        }
+    }
+}

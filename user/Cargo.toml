@@ -1,0 +1,12 @@
+# โปรแกรมผู้ใช้ (รันใน ring 3 แยกจากเคอร์เนล คุยกับเคอร์เนลผ่าน system call เท่านั้น)
+# build.ps1 คอมไพล์แต่ละตัวเป็น staticlib แล้วลิงก์เป็นไฟล์ ELF ด้วย user.ld
+[workspace]
+members = ["rt", "hello", "count", "crash", "spinner"]
+resolver = "2"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+
+[profile.dev]
+panic = "abort"
