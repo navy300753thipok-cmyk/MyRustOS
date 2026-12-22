@@ -67,7 +67,7 @@ pub enum State {
     Sleeping(u64), // หลับถึง tick ที่เท่าไร
     Waiting,       // desktop รอ interrupt ถัดไป (แป้นพิมพ์ เมาส์ หรือ timer)
     Parked,        // งานช่วยของเคอร์เนล หลับจนกว่าจะถูก unpark (ไม่มีเวลาปลุก)
-    Futex { address: u64, until: u64 }, // thread หลับรอให้ thread อื่นปลุกที่ address นี้ (until = tick ที่เลิกรอ)
+    Futex { key: (u32, u64), until: u64 }, // thread หลับรอให้ thread อื่นปลุกที่ address นี้ (until = tick ที่เลิกรอ)
     Done(Exit),    // จบแล้ว รอคนมารับผล (ถ้ายังไม่มีใครรับ เรียกว่า zombie แบบ Unix)
 }
 
@@ -120,7 +120,7 @@ struct Slot {
     // ---- โปรแกรมผู้ใช้ (process.rs) ----
     user: bool,                     // งานนี้เป็นโปรแกรม ring 3
     cr3: u64,                       // ตารางหน้าของงานนี้ (0 = ของเคอร์เนล)
-    space: Option<Arc<crate::process::Space>>, // หน่วยความจำของโปรแกรม ทุก thread ถือร่วมกัน (คืนตอนคนสุดท้ายถูก reap)
+    space: Option<Arc<crate::vm::Space>>, // หน่วยความจำของโปรแกรม ทุก thread ถือร่วมกัน (คืนตอนคนสุดท้ายถูก reap)
     cred: Cred,                     // ทำในนามของใคร (ระบบไฟล์ใช้ตัดสินสิทธิ์)
     process: u32,                   // หมายเลขโปรแกรมที่ thread นี้สังกัด (0 = งานของเคอร์เนล)
     fs_base: u64,                   // ที่อยู่ข้อมูลส่วนตัวของ thread (TLS): โปรแกรมอ่านผ่านรีจิสเตอร์ fs
@@ -529,7 +529,7 @@ pub fn current_is_user() -> bool {
 }
 
 // งานนี้กลายเป็นโปรแกรมผู้ใช้: จำ address space ไว้ ตั้งแต่นี้ scheduler สลับ CR3 ให้ทุกครั้งที่สลับมางานนี้
-pub fn become_user(space: Arc<crate::process::Space>) {
+pub fn become_user(space: Arc<crate::vm::Space>) {
     with(|s| {
         let slot = { let me = s.current(); &mut s.slots[me] };
         slot.cr3 = space.cr3;
@@ -545,7 +545,7 @@ pub fn current_process() -> u32 {
 }
 
 // หน่วยความจำของโปรแกรมที่กำลังทำ (Arc::clone = เพิ่มตัวนับผู้ใช้ ไม่ได้ก๊อปหน่วยความจำ)
-pub fn current_space() -> Option<Arc<crate::process::Space>> {
+pub fn current_space() -> Option<Arc<crate::vm::Space>> {
     with(|s| s.slots[s.current()].space.clone())
 }
 
@@ -612,7 +612,7 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
         slot.id = id;
         slot.cred = cred;
         slot.name = name;
-        slot.state = State::Ready;
+        slot.state = State::Parked; // ยังไม่ให้เริ่ม: ต้องเขียนหมายเลขลงโปรแกรมก่อน
         slot.context = context;
         slot.stack = stack;
         slot.killable = true;
@@ -634,12 +634,12 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
         slot.clear_tid = clear_tid;
         slot.signal = false;
         slot.group_end = None;
-        for address in write_id.into_iter().filter(|&a| a != 0) {
-            unsafe { (address as *mut u32).write_volatile(id) };
-        }
-        s.kick(1);
         Some(id)
     });
+    if let Some(id) = id {
+        write_id.into_iter().filter(|&a| a != 0).for_each(|a| { crate::vm::poke(a, id); });
+        unpark(&[id]);
+    }
     if id.is_none() {
         free_stack(stack);
     }
@@ -647,7 +647,7 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
 }
 
 // โปรแกรมใหม่ที่เริ่มจากสถานะที่ให้มา (fork ของ Linux): มีหน่วยความจำและหมายเลขของตัวเอง ไม่ใช่ thread
-pub fn spawn_process(mut context: Context, space: Arc<crate::process::Space>, fs_base: u64) -> Result<u32, ThreadError> {
+pub fn spawn_process(mut context: Context, space: Arc<crate::vm::Space>, fs_base: u64) -> Result<u32, ThreadError> {
     let layout = Layout::from_size_align(STACK_SIZE, 16).unwrap();
     if crate::heap::free_bytes() < crate::process::KERNEL_RESERVE + STACK_SIZE {
         return Err(ThreadError::NoMemory);
@@ -706,7 +706,7 @@ pub fn spawn_process(mut context: Context, space: Arc<crate::process::Space>, fs
 }
 
 // exec: โปรแกรมนี้เปลี่ยนไปใช้หน่วยความจำชุดใหม่ คืนชุดเก่าให้คนเรียกทิ้งเอง (ห้ามคืน heap ขณะถือตารางงาน)
-pub fn swap_space(new: Arc<crate::process::Space>) -> Option<Arc<crate::process::Space>> {
+pub fn swap_space(new: Arc<crate::vm::Space>) -> Option<Arc<crate::vm::Space>> {
     with(|s| {
         let me = s.current();
         let slot = &mut s.slots[me];
@@ -799,6 +799,16 @@ pub fn end_process(code: i32) -> ! {
     finish(Exit::Finished, None)
 }
 
+// โปรแกรมที่ใช้หน่วยความจำมากที่สุด (pid, ชื่อ, หน้าใน RAM + swap)
+pub fn biggest_program() -> Option<(u32, String, usize)> {
+    let found = with(|s| {
+        s.slots[..MAX_TASKS].iter().filter(|t| t.user && t.id == t.process && !t.stop && !matches!(t.state, State::Free | State::Done(_)))
+            .filter_map(|t| t.space.as_ref().map(|m| (t.process, t.name, m.pages.load(Ordering::Relaxed) + m.swapped.load(Ordering::Relaxed))))
+            .max_by_key(|t| t.2)
+    });
+    found.map(|(pid, name, pages)| (pid, String::from(name.as_str()), pages))
+}
+
 // จำนวน thread ที่ยังไม่จบของโปรแกรมนี้
 pub fn thread_count() -> usize {
     with(|s| {
@@ -889,8 +899,23 @@ pub enum FutexWait {
 // futex (fast userspace mutex): "ถ้าค่าที่ address ยังเป็น expected ให้หลับจนกว่าจะมีคนปลุก"
 // ต้องเช็กค่ากับหลับในจังหวะเดียว (ปิด interrupt) ไม่งั้นคนปลุกอาจมาระหว่างกลาง แล้วเราหลับไปตลอด
 // ผู้เรียกตรวจแล้วว่า address อยู่ในโปรแกรม หาร 4 ลงตัว และมีหน้าจริง (process.rs)
-pub fn futex_wait(address: u64, expected: u32, until: u64) -> FutexWait {
+// key = ปลุกด้วยกุญแจไหน (vm::futex_key: หน่วยความจำที่ใช้ร่วมกันหลายโปรแกรมได้กุญแจเดียวกัน)
+pub fn futex_wait(address: u64, key: (u32, u64), expected: u32, until: u64) -> FutexWait {
+    loop {
+        // หน้านี้อาจถูกย้ายลง swap: เอากลับมาก่อน แล้วค่อยปิด interrupt ดูค่า (ตอนนั้น page fault ไม่ได้)
+        if crate::vm::fault_in(address, 4, false).is_err() {
+            return FutexWait::Stopped;
+        }
+        if let Some(result) = futex_try(address, key, expected, until) {
+            return result;
+        }
+    }
+}
+
+// None = หน้าหายไปพอดี ลองใหม่
+fn futex_try(address: u64, key: (u32, u64), expected: u32, until: u64) -> Option<FutexWait> {
     let mut early = None;
+    let mut gone = false;
     block(|s| {
         let me = s.current();
         if s.slots[me].stop {
@@ -901,18 +926,28 @@ pub fn futex_wait(address: u64, expected: u32, until: u64) -> FutexWait {
             early = Some(FutexWait::Signal);
             return false;
         }
-        if unsafe { (address as *const u32).read_volatile() } != expected {
-            early = Some(FutexWait::Changed);
-            return false;
+        match crate::vm::peek(address) {
+            None => {
+                gone = true;
+                return false;
+            }
+            Some(value) if value != expected => {
+                early = Some(FutexWait::Changed);
+                return false;
+            }
+            _ => {}
         }
         s.slots[me].futex_woken = false;
-        s.slots[me].state = State::Futex { address, until };
+        s.slots[me].state = State::Futex { key, until };
         true // หลับ กลับมาหลัง block ตอนตื่น
     });
-    if let Some(result) = early {
-        return result;
+    if gone {
+        return None;
     }
-    with(|s| {
+    if early.is_some() {
+        return early;
+    }
+    Some(with(|s| {
         let me = s.current();
         let slot = &mut s.slots[me];
         if slot.stop {
@@ -924,7 +959,7 @@ pub fn futex_wait(address: u64, expected: u32, until: u64) -> FutexWait {
         } else {
             FutexWait::TimedOut
         }
-    })
+    }))
 }
 
 // มี signal ใหม่ถึงโปรแกรมนี้: thread ที่หลับใน futex ต้องตื่นมาดู (ที่กำลังจะหลับก็เห็นธงนี้ก่อน)
@@ -944,15 +979,12 @@ pub fn signal_arrived(process: u32) {
 }
 
 // ปลุก thread ของโปรแกรมนี้ที่หลับรอ address อยู่ ไม่เกิน limit ตัว คืนจำนวนที่ปลุก
-pub fn futex_wake(address: u64, limit: usize) -> usize {
-    with(|s| {
-        let process = s.slots[s.current()].process;
-        s.wake(process, address, limit)
-    })
+pub fn futex_wake(key: (u32, u64), limit: usize) -> usize {
+    with(|s| s.wake(key, limit))
 }
 
 impl Scheduler {
-    fn wake(&mut self, process: u32, at: u64, limit: usize) -> usize {
+    fn wake(&mut self, at: (u32, u64), limit: usize) -> usize {
         let mut woken = 0;
         let from = self.current();
         // เริ่มหาจากช่องถัดจากเรา วนรอบ: ไม่ให้ช่องต้น ๆ ถูกปลุกก่อนเสมอจนช่องท้ายอดได้ทำ
@@ -961,7 +993,7 @@ impl Scheduler {
                 break;
             }
             let slot = &mut self.slots[(from + step) % MAX_TASKS];
-            if slot.process == process && matches!(slot.state, State::Futex { address, .. } if address == at) {
+            if matches!(slot.state, State::Futex { key, .. } if key == at) {
                 slot.state = State::Ready;
                 slot.futex_woken = true;
                 woken += 1;
@@ -1027,22 +1059,32 @@ pub fn user_context() -> Context {
 }
 
 fn finish(exit: Exit, result: Option<String>) -> ! {
+    // เราจะไม่แตะ stack ของโปรแกรมอีกแล้ว คนที่ join คืนหน่วยความจำของมันได้เลย
+    // (เขียนนอก block: หน้านั้นอาจไม่อยู่ใน RAM และตอนปิด interrupt รอดิสก์ไม่ได้)
+    let clear = set_clear_tid(0);
+    if clear != 0 {
+        crate::vm::poke(clear, 0);
+        futex_wake((current_process(), clear), usize::MAX);
+    }
     block(|s| {
-        let (id, process, clear_tid) = {
+        let (id, process) = {
             let me = &s.slots[s.current()];
-            (me.id, me.process, me.clear_tid)
+            (me.id, me.process)
         };
         if process != 0 && id == process {
             s.stop_group(process); // thread แรกจบ = ทั้งโปรแกรมจบ
         }
-        if clear_tid != 0 {
-            // เราจะไม่แตะ stack ของโปรแกรมอีกแล้ว คนที่ join คืนหน่วยความจำของมันได้เลย
-            // (process.rs ตรวจหน้านี้ตอนสร้าง thread แล้ว และหน้าของโปรแกรมไม่เคยถูกถอด)
-            unsafe { (clear_tid as *mut u32).write_volatile(0) };
-            s.wake(process, clear_tid, usize::MAX);
-        }
         let slot = { let me = s.current(); &mut s.slots[me] };
         let exit = if exit == Exit::Finished && slot.stop { Exit::Stopped } else { exit };
+        if exit == Exit::Crashed {
+            // สาเหตุแสดงที่เดียวกับโปรแกรมที่พังด้วย exception
+            slot.note = StrBuf::new();
+            for c in result.as_deref().unwrap_or("").chars() {
+                if !slot.note.push(c) {
+                    break;
+                }
+            }
+        }
         slot.result = result; // ย้าย String เข้าช่อง (ไม่ได้ขอ heap ใหม่)
         slot.state = State::Done(exit);
         true
@@ -1226,7 +1268,7 @@ pub fn reap() {
     let mut stacks = [core::ptr::null_mut::<u8>(); MAX_TASKS];
     // [const { None }; N] = สร้าง array ของ Option<String> ที่ก๊อปไม่ได้ ด้วยค่าคงที่
     let mut results: [Option<String>; MAX_TASKS] = [const { None }; MAX_TASKS];
-    let mut spaces: [Option<Arc<crate::process::Space>>; MAX_TASKS] = [const { None }; MAX_TASKS];
+    let mut spaces: [Option<Arc<crate::vm::Space>>; MAX_TASKS] = [const { None }; MAX_TASKS];
     with(|s| {
         for (i, slot) in s.slots[..MAX_TASKS].iter_mut().enumerate() {
             // on_core = คอร์ที่ทำงานนี้ยังยืนอยู่บน stack ของมัน (เพิ่งจบ ยังสลับออกไม่เสร็จ) รอรอบหน้า

@@ -28,7 +28,7 @@ struct Tag {
     used: u16,  // slab: ใช้ไปกี่ช่อง
     free: u16,  // slab: ช่องว่างแรก (นับเป็นหน่วย 16 ไบต์จากต้นหน้า)
     next: u32,  // รายการสองทาง: ก้อนว่างขนาดเดียวกัน หรือ slab ที่ยังไม่เต็มของขนาดเดียวกัน
-    prev: u32,
+    prev: u32,  // ระหว่างที่หน้านี้มีคนใช้: ตัวนับผู้ใช้ร่วม (refs)
 }
 
 // ช่วงของ RAM ที่มีตารางป้ายของตัวเอง
@@ -320,6 +320,18 @@ impl Heap {
             self.peak = self.peak.max(self.used);
         }
         true
+    }
+
+    // ตัวนับว่าหน้านี้มีกี่ตารางหน้าชี้มา (vm.rs ใช้: หน้าเดียวอยู่ในหลายโปรแกรมได้หลัง fork)
+    // หน้าต้องถูกขอไปแบบเต็มหน้าและยังไม่คืน ช่อง prev จึงว่างให้ใช้
+    pub fn refs(&self, address: usize) -> Option<&'static core::sync::atomic::AtomicU32> {
+        let page = address / PAGE;
+        let z = &self.zones[self.zone_of(page)];
+        if page.wrapping_sub(z.first) >= z.pages {
+            return None;
+        }
+        // SAFETY: ตารางป้ายอยู่ตลอดไป และหน้าที่มีคนใช้ไม่มีใครแตะช่องนี้นอกจากผ่านตัวนับนี้
+        Some(unsafe { core::sync::atomic::AtomicU32::from_ptr(&raw mut (*z.tags.add(page - z.first)).prev) })
     }
 
     // ก้อนว่างใหญ่สุด (ไบต์)

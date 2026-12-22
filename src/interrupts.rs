@@ -393,15 +393,8 @@ fn exception(frame: &mut InterruptFrame, fx: *mut u8) {
         // page fault: CR2 เก็บ address ที่พยายามเข้าถึงแล้วพลาด
         let address: u64;
         unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
-        // stack ของโปรแกรม Linux โตเกินที่ให้ไว้ (error code บิต 0 = 0: หน้านั้นยังไม่มี)
-        // ห้ามทำตรงนี้: การขอ RAM ต้องรอกุญแจได้ แต่ handler ใช้ stack ร่วมกันทั้งคอร์ เปิด interrupt เมื่อไรถูกเขียนทับทันที
-        // จึงส่งต่อให้ทำบน stack ของงานเอง แบบเดียวกับ system call
-        if frame.cs & 3 == 3 && frame.error_code & 1 == 0 && crate::linux::stack_can_grow(address) && crate::process::trap_stack_growth(frame, fx, address) {
-            return;
-        }
-        // เคอร์เนลกำลังอ่านหน่วยความจำของโปรแกรม แต่ thread อื่นของมันเพิ่งคืนหน้านั้นไป: ไม่ใช่ความผิดของเคอร์เนล
-        if frame.cs & 3 == 0 && crate::process::fill_hole(address) {
-            return;
+        if crate::process::trap_fault(frame, fx, address) {
+            return; // หน่วยความจำของโปรแกรม: หา RAM มาใส่ หรือบอกโปรแกรมว่าผิด
         }
         // ถ้าเกิดในงานเบื้องหลัง: ปิดแค่งานนั้น ระบบทำต่อได้ (format_args! = จัดข้อความโดยไม่ใช้ heap)
         let rip = frame.rip;

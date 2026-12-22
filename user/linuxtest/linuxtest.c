@@ -138,6 +138,81 @@ static u8 *address(int port) {
 }
 static int port_of(int fd) { u8 a[16]; u32 n = 16; S3(51, fd, a, &n); return a[2] << 8 | a[3]; }
 
+/* memory as on Linux: rights for every page, copy-on-write, shared mappings, dates of RAM on demand */
+static volatile u64 bad_at; static u8 *trap_page;
+static void on_fault(int n, void *info, void *context) {
+    bad_at = *(u64 *)((u8 *)info + 16); caught = n;
+    S3(10, trap_page, 4096, 3); /* allow it: the same instruction works the second time */
+}
+static long resident(void) { char b[200]; long f = S3(2, "/proc/self/statm", 0, 0), n = S3(0, f, b, 199), i = 0, v = 0; S1(3, f); b[n > 0 ? n : 0] = 0; while (b[i] && b[i] != ' ') i++; for (i++; b[i] >= '0' && b[i] <= '9'; i++) v = v * 10 + b[i] - '0'; return v; }
+static void memory_tests(void) {
+    static u8 buffer[8192];
+    long before = resident();
+    u8 *big = (u8 *)S6(9, 0, 256 << 20, 3, 0x22, -1, 0);
+    long reserved = resident() - before;
+    for (long i = 0; i < 4 << 20; i += 4096) big[i] = 1;
+    long used = resident() - before;
+    check("memory costs RAM only when it is touched", (long)big > 0 && reserved < 20 && used >= 1024 && used < 1100, used);
+    check("madvise gives it back, zeroed", S3(28, big, 4 << 20, 4) == 0 && resident() - before < 40 && big[0] == 0 && big[8192] == 0, resident() - before);
+    big[5] = 77;
+    long child = S0(57);
+    if (!child) { big[5] = 1; big[4096] = 2; S1(60, big[5] == 1 ? 9 : 1); }
+    check("fork: the child writes its own copy", status_of(child) == 9 << 8 && big[5] == 77 && big[4096] == 0, big[5]);
+    before = resident();
+    child = S0(57);
+    if (!child) S1(60, resident() > 0 ? 3 : 4);
+    check("fork copies nothing until somebody writes", status_of(child) == 3 << 8 && resident() - before < 20, resident() - before);
+    u8 *both = (u8 *)S6(9, 0, 8192, 3, 0x21, -1, 0);
+    child = S0(57);
+    if (!child) { both[4096] = 42; *(volatile u32 *)both = 1; S4(202, both, 1, 1, 0); S1(60, 0); }
+    while (*(volatile u32 *)both == 0) S4(202, both, 0, 0, 0);
+    check("shared memory and a futex between two programs", status_of(child) == 0 && both[4096] == 42, both[4096]);
+    struct { void (*f)(int, void *, void *); long flags; void (*back)(void); u64 mask; } act;
+    act.f = (void *)here((char *)on_fault), act.flags = 0x4000004, act.back = (void *)here((char *)go_back), act.mask = 0;
+    S4(13, 11, &act, 0, 8);
+    trap_page = big + (8 << 20); trap_page[0] = 5;
+    caught = 0;
+    check("mprotect: no writing", S3(10, trap_page, 4096, 1) == 0 && trap_page[0] == 5 && caught == 0, caught);
+    *(volatile u8 *)(trap_page + 9) = 6;
+    check("a write there gives SIGSEGV with the address", caught == 11 && bad_at == (u64)trap_page + 9 && trap_page[9] == 6 && trap_page[0] == 5, caught);
+    caught = 0; S3(10, trap_page, 4096, 0);
+    long seen = *(volatile u8 *)trap_page;
+    check("PROT_NONE keeps the contents", caught == 11 && seen == 5, seen);
+    act.f = 0; act.flags = 0x4000000; S4(13, 11, &act, 0, 8);
+    child = S0(57);
+    if (!child) { big[100] = 0xC3; ((void (*)(void))(big + 100))(); S1(60, 0); }
+    check("data cannot be run as code", status_of(child) == 11, 0);
+    child = S0(57);
+    if (!child) { *(volatile u8 *)check = 1; S1(60, 0); }
+    check("the code of a program cannot be written", status_of(child) == 11, 0);
+    u8 *m = (u8 *)S6(9, 0, 1 << 20, 3, 0x22, -1, 0);
+    m[0] = 1, m[(1 << 20) - 1] = 2;
+    u8 *n = (u8 *)S6(25, m, 1 << 20, 300 << 20, 1, 0, 0);
+    check("mremap moves without copying", (long)n > 0 && n[0] == 1 && n[(1 << 20) - 1] == 2 && n[200 << 20] == 0, (long)n);
+    S2(11, n, 300 << 20), S2(11, big, 256 << 20);
+    /* a file seen through memory, through read() and by another program: always the same bytes */
+    long fd = S3(2, "ltmap", 0x242, 0644);
+    S2(77, fd, 200000);
+    u8 *f = (u8 *)S6(9, 0, 200000, 3, 1, fd, 0), *g = (u8 *)S6(9, 0, 200000, 1, 1, fd, 0), *own = (u8 *)S6(9, 0, 200000, 3, 2, fd, 0);
+    f[70000] = 'A'; own[70001] = 'P';
+    check("a write to a mapped file is seen by read()", (long)f > 0 && S4(17, fd, buffer, 3, 70000) == 3 && buffer[0] == 'A' && buffer[1] == 0, (long)f);
+    S4(18, fd, "BC", 2, 70002);
+    check("and write() is seen in the mapping", g[70002] == 'B' && f[70003] == 'C' && g[70000] == 'A', g[70002]);
+    check("MAP_PRIVATE keeps its changes", own[70001] == 'P' && f[70001] == 0, 0);
+    child = S0(57);
+    if (!child) { f[5] = 'z'; S1(60, 0); }
+    status_of(child);
+    check("a child writes the same file", f[5] == 'z' && S3(26, f, 200000, 4) == 0, f[5]);
+    S2(11, f, 200000), S2(11, g, 200000), S2(11, own, 200000), S1(3, fd), S1(87, "ltmap");
+    fd = S2(319, "x", 0);
+    check("memfd_create", fd > 0 && S2(77, fd, 4096) == 0 && S6(9, 0, 4096, 3, 1, fd, 0) > 0, fd);
+    S1(3, fd);
+    check("a mapping past the end of memory is refused", S6(9, 0, 1L << 45, 3, 0x22, -1, 0) == -12, 0);
+    fd = S3(2, "/proc/self/maps", 0, 0);
+    check("/proc/self/maps", S3(0, fd, buffer, 8191) > 200, 0);
+    S1(3, fd);
+}
+
 static void socket_tests(void) {
     static u8 data[65536], back[65536];
     int door = S3(41, 2, 1, 0);
@@ -446,6 +521,7 @@ __attribute__((used)) static void start(u64 *sp) {
         check("the stack grows and shrinks in four programs at once", good == 4, good);
     }
     thread_tests();
+    memory_tests();
     socket_tests();
     say(failed ? "SOME TESTS FAILED\n" : "all Linux tests passed\n");
     S1(231, failed ? 1 : 0);

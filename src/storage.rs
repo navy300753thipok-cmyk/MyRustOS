@@ -232,6 +232,12 @@ pub fn read(extents: &[Extent], from: u64, out: &mut [u8]) -> Result<(), Error> 
     Volume::read_extents(&part, bs, extents, from, out)
 }
 
+// อ่าน/เขียน block ของไฟล์ swap ตรง ๆ (block ละ 4 KB) ไม่ผ่านระบบไฟล์ แต่ยังผ่านชั้นเข้ารหัส
+pub fn raw_blocks(block: u64, data: &mut [u8], write: bool) -> bool {
+    let Some((part, 4096)) = READER.lock().clone() else { return false };
+    if write { part.write(block * 8, data) } else { part.read(block * 8, data) }.is_ok()
+}
+
 fn publish(v: &Volume<Part>) {
     // กันไว้ให้โครงสร้าง (โฟลเดอร์ ต้นไม้ของ extent) ไม่ให้ไฟล์กินจนหยดสุดท้าย
     let spare = (v.total_bytes() / 100).clamp(256 << 10, 16 << 20);
@@ -301,7 +307,7 @@ fn apply(v: &mut Volume<Part>, changes: &mut Changes) -> Result<(u64, Vec<Option
     for c in &changes.nodes {
         let mut place = None;
         match &c.work {
-            Work::File { chunks, extents, valid } => {
+            Work::File { chunks, extents, valid, .. } => {
                 let blocks = (c.attr.size as usize).div_ceil(bs) as u32;
                 let per = (CHUNK / bs) as u32;
                 // ชิ้นที่ติดกันรวมเป็นช่วงเดียว จะได้ที่ว่างติดกันบนดิสก์

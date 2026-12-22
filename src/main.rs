@@ -89,6 +89,8 @@ mod rtc;
 mod sound;
 mod audio;
 mod bluetooth;
+mod vm;
+mod swap;
 mod hda;
 mod music;
 mod player;
@@ -161,6 +163,7 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     // ตั้งตาราง interrupt (ยังไม่เปิดรับ: เปิดหลังตั้งค่าเมาส์เสร็จใน start_interrupts)
     gdt::init();
     interrupts::init();
+    vm::init_cpu();
     pic::init();
     serial_println!("interrupts: GDT, IDT, PIC and timer ready");
 
@@ -171,6 +174,8 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
         fs::sync();
         tasks::sleep(20);
     });
+    // งานระบบ "keeper": เก็บ RAM คืนก่อนจะหมด และดูแล swap
+    tasks::spawn("keeper", false, || vm::keeper());
     // งานระบบ "net": หาการ์ดแลน ขอ IP (DHCP) แล้วคอยรับข้อมูลจากเครือข่ายไปตลอด
     tasks::spawn("net", false, net::run);
     // งานระบบ "audio": หาการ์ดเสียงแล้วคอยผสมเสียงของทุกโปรแกรมส่งให้การ์ด

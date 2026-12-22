@@ -23,16 +23,17 @@
 
 use crate::fs::{self, FsError, FS};
 use crate::pic::{ticks, TIMER_HZ};
-use crate::process::{self, errno, in_user, AddressSpace, STACK_PAGES, USER_BASE, USER_SIZE};
+use crate::process::{self, errno};
+use crate::vm::{self, in_user, AddressSpace, Kind, Region, SharedMemory, Space, EXEC, READ, USER_BASE, USER_END, WRITE};
 use crate::spin::SpinLock;
 use crate::tasks::{self, Context, Exit};
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 const EPERM: i64 = 1;
+const EACCES: i64 = 13;
 const ENOENT: i64 = 2;
 const EINTR: i64 = 4;
 const EBADF: i64 = 9;
@@ -61,33 +62,30 @@ const ETIMEDOUT: i64 = 110;
 mod socket;
 
 const PAGE: u64 = 4096;
-const MAP_BASE: u64 = USER_BASE + 0x0800_0000; // mmap เริ่มหาที่ว่างจากตรงนี้ (ต่ำกว่านี้ = ตัวโปรแกรม + brk 128 MiB)
-const STACK_BOTTOM: u64 = USER_BASE + USER_SIZE - LINUX_STACK * PAGE;
-const LINUX_STACK: u64 = STACK_PAGES * 4; // 1 MiB ที่ให้ตั้งแต่เริ่ม
-// stack โตลงมาได้ถึง 8 MiB เท่า Linux: โปรแกรมแตะต่ำกว่าที่มี → page fault → เติมหน้าให้แล้วทำคำสั่งเดิมซ้ำ (grow_stack)
-const STACK_LIMIT: u64 = USER_BASE + USER_SIZE - 2048 * PAGE;
+const MOST_STACK: u64 = 8 << 20; // stack โตเองได้ถึงเท่านี้ (เท่า Linux)
+
+// โปรแกรมวางตรงไหน: สุ่มใหม่ทุกครั้งที่เปิด (ASLR) คนที่เจาะโปรแกรมได้จะเดาไม่ถูกว่าอะไรอยู่ตรงไหน
+fn somewhere(base: u64, pages: u64) -> u64 {
+    let mut dice = [0u8; 8];
+    crate::random::fill(&mut dice);
+    base + u64::from_le_bytes(dice) % pages * PAGE
+}
 const MAX_FDS: usize = 256;
 
-// ช่วงหน่วยความจำของโปรแกรม None = มีหน้าที่ไม่มีจริง (ตอบ EFAULT)
+// ช่วงหน่วยความจำของโปรแกรมไว้อ่าน None = มีส่วนที่ใช้ไม่ได้ (ตอบ EFAULT)
 fn user_slice<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
     if length == 0 {
         return Some(&mut []);
     }
-    if process::mapped(address, length) || grow_stack(address, length) { process::user_slice(address, length) } else { None }
+    if vm::fault_in(address, length, false).is_ok() { process::user_slice(address, length) } else { None }
 }
 
-// ไม่ขอกุญแจอะไรเลย: เรียกจาก page fault handler ได้
-pub fn stack_can_grow(address: u64) -> bool {
-    (STACK_LIMIT..STACK_BOTTOM).contains(&address) && process::linux_here()
-}
-
-// ช่วงนี้อยู่ในส่วนที่ stack โตได้ไหม ถ้าใช่ขอหน้าให้ (ครั้งละอย่างน้อย 64 KiB จะได้ไม่ fault ทุกหน้า)
-pub fn grow_stack(address: u64, length: u64) -> bool {
-    let Some(end) = address.checked_add(length) else { return false };
-    if !stack_can_grow(address) || end > USER_BASE + USER_SIZE {
-        return false;
+// ช่วงที่เคอร์เนลจะเขียน: โปรแกรมต้องเขียนเองได้ด้วย
+fn user_room<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
+    if length == 0 {
+        return Some(&mut []);
     }
-    back(address & !0xFFFF, page_up(end).min(STACK_BOTTOM)) && process::mapped(address, length)
+    if vm::fault_in(address, length, true).is_ok() { process::user_slice(address, length) } else { None }
 }
 
 fn page_up(x: u64) -> u64 {
@@ -153,6 +151,8 @@ struct Thread {
     blocked: u64, // signal ที่ขอพักไว้ก่อน (บิตที่ n-1)
     pending: u64, // signal ที่เจาะจงส่งถึง thread นี้
     before_suspend: Option<u64>,
+    alt: (u64, u64),  // stack สำรองสำหรับรับ signal (sigaltstack): ที่อยู่, ขนาด
+    fault: u64,       // ที่อยู่ที่ทำให้เกิด SIGSEGV ล่าสุด
 }
 
 // นาฬิกาปลุกที่ใกล้ที่สุดของทุกโปรแกรม (tick) desktop ดูตัวเลขนี้ทุกรอบโดยไม่ต้องถือกุญแจ
@@ -169,7 +169,6 @@ struct State {
     exe: String,
     brk_start: u64,
     brk: u64,
-    maps: BTreeMap<u64, u64>, // ช่วงที่ mmap จองไว้: ต้น → ท้าย
     fds: Vec<Option<Fd>>,
     umask: u16,
     actions: Vec<Action>, // ช่อง 1-64
@@ -219,7 +218,7 @@ fn thread<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
     let id = tasks::current_id();
     state(|s| {
         let i = s.threads.iter().position(|t| t.id == id).unwrap_or_else(|| {
-            s.threads.push(Thread { id, blocked: 0, pending: 0, before_suspend: None });
+            s.threads.push(Thread { id, blocked: 0, pending: 0, before_suspend: None, alt: (0, 0), fault: 0 });
             s.threads.len() - 1
         });
         f(&mut s.threads[i])
@@ -376,6 +375,7 @@ pub fn forget(pid: u32) {
 const SIGINT: u32 = 2;
 const SIGKILL: u32 = 9;
 const SIGSEGV: u32 = 11;
+const SIGBUS: u32 = 7;
 const SIGCHLD: u32 = 17;
 
 fn bit(signal: u32) -> u64 {
@@ -584,8 +584,12 @@ fn deliver(context: &mut Context, number: u64) {
         f.rax = number;
         f.rip -= 2;
     }
+    let (alt, fault) = thread(|t| (t.alt, t.fault));
+    let on_alt = f.rsp > alt.0 && f.rsp <= alt.0 + alt.1;
+    // SA_ONSTACK: ใช้ stack สำรอง (รับ SIGSEGV ตอน stack หลักเต็มได้)
+    let from = if action.flags & 0x0800_0000 != 0 && alt.1 >= FRAME + 1024 && !on_alt { alt.0 + alt.1 } else { f.rsp - 128 };
     // วางรีจิสเตอร์เดิมไว้บน stack ของโปรแกรม (ข้าม 128 ไบต์ที่ ABI ให้ใช้ได้โดยไม่บอก) แล้วไปที่ฟังก์ชัน
-    let at = (f.rsp - 128 - FRAME) & !15;
+    let at = (from - FRAME) & !15;
     let at = at - 8; // ตอนเข้าฟังก์ชัน rsp ต้อง = 8 (mod 16)
     let mut b = alloc::vec![0u8; FRAME as usize];
     let registers = [f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15, f.rdi, f.rsi, f.rbp, f.rbx, f.rdx, f.rax, f.rcx, f.rsp, f.rip, f.rflags];
@@ -593,6 +597,11 @@ fn deliver(context: &mut Context, number: u64) {
     b[48..48 + 144].copy_from_slice(&words(&registers));
     b[304..312].copy_from_slice(&mask.to_le_bytes());
     b[432..436].copy_from_slice(&signal.to_le_bytes()); // siginfo.si_signo
+    if matches!(signal, SIGSEGV | SIGBUS) {
+        b[440..444].copy_from_slice(&1u32.to_le_bytes()); // si_code
+        b[448..456].copy_from_slice(&fault.to_le_bytes()); // si_addr
+        b[48 + 22 * 8..48 + 23 * 8].copy_from_slice(&fault.to_le_bytes()); // cr2
+    }
     b[560..].copy_from_slice(&context.fx);
     if put(at, &b) < 0 {
         leave(SIGSEGV);
@@ -604,6 +613,37 @@ fn deliver(context: &mut Context, number: u64) {
     f.rdx = at + 8;
     f.rax = 0;
     f.rflags = 0x202;
+}
+
+// โปรแกรมแตะหน่วยความจำที่ใช้ไม่ได้: มีฟังก์ชันรับไว้ไหม (false = ไม่มี ปิดโปรแกรมได้เลย)
+pub fn memory_signal(context: &mut Context, address: u64, bus: bool) -> bool {
+    let signal = if bus { SIGBUS } else { SIGSEGV };
+    let ready = state(|s| s.actions[signal as usize].handler > 1) && thread(|t| {
+        t.fault = address;
+        let ready = t.blocked & bit(signal) == 0;
+        t.pending |= if ready { bit(signal) } else { 0 };
+        ready
+    });
+    if ready {
+        deliver(context, u64::MAX);
+    }
+    ready
+}
+
+// system call ใช้หน่วยความจำของโปรแกรมที่หายไประหว่างทาง: ได้ SIGSEGV เมื่อ system call นี้จบ
+pub fn bad_memory() {
+    let pid = tasks::current_process();
+    match STATES.lock().iter_mut().find(|s| s.pid == pid) {
+        Some(s) => s.pending |= bit(SIGSEGV),
+        None => { let _ = tasks::stop(pid); }
+    }
+}
+
+// RAM หมด ตัวนี้ถูกเลือกให้ปิด
+pub fn killed_for_memory(pid: u32) {
+    if let Some(s) = STATES.lock().iter_mut().find(|s| s.pid == pid) {
+        s.killed.get_or_insert(SIGKILL);
+    }
 }
 
 // ฟังก์ชันรับ signal จบแล้ว (libc เรียก rt_sigreturn): เอารีจิสเตอร์เดิมกลับมา
@@ -682,19 +722,9 @@ fn signal_mask(how: u64, new: u64, old: u64) -> i64 {
 fn fork(context: &Context, stack: u64, tls: Option<u64>) -> i64 {
     tasks::reap(); // คืนหน่วยความจำของลูกที่จบไปแล้วก่อน
     sweep();
-    // ไฟล์ที่แก้ค้างไว้: ลูกอาจเปิดอ่าน
-    let files: Vec<Object> = state(|s| s.fds.iter().flatten().map(|f| f.object.clone()).collect());
-    files.into_iter().for_each(|o| { close_object(o); });
     let Some(space) = tasks::current_space() else { return -ENOMEM };
-    let memory = space.memory.lock();
-    // ตารางหน้าและส่วนอื่นของเคอร์เนลต้องยังเหลือที่หายใจ
-    if crate::heap::free_bytes() < process::KERNEL_RESERVE + memory.page_count() * 4200 {
-        return -ENOMEM;
-    }
-    let copy = memory.duplicate();
-    drop(memory);
-    let Some(mut copy) = copy else { return -ENOMEM };
-    copy.mark_linux();
+    // ลูกใช้หน้า RAM เดียวกับเราทั้งหมดไปก่อน ใครเขียนหน้าไหนค่อยได้สำเนาของหน้านั้น (copy-on-write)
+    let copy = Space::new(space.with(|m| m.duplicate()), true);
     let mut child = *context;
     child.frame.rax = 0; // ลูกได้ 0 แม่ได้ pid ของลูก: วิธีที่โค้ดเดียวกันรู้ว่าตัวเองเป็นใคร
     if stack != 0 {
@@ -704,13 +734,13 @@ fn fork(context: &Context, stack: u64, tls: Option<u64>) -> i64 {
     let mut new = state(|s| s.clone());
     // ถือตาราง STATES ไว้จนลงทะเบียนลูกเสร็จ: ลูกอาจเริ่มทำงานบนคอร์อื่นทันที แล้วต้องหาข้อมูลตัวเองเจอ
     let mut all = STATES.lock();
-    match tasks::spawn_process(child, process::share(copy), tls.unwrap_or_else(tasks::fs_base)) {
+    match tasks::spawn_process(child, copy, tls.unwrap_or_else(tasks::fs_base)) {
         Ok(pid) => {
             new.parent = new.pid;
             new.pid = pid;
             new.pending = 0;
             // ลูกมี thread เดียว = สำเนาของคนที่เรียก fork
-            new.threads = alloc::vec![Thread { id: pid, blocked: mask, pending: 0, before_suspend: None }];
+            new.threads = alloc::vec![Thread { id: pid, blocked: mask, pending: 0, before_suspend: None, alt: (0, 0), fault: 0 }];
             new.killed = None;
             new.alarm = (0, 0);
             all.push(new);
@@ -726,7 +756,7 @@ fn new_thread(context: &Context, flags: u64, stack: u64, parent_id: u64, child_i
     let write = |on: u64, at: u64| if flags & on != 0 { at } else { 0 };
     let ids = [write(0x10_0000, parent_id), write(0x100_0000, child_id)]; // SETTID ของแม่ / ของลูก
     let clear = write(0x20_0000, child_id);
-    if stack == 0 || ids.into_iter().chain([clear]).any(|a| a != 0 && (a % 4 != 0 || user_slice(a, 4).is_none())) {
+    if stack == 0 || ids.into_iter().chain([clear]).any(|a| a != 0 && (a % 4 != 0 || user_room(a, 4).is_none())) {
         return -EINVAL;
     }
     let mut child = *context;
@@ -739,7 +769,7 @@ fn new_thread(context: &Context, flags: u64, stack: u64, parent_id: u64, child_i
     match tasks::clone_thread(child, tls, clear, ids) {
         Ok(id) => {
             if let Some(s) = all.iter_mut().find(|s| s.pid == pid) {
-                s.threads.push(Thread { id, blocked, pending: 0, before_suspend: None });
+                s.threads.push(Thread { id, blocked, pending: 0, before_suspend: None, alt: (0, 0), fault: 0 });
             }
             id as i64
         }
@@ -760,7 +790,7 @@ fn leave_thread(status: u32) -> ! {
         let clear = tasks::set_clear_tid(0);
         if clear != 0 {
             put(clear, &0u32.to_le_bytes());
-            tasks::futex_wake(clear, usize::MAX);
+            tasks::futex_wake((tasks::current_process(), clear), usize::MAX);
         }
         while tasks::thread_count() > 1 {
             if tasks::should_stop() {
@@ -862,14 +892,17 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
     if path.starts_with("lib/ld-musl-") && !FS.lock().exists(&path) {
         path = fs::join(fs::parent(&state(|s| s.exe.clone())), fs::base_name(&path));
     }
-    let mut data;
+    let mut file;
     let mut hops = 0;
     loop {
         if let Some(real) = command_file(&path) {
             path = real;
         }
         FS.lock().check(&path, fs::X).map_err(errno)?;
-        data = fs::read_any(&path).map_err(errno)?;
+        file = Arc::new(fs::open_handle(&path).map_err(errno)?);
+        let mut data = [0u8; 256];
+        let n = file.read(0, &mut data).map_err(errno)?;
+        let data = &data[..n];
         if !data.starts_with(b"#!") {
             break;
         }
@@ -892,16 +925,16 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
     if argv.is_empty() {
         argv.push(String::from(fs::base_name(&path)));
     }
-    let image = build(&data, &path, &argv, &envp).map_err(|why| {
+    let image = build(&file, &path, &argv, &envp).map_err(|why| {
         serial_println!("linux: exec {}: {}", path, why);
         -ENOEXEC
     })?;
-    drop(data);
     // ผ่านจุดนี้แล้วล้มเหลวไม่ได้อีก
-    let space = process::share(image.space);
+    let space = image.space;
     let closed = state(|s| {
         s.exe = path.clone();
-        (s.brk_start, s.brk, s.maps) = (image.brk, image.brk, image.maps);
+        (s.brk_start, s.brk) = (image.brk, image.brk);
+        s.threads.iter_mut().for_each(|t| t.alt = (0, 0));
         // ฟังก์ชันรับ signal อยู่ในโปรแกรมเก่า ใช้ไม่ได้แล้ว (ที่สั่งไม่สนใจไว้ยังไม่สนใจต่อ)
         s.actions.iter_mut().filter(|a| a.handler > 1).for_each(|a| *a = Action::default());
         s.fds.iter_mut().filter(|f| f.as_ref().is_some_and(|f| f.cloexec)).map(|f| f.take()).collect::<Vec<_>>()
@@ -963,39 +996,63 @@ struct Image {
     interpreter: Option<String>,
 }
 
-// วาง ELF หนึ่งไฟล์ไว้ที่ base
-fn place(space: &mut AddressSpace, elf: &[u8], base: u64) -> Result<Image, &'static str> {
+// อ่านท่อนหนึ่งของไฟล์ (หัว ELF) ไม่ครบ = ไฟล์เสีย
+fn piece(file: &fs::Handle, at: u64, length: u64) -> Option<Vec<u8>> {
+    if length > 1 << 20 {
+        return None;
+    }
+    let mut out = alloc::vec![0u8; length as usize];
+    (file.read(at as usize, &mut out).ok()? == out.len()).then_some(out)
+}
+
+// วาง ELF หนึ่งไฟล์ไว้ที่ base: แค่จดว่าช่วงไหนมาจากส่วนไหนของไฟล์ เนื้อจริงมาตอนโปรแกรมแตะ
+// ส่วนที่ไม่ถูกเขียน (โค้ด) ทุกโปรแกรมที่เปิดไฟล์เดียวกันใช้ RAM ก้อนเดียว
+fn place(space: &Space, file: &Arc<fs::Handle>, name: &str, base: u64) -> Result<Image, &'static str> {
     const BAD: &str = "damaged ELF file";
-    if u16_at(elf, 0x10) != Some(3) {
+    let elf = piece(file, 0, 64).ok_or(BAD)?;
+    if u16_at(&elf, 0x10) != Some(3) {
         return Err("this Linux program must load at a fixed address (it is not a PIE), which is not supported yet");
     }
-    let (entry, phoff) = (u64_at(elf, 0x18).ok_or(BAD)?, u64_at(elf, 0x20).ok_or(BAD)? as usize);
-    let (size, count) = (u16_at(elf, 0x36).ok_or(BAD)? as usize, u16_at(elf, 0x38).ok_or(BAD)? as usize);
+    let (entry, phoff) = (u64_at(&elf, 0x18).ok_or(BAD)?, u64_at(&elf, 0x20).ok_or(BAD)?);
+    let (size, count) = (u16_at(&elf, 0x36).ok_or(BAD)? as usize, u16_at(&elf, 0x38).ok_or(BAD)? as usize);
     if size != 56 || count > 64 {
         return Err(BAD);
     }
+    let table = piece(file, phoff, count as u64 * 56).ok_or(BAD)?;
+    let name: Arc<str> = Arc::from(name);
     let mut image = Image { entry: base.checked_add(entry).ok_or(BAD)?, base, headers: 0, count: count as u64, end: base, interpreter: None };
-    for i in 0..count {
-        let ph = phoff.checked_add(i * 56).ok_or(BAD)?;
-        let (kind, offset, address) = (u32_at(elf, ph).ok_or(BAD)?, u64_at(elf, ph + 8).ok_or(BAD)?, u64_at(elf, ph + 16).ok_or(BAD)?);
-        let (in_file, in_memory) = (u64_at(elf, ph + 32).ok_or(BAD)?, u64_at(elf, ph + 40).ok_or(BAD)?);
-        let bytes = elf.get(offset as usize..(offset as usize).checked_add(in_file as usize).ok_or(BAD)?);
+    for ph in table.chunks_exact(56) {
+        let (kind, flags, offset, address) = (u32_at(ph, 0).ok_or(BAD)?, u32_at(ph, 4).ok_or(BAD)?, u64_at(ph, 8).ok_or(BAD)?, u64_at(ph, 16).ok_or(BAD)?);
+        let (in_file, in_memory) = (u64_at(ph, 32).ok_or(BAD)?, u64_at(ph, 40).ok_or(BAD)?);
         match kind {
             1 if in_memory > 0 => {
-                let bytes = bytes.ok_or(BAD)?;
                 let at = base.checked_add(address).ok_or(BAD)?;
-                if in_file > in_memory || !in_user(at, in_memory) || at + in_memory > STACK_LIMIT {
-                    return Err("program wants memory outside the user area");
+                if in_file > in_memory || in_memory > 64 << 30 || !in_user(at, in_memory) || at % PAGE != offset % PAGE || offset.checked_add(in_file).is_none_or(|e| e > file.len() as u64) {
+                    return Err(BAD);
                 }
-                space.copy_in(at, bytes, (in_memory - in_file) as usize).ok_or("not enough memory for this program")?;
-                if offset <= phoff as u64 && phoff as u64 + (count * 56) as u64 <= offset + in_file {
-                    image.headers = at + (phoff as u64 - offset);
+                let allowed = if flags & 1 != 0 { EXEC } else { 0 } | if flags & 2 != 0 { WRITE } else { 0 } | if flags & 4 != 0 { READ } else { 0 };
+                let (start, from_file, end) = (at & !(PAGE - 1), page_up(at + in_file), page_up(at + in_memory));
+                space.with(|m| {
+                    if in_file > 0 {
+                        m.insert(start, Region { end: from_file, allowed, kind: Kind::File { handle: file.clone(), offset: offset & !(PAGE - 1), name: name.clone() }, shared: false, stack: false });
+                    }
+                    let rest = if in_file > 0 { from_file } else { start };
+                    if end > rest {
+                        m.insert(rest, Region::memory(end, allowed));
+                    }
+                });
+                // ท้ายหน้าสุดท้ายที่มาจากไฟล์: ส่วนที่เลยข้อมูลไปต้องเป็นศูนย์ (ตัวแปรที่เริ่มเป็นศูนย์อยู่ตรงนี้)
+                if in_memory > in_file && in_file > 0 && at + in_file < from_file {
+                    space.write(at + in_file, &[], (from_file - at - in_file) as usize).map_err(|_| "not enough memory for this program")?;
+                }
+                if offset <= phoff && phoff + (count * 56) as u64 <= offset + in_file {
+                    image.headers = at + (phoff - offset);
                 }
                 image.end = image.end.max(at + in_memory);
             }
             3 => {
-                let name = bytes.ok_or(BAD)?;
-                image.interpreter = Some(String::from_utf8_lossy(name).trim_end_matches('\0').into());
+                let name = piece(file, offset, in_file).ok_or(BAD)?;
+                image.interpreter = Some(String::from_utf8_lossy(&name).trim_end_matches('\0').into());
             }
             _ => {}
         }
@@ -1003,6 +1060,7 @@ fn place(space: &mut AddressSpace, elf: &[u8], base: u64) -> Result<Image, &'sta
     if !in_user(image.entry, 1) {
         return Err("bad entry point");
     }
+    file.hold_as_program();
     Ok(image)
 }
 
@@ -1043,51 +1101,51 @@ fn split_words(line: &str) -> Vec<String> {
 }
 
 struct Program {
-    space: AddressSpace,
+    space: Arc<Space>,
     start: u64,
     stack: u64,
     brk: u64,
-    maps: BTreeMap<u64, u64>,
 }
 
 // สร้างหน่วยความจำของโปรแกรมพร้อม stack ที่มี argv, ตัวแปรแวดล้อม และ auxv
-fn build(elf: &[u8], exe: &str, argv: &[String], envp: &[String]) -> Result<Program, String> {
-    let mut space = AddressSpace::new();
-    if !is_linux(elf) {
+fn build(file: &Arc<fs::Handle>, exe: &str, argv: &[String], envp: &[String]) -> Result<Program, String> {
+    if !piece(file, 0, 64).is_some_and(|head| is_linux(&head)) {
         return Err(String::from("not a Linux program"));
     }
-    let program = place(&mut space, elf, USER_BASE)?;
-    let mut maps = BTreeMap::new();
+    let space = Space::new(AddressSpace::new(somewhere(0x7000_0000_0000, 1 << 28)), true);
+    let program = place(&space, file, exe, somewhere(0x5555_0000_0000, 1 << 28))?;
     let (mut start, mut interpreter_base) = (program.entry, 0);
     if let Some(name) = &program.interpreter {
         // ที่มาตรฐานก่อน (/lib/...) ไม่มีก็ดูข้าง ๆ ตัวโปรแกรม: ชุดจาก App Store พกตัวโหลดมาเอง จึงติดตั้งได้โดยไม่ใช้ sudo
-        let beside = fs::join(fs::parent(exe), fs::base_name(name));
-        let data = fs::read_any(&fs::resolve("", name)).or_else(|_| fs::read_any(&beside)).map_err(|_| format!("this program needs {} (the Linux library loader), which is not installed", name))?;
-        let loader = place(&mut space, &data, MAP_BASE)?;
-        maps.insert(MAP_BASE, page_up(loader.end));
+        let (usual, beside) = (fs::resolve("", name), fs::join(fs::parent(exe), fs::base_name(name)));
+        let path = if FS.lock().exists(&usual) { usual } else { beside };
+        let loader = Arc::new(fs::open_handle(&path).map_err(|_| format!("this program needs {} (the Linux library loader), which is not installed", name))?);
+        let loader = place(&space, &loader, &path, space.with(|m| m.base))?;
         (start, interpreter_base) = (loader.entry, loader.base);
     }
 
-    // stack: ข้อความอยู่บนสุด แล้วตามด้วยตาราง pointer ที่ชี้ไปหามัน
-    space.copy_in(STACK_BOTTOM, &[], (LINUX_STACK * PAGE) as usize).ok_or("not enough memory")?;
-    let mut top = USER_BASE + USER_SIZE - 16;
-    let mut put = |space: &mut AddressSpace, bytes: &[u8]| -> Option<u64> {
+    // stack: ข้อความอยู่บนสุด แล้วตามด้วยตาราง pointer ที่ชี้ไปหามัน ได้ RAM ตอนแตะ และโตลงเองได้ถึง 8 MiB
+    let stack_top = somewhere(USER_END - (1 << 34), 1 << 22);
+    let lowest = stack_top - (2 << 20); // argv + ตัวแปรแวดล้อมยาวได้ไม่เกินนี้
+    space.with(|m| m.insert(stack_top - (128 << 10), Region { stack: true, ..Region::memory(stack_top, READ | WRITE) }));
+    let mut top = stack_top - 16;
+    let mut put = |space: &Space, bytes: &[u8]| -> Option<u64> {
         top -= bytes.len() as u64;
-        if top < STACK_BOTTOM + 64 * PAGE {
+        if top < lowest {
             return None;
         }
-        space.copy_in(top, bytes, 0)?;
+        space.write(top, bytes, 0).ok()?;
         Some(top)
     };
     const LONG: &str = "command line is too long";
-    let mut text = |space: &mut AddressSpace, s: &str| put(space, &[s.as_bytes(), b"\0"].concat()).ok_or(LONG);
-    let argv = argv.iter().map(|w| text(&mut space, w)).collect::<Result<Vec<_>, _>>()?;
-    let envp = envp.iter().map(|w| text(&mut space, w)).collect::<Result<Vec<_>, _>>()?;
-    let exe_text = text(&mut space, &format!("/{}", exe))?;
-    let platform = text(&mut space, "x86_64")?;
+    let mut text = |space: &Space, s: &str| put(space, &[s.as_bytes(), b"\0"].concat()).ok_or(LONG);
+    let argv = argv.iter().map(|w| text(&space, w)).collect::<Result<Vec<_>, _>>()?;
+    let envp = envp.iter().map(|w| text(&space, w)).collect::<Result<Vec<_>, _>>()?;
+    let exe_text = text(&space, &format!("/{}", exe))?;
+    let platform = text(&space, "x86_64")?;
     let mut random = [0u8; 16];
     crate::random::fill(&mut random);
-    let random = put(&mut space, &random).ok_or(LONG)?;
+    let random = put(&space, &random).ok_or(LONG)?;
     let cred = tasks::cred();
     let auxv: [(u64, u64); 16] = [
         (3, program.headers),
@@ -1115,16 +1173,15 @@ fn build(elf: &[u8], exe: &str, argv: &[String], envp: &[String]) -> Result<Prog
     table.extend(auxv.iter().flat_map(|&(k, v)| [k, v]));
     let stack = (random - table.len() as u64 * 8) & !15; // ABI: ตอนเริ่ม rsp ต้องหาร 16 ลงตัว
     let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
-    if stack < STACK_BOTTOM + 32 * PAGE {
+    if stack < lowest {
         return Err(LONG.into());
     }
-    space.copy_in(stack, &bytes, 0).ok_or("not enough memory")?;
-    space.mark_linux();
-    Ok(Program { space, start, stack, brk: page_up(program.end), maps })
+    space.write(stack, &bytes, 0).map_err(|_| "not enough memory")?;
+    Ok(Program { space, start, stack, brk: somewhere(page_up(program.end), 1 << 13) })
 }
 
 // โปรแกรมแรกที่ terminal เปิด: เตรียมทุกอย่างแล้วคืน (address space, จุดเริ่ม, rsp) ให้ process.rs พาเข้า ring 3
-pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(AddressSpace, u64, u64), String> {
+pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Space>, u64, u64), String> {
     let mut words = split_words(line);
     if words.is_empty() {
         words.push(String::from("program"));
@@ -1144,7 +1201,9 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Address
         String::from("SHELL=/bin/sh"),
     ];
     environment.extend(vars);
-    let program = build(elf, &exe, &words, &environment)?;
+    // เปิดจากไฟล์ = ใช้ RAM ร่วมกับ page cache โปรแกรมที่ฝังมากับ OS ไม่มีไฟล์ ใช้เนื้อที่ให้มา
+    let file = Arc::new(fs::open_handle(&exe).ok().filter(|h| h.len() == elf.len()).unwrap_or_else(|| fs::Handle::text(elf.to_vec())));
+    let program = build(&file, &exe, &words, &environment)?;
     let terminal = || Some(Fd { object: Object::Terminal, cloexec: false, flags: 2 });
     let pid = tasks::current_id();
     process::set_vt(pid);
@@ -1158,11 +1217,10 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Address
         exe,
         brk_start: program.brk,
         brk: program.brk,
-        maps: program.maps,
         fds: alloc::vec![terminal(), terminal(), terminal()],
         umask: 0o022,
         actions: alloc::vec![Action::default(); 65],
-        threads: alloc::vec![Thread { id: pid, blocked: 0, pending: 0, before_suspend: None }],
+        threads: alloc::vec![Thread { id: pid, blocked: 0, pending: 0, before_suspend: None, alt: (0, 0), fault: 0 }],
         pending: 0,
         killed: None,
         alarm: (0, 0),
@@ -1193,7 +1251,7 @@ fn text_at(address: u64) -> Result<String, i64> {
 }
 
 fn put(address: u64, bytes: &[u8]) -> i64 {
-    match user_slice(address, bytes.len() as u64) {
+    match user_room(address, bytes.len() as u64) {
         Some(out) => {
             out.copy_from_slice(bytes);
             0
@@ -1221,8 +1279,22 @@ fn path_at(folder: u64, address: u64) -> Result<String, i64> {
             None => Err(-EBADF),
         };
     }
-    Ok(fs::resolve(&state(|s| s.cwd.clone()), &name))
+    let path = fs::resolve(&state(|s| s.cwd.clone()), &name);
+    // /dev/shm (หน่วยความจำร่วมแบบ POSIX: shm_open, sem_open) = โฟลเดอร์ธรรมดาที่ทุกคนใช้ได้ แล้ว mmap แบบ MAP_SHARED
+    match path.strip_prefix("dev/shm") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            if !FS.lock().exists(SHM) {
+                let _root = tasks::AsUser::root();
+                let mut fs = FS.lock();
+                let _ = fs.mkdir(SHM).and_then(|_| fs.chmod(SHM, 0o1777));
+            }
+            Ok(format!("{}{}", SHM, rest))
+        }
+        _ => Ok(path),
+    }
 }
+
+const SHM: &str = "tmp/.shm";
 
 const HERE: u64 = AT_FDCWD as u32 as u64;
 
@@ -1247,7 +1319,7 @@ fn special(path: &str) -> Option<Object> {
 fn special_folder(path: &str) -> Option<&'static [&'static str]> {
     match path {
         "dev" => Some(&["null", "random", "tty", "urandom", "zero"]),
-        "proc" => Some(&["cpuinfo", "loadavg", "meminfo", "mounts", "uptime", "version"]),
+        "proc" => Some(&["cpuinfo", "loadavg", "meminfo", "mounts", "swaps", "uptime", "version"]),
         _ => None,
     }
 }
@@ -1259,7 +1331,28 @@ fn proc_file(path: &str) -> Option<String> {
     }
     let memory = crate::heap::stats();
     Some(match path {
-        "proc/meminfo" => format!("MemTotal: {:>10} kB\nMemFree:  {:>10} kB\nMemAvailable: {:>6} kB\nBuffers: 0 kB\nCached: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n", memory.size / 1024, crate::heap::free_bytes() / 1024, crate::heap::free_bytes() / 1024),
+        "proc/meminfo" => {
+            let (free, cached) = (crate::heap::free_bytes(), FS.lock().cached_bytes());
+            let (used, total) = crate::swap::usage();
+            let kb = |name: &str, n: usize| format!("{:<15} {:>9} kB\n", name, n / 1024);
+            [kb("MemTotal:", memory.size), kb("MemFree:", free), kb("MemAvailable:", free + cached), kb("Buffers:", 0), kb("Cached:", cached), kb("SwapTotal:", total * 4096), kb("SwapFree:", (total - used) * 4096)].concat()
+        }
+        "proc/swaps" => {
+            let (used, total) = crate::swap::usage();
+            format!("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n{}", if total > 0 { format!("/swapfile                               file\t\t{}\t\t{}\t\t-2\n", total * 4, used * 4) } else { String::new() })
+        }
+        "proc/self/maps" => tasks::current_space()?.with(|m| m.describe()),
+        "proc/self/statm" | "proc/self/status" => {
+            let (size, here, swap) = tasks::current_space()?.with(|m| (m.regions.iter().map(|(s, r)| r.end - s).sum::<u64>() / PAGE, m.resident, m.swapped));
+            if path.ends_with("statm") {
+                format!("{} {} 0 0 0 {} 0\n", size, here, size)
+            } else {
+                let (uid, name) = (tasks::cred().uid, state(|s| String::from(fs::base_name(&s.exe))));
+                let mut out = format!("Name:\t{}\nState:\tR (running)\nPid:\t{}\nPPid:\t{}\n", name, tasks::current_process(), state(|s| s.parent));
+                out.push_str(&format!("Uid:\t{0}\t{0}\t{0}\t{0}\nVmSize:\t{1:>8} kB\nVmRSS:\t{2:>8} kB\nVmSwap:\t{3:>8} kB\nThreads:\t{4}\n", uid, size * 4, here * 4, swap * 4, tasks::thread_count()));
+                out
+            }
+        }
         "proc/uptime" => format!("{}.{:02} 0.00\n", ticks() / TIMER_HZ, ticks() % TIMER_HZ),
         "proc/version" => String::from("Linux version 5.15.0 (My Rust OS, Linux programs layer)\n"),
         "proc/cpuinfo" => (0..tasks::cores()).map(|i| format!("processor\t: {}\nmodel name\t: x86_64\n\n", i)).collect(),
@@ -1325,6 +1418,9 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
             if let Err(e) = FS.lock().check(&path, fs::W) {
                 return errno(e);
             }
+            if fs::is_running(&path) {
+                return errno(FsError::Busy);
+            }
         }
         if truncate && writable {
             if let Err(e) = fs::write_any(&path, &[]) {
@@ -1356,7 +1452,7 @@ fn stopped() -> ! {
 fn read(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
     let Some(object) = object(fd) else { return -EBADF };
     let length = length.min(16 << 20); // อ่านได้น้อยกว่าที่ขอเป็นเรื่องปกติของ Unix
-    let Some(out) = user_slice(address, length) else { return -EFAULT };
+    let Some(out) = user_room(address, length) else { return -EFAULT };
     if out.is_empty() {
         return 0;
     }
@@ -1887,141 +1983,161 @@ fn terminal_ready() -> bool {
 
 // ---------- หน่วยความจำ ----------
 
-fn with_memory<R>(f: impl FnOnce(&mut AddressSpace) -> R) -> Option<R> {
-    let space = tasks::current_space()?;
-    let mut memory = space.memory.lock();
-    let result = f(&mut memory);
-    space.pages.store(memory.page_count(), core::sync::atomic::Ordering::Relaxed);
-    Some(result)
-}
-
-// ขอหน้าให้ครบช่วง ได้ไม่ครบ = คืนที่เพิ่งขอไปทั้งหมด
-fn back(start: u64, end: u64) -> bool {
-    with_memory(|m| {
-        let mut added: Vec<u64> = Vec::new();
-        for page in (start..end).step_by(PAGE as usize) {
-            let had = m.has(page);
-            if m.page(page).is_none() {
-                added.into_iter().for_each(|p| m.unmap(p, p + PAGE));
-                return false;
-            }
-            if !had {
-                added.push(page);
-            }
-        }
-        true
-    })
-    .unwrap_or(false)
-}
-
-fn release(start: u64, end: u64) {
-    with_memory(|m| m.unmap(start, end));
-}
-
-// ตัดช่วง [start, end) ออกจากรายการ (ช่วงเดิมอาจเหลือหัว/ท้าย)
-fn cut(maps: &mut BTreeMap<u64, u64>, start: u64, end: u64) {
-    let hit: Vec<(u64, u64)> = maps.range(..end).filter(|(_, &e)| e > start).map(|(&s, &e)| (s, e)).collect();
-    for (s, e) in hit {
-        maps.remove(&s);
-        if s < start {
-            maps.insert(s, start);
-        }
-        if e > end {
-            maps.insert(end, e);
-        }
-    }
-}
-
-fn find_gap(maps: &BTreeMap<u64, u64>, length: u64) -> Option<u64> {
-    let mut at = MAP_BASE;
-    for (&s, &e) in maps.range(MAP_BASE..) {
-        if s - at >= length {
-            return Some(at);
-        }
-        at = at.max(e);
-    }
-    (at + length <= STACK_LIMIT - 16 * PAGE).then_some(at)
+// จาก PROT_* ของ mmap/mprotect
+fn rights(protection: u64) -> u8 {
+    (if protection & 1 != 0 { READ } else { 0 }) | (if protection & 2 != 0 { WRITE } else { 0 }) | (if protection & 4 != 0 { EXEC } else { 0 })
 }
 
 fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64) -> i64 {
-    if length == 0 || length > USER_SIZE || offset % PAGE != 0 {
+    if length == 0 || length > USER_END - USER_BASE || offset % PAGE != 0 {
         return -EINVAL;
     }
     let length = page_up(length);
-    let (fixed, anonymous, shared) = (flags & 0x10 != 0, flags & 0x20 != 0, flags & 0x0F == 1);
-    let contents = if anonymous {
-        None
+    let (fixed, anonymous, shared) = (flags & 0x10_0010 != 0, flags & 0x20 != 0, matches!(flags & 0x0F, 1 | 3));
+    let allowed = rights(protection);
+    let empty = || if shared { Kind::Shared { object: Arc::new(SharedMemory::default()), offset: 0 } } else { Kind::Memory };
+    let kind = if anonymous {
+        // ให้ RAM ตอนแตะ จึงจองเกินที่มีได้ (โปรแกรมส่วนใหญ่จองเผื่อ) แต่ก้อนเดียวใหญ่กว่า RAM + swap คือใช้จริงไม่ได้แน่
+        if allowed & WRITE != 0 && flags & 0x4000 == 0 && length > (crate::heap::size() + crate::swap::usage().1 * 4096) as u64 {
+            return -ENOMEM;
+        }
+        empty()
     } else {
         match object(fd) {
-            Some(Object::File(_)) if shared && protection & 2 != 0 => return -ENODEV, // เขียนไฟล์ผ่านหน่วยความจำ: ยังไม่มี
-            Some(Object::File(f)) => Some(f),
-            Some(Object::Zero) => None,
+            Some(Object::File(file)) => {
+                let f = file.lock();
+                if !f.readable || shared && allowed & WRITE != 0 && !f.writable {
+                    return -EACCES;
+                }
+                if shared && allowed & WRITE != 0 && !f.handle.can_share() {
+                    return -ENODEV; // ไฟล์บนดิสก์ FAT: เขียนผ่านหน่วยความจำไม่ได้
+                }
+                Kind::File { handle: f.handle.clone(), offset, name: Arc::from(f.path.as_str()) }
+            }
+            Some(Object::Zero) => empty(),
             Some(_) => return -ENODEV,
             None => return -EBADF,
         }
     };
-    let start = if fixed {
-        if hint % PAGE != 0 || !in_user(hint, length) || hint + length > STACK_LIMIT {
-            return -EINVAL;
+    let Some(space) = tasks::current_space() else { return -ENOMEM };
+    let place = space.with(|m| {
+        let start = if fixed {
+            if hint % PAGE != 0 || !in_user(hint, length) {
+                return Err(-EINVAL);
+            }
+            if flags & 0x10_0000 != 0 && m.regions.range(..hint + length).next_back().is_some_and(|(_, r)| r.end > hint) {
+                return Err(-EEXIST); // MAP_FIXED_NOREPLACE
+            }
+            m.unmap(hint, hint + length); // ทับของเดิม
+            hint
+        } else {
+            m.find_gap(length).ok_or(-ENOMEM)?
+        };
+        m.insert(start, Region { end: start + length, allowed, kind, shared, stack: false });
+        Ok(start)
+    });
+    match place {
+        Ok(start) => {
+            if flags & 0x8000 != 0 {
+                let _ = vm::fault_in(start, length.min(64 << 20), allowed & WRITE != 0); // MAP_POPULATE
+            }
+            start as i64
         }
-        release(hint, hint + length); // ทับของเดิม
-        state(|s| cut(&mut s.maps, hint, hint + length));
-        hint
-    } else {
-        // หาแล้วจองในจังหวะเดียว: thread อื่นอาจกำลังหาที่ว่างอยู่เหมือนกัน
-        match state(|s| find_gap(&s.maps, length).inspect(|&at| { s.maps.insert(at, at + length); })) {
-            Some(at) => at,
-            None => return -ENOMEM,
-        }
-    };
-    // PROT_NONE = จองที่อยู่ไว้เฉย ๆ ยังไม่ใช้ RAM (mprotect ทีหลังค่อยให้)
-    if (protection != 0 || contents.is_some()) && !back(start, start + length) {
-        state(|s| cut(&mut s.maps, start, start + length));
-        return -ENOMEM;
+        Err(e) => e,
     }
-    state(|s| s.maps.insert(start, start + length));
-    if let Some(file) = contents {
-        let f = file.lock();
-        let handle = f.handle.clone();
-        drop(f);
-        // ทีละ 1 MB: ไม่ต้องมีสำเนาของทั้งไฟล์
-        let mut part = alloc::vec![0u8; (length as usize).min(1 << 20)];
-        let mut done = 0;
-        while done < length as usize {
-            let want = part.len().min(length as usize - done);
-            let n = match handle.read(offset as usize + done, &mut part[..want]) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => return errno(e),
-            };
-            with_memory(|m| m.copy_in(start + done as u64, &part[..n], 0));
-            done += n;
-        }
-    }
-    start as i64
+}
+
+// ช่วงที่โปรแกรมให้มา → (ต้น, ท้าย) ปัดเป็นหน้า
+fn pages(start: u64, length: u64) -> Option<(u64, u64)> {
+    let length = page_up(length);
+    (start % PAGE == 0 && in_user(start, length)).then_some((start, start + length))
 }
 
 fn unmap(start: u64, length: u64) -> i64 {
-    let length = page_up(length);
-    if start % PAGE != 0 || length == 0 || !in_user(start, length) {
+    match (pages(start, length), tasks::current_space()) {
+        (Some((a, b)), Some(space)) if b > a => {
+            space.with(|m| m.unmap(a, b));
+            0
+        }
+        _ => -EINVAL,
+    }
+}
+
+fn protect(start: u64, length: u64, protection: u64) -> i64 {
+    match (pages(start, length), tasks::current_space()) {
+        (Some((a, b)), Some(space)) => if space.with(|m| m.protect(a, b, rights(protection))) { 0 } else { -ENOMEM },
+        _ => -EINVAL,
+    }
+}
+
+fn advise(start: u64, length: u64, what: u64) -> i64 {
+    let (Some((a, b)), Some(space)) = (pages(start, length), tasks::current_space()) else { return -EINVAL };
+    // 4 = ไม่ใช้แล้วทิ้งได้เลย, 8 = ทิ้งได้เมื่อ RAM ไม่พอ (เราทิ้งเลย ผลเหมือนกันตามสัญญา) ที่เหลือเป็นแค่คำใบ้
+    if matches!(what, 4 | 8) {
+        space.with(|m| m.forget(a, b));
+    }
+    0
+}
+
+// mremap: ขยาย/หด โดยไม่ก๊อปเนื้อ (realloc ก้อนใหญ่ของ C ใช้ตัวนี้)
+fn remap(start: u64, old: u64, new: u64, flags: u64) -> i64 {
+    let (Some((a, b)), Some(space)) = (pages(start, old), tasks::current_space()) else { return -EINVAL };
+    let new = page_up(new);
+    if new == 0 || new > USER_END - USER_BASE || flags & !1 != 0 || b == a {
         return -EINVAL;
     }
-    release(start, start + length);
-    state(|s| cut(&mut s.maps, start, start + length));
-    0
+    space.with(|m| {
+        let Some((from, region)) = m.region_at(a).map(|(s, r)| (s, r.clone())) else { return -EFAULT };
+        if region.end < b {
+            return -EFAULT;
+        }
+        if new <= b - a {
+            m.unmap(a + new, b);
+            return a as i64;
+        }
+        // ส่วนที่เพิ่ม: เหมือนช่วงเดิมต่อไปอีก
+        let more = |at: u64| {
+            let mut r = region.clone();
+            if let Kind::File { offset, .. } | Kind::Shared { offset, .. } = &mut r.kind {
+                *offset += b - from;
+            }
+            Region { end: at + new, ..r }
+        };
+        let room = m.regions.range(b..).next().map_or(USER_END, |(&s, r)| if r.stack { s.min(r.end - MOST_STACK) } else { s });
+        if region.end == b && a + new <= room {
+            m.insert(b, more(a));
+            return a as i64;
+        }
+        if flags & 1 == 0 {
+            return -ENOMEM;
+        }
+        let Some(to) = m.find_gap(new) else { return -ENOMEM };
+        m.relocate(a, b - a, to);
+        m.insert(to + (b - a), more(to));
+        to as i64
+    })
 }
 
 fn brk(address: u64) -> i64 {
     let (start, old) = state(|s| (s.brk_start, s.brk));
-    if address < start || address > MAP_BASE {
+    let (from, to) = (page_up(old), page_up(address));
+    let Some(space) = tasks::current_space() else { return old as i64 };
+    if address < start || !in_user(address, PAGE) || address - start > crate::heap::size() as u64 {
         return old as i64;
     }
-    if page_up(address) > page_up(old) {
-        if !back(page_up(old), page_up(address)) {
-            return old as i64;
+    let done = space.with(|m| {
+        if to > from {
+            if m.regions.range(..to + PAGE).next_back().is_some_and(|(_, r)| r.end > from) {
+                return false;
+            }
+            m.insert(from, Region::memory(to, READ | WRITE));
+        } else {
+            m.unmap(to, from);
         }
-    } else {
-        release(page_up(address), page_up(old));
+        true
+    });
+    if !done {
+        return old as i64;
     }
     state(|s| s.brk = address);
     address as i64
@@ -2076,6 +2192,7 @@ fn futex(address: u64, operation: u64, value: u64, timeout: u64, third: u64) -> 
     if address % 4 != 0 || user_slice(address, 4).is_none() {
         return -EFAULT;
     }
+    let key = vm::futex_key(address, operation & 128 != 0);
     match operation & 0x7F {
         0 | 9 => {
             let until = match timeout {
@@ -2091,7 +2208,7 @@ fn futex(address: u64, operation: u64, value: u64, timeout: u64, third: u64) -> 
                 },
             };
             loop {
-                return match tasks::futex_wait(address, value as u32, until) {
+                return match tasks::futex_wait(address, key, value as u32, until) {
                     tasks::FutexWait::Woken => 0,
                     tasks::FutexWait::Changed => -EAGAIN,
                     tasks::FutexWait::TimedOut => -ETIMEDOUT,
@@ -2100,13 +2217,13 @@ fn futex(address: u64, operation: u64, value: u64, timeout: u64, third: u64) -> 
                 };
             }
         }
-        1 | 10 => tasks::futex_wake(address, value as usize) as i64,
+        1 | 10 => tasks::futex_wake(key, value as usize) as i64,
         3 | 4 => {
             // requeue: ปลุก value ตัว ที่เหลือย้ายไปรอที่อื่น เราปลุกไปเลยทั้งสองกลุ่ม (ตื่นเกินได้ ทุกคนเช็กเงื่อนไขซ้ำเอง)
             if operation & 0x7F == 4 && user_slice(address, 4).and_then(|b| u32_at(b, 0)) != Some(third as u32) {
                 return -EAGAIN;
             }
-            tasks::futex_wake(address, (value as usize).saturating_add(timeout as u32 as usize)) as i64
+            tasks::futex_wake(key, (value as usize).saturating_add(timeout as u32 as usize)) as i64
         }
         _ => -ENOSYS,
     }
@@ -2141,24 +2258,22 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         332 => put_statx(e, stat_at(a, b, c)),
         8 => seek(a, b as i64, c),
         9 => map(a, b, c, d, e, f),
-        10 => {
-            // mprotect: เรายังไม่แยกสิทธิ์อ่าน/เขียนต่อหน้า แต่หน้าที่จองไว้แบบ PROT_NONE ต้องได้ RAM ตอนนี้
-            let length = page_up(b);
-            if a % PAGE != 0 || !in_user(a, length) {
-                -EINVAL
-            } else if c == 0 || back(a, a + length) {
-                0
-            } else {
-                -ENOMEM
-            }
-        }
+        10 => protect(a, b, c),
         11 => unmap(a, b),
         12 => brk(a),
         13 => signal_action(a, b, c),
         14 => signal_mask(a, b, c),
         127 => put(a, &(state(|s| s.pending) | thread(|t| t.pending)).to_le_bytes()),
-        // sigaltstack: เราใช้ stack ปกติเสมอ (ของเดิม = ไม่ได้ตั้งไว้)
-        131 => if b == 0 { 0 } else { put(b, &words(&[0, 2, 0])) },
+        131 => {
+            // sigaltstack: stack สำรองไว้รับ signal (ที่อยู่, ธง, ขนาด) ธง 2 = ไม่ใช้
+            let new = if a == 0 { None } else {
+                let Some(raw) = user_slice(a, 24) else { return -EFAULT };
+                let v = |i: usize| u64_at(raw, i * 8).unwrap_or(0);
+                Some(if v(1) & 2 != 0 { (0, 0) } else { (v(0), v(2)) })
+            };
+            let old = thread(|t| new.map_or(t.alt, |n| core::mem::replace(&mut t.alt, n)));
+            if b == 0 { 0 } else { put(b, &words(&[old.0, if old.1 == 0 { 2 } else { 0 }, old.1])) }
+        }
         34 | 130 => {
             // pause / rt_sigsuspend: หลับจนมี signal (130 เปลี่ยน mask ชั่วคราวให้ด้วย)
             if number == 130 {
@@ -2185,8 +2300,25 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             tasks::yield_now();
             0
         }
-        25 => -ENOMEM, // mremap: libc จองใหม่แล้วก๊อปเอง
-        28 | 221 | 273 => 0, // madvise fadvise set_robust_list
+        25 => remap(a, b, c, d),
+        28 => advise(a, b, c),
+        26 => {
+            // msync: ที่เขียนผ่าน mmap ลงไฟล์ (โปรแกรมอื่นเห็นอยู่แล้ว) 4 = รอจนลงดิสก์
+            if c & 4 != 0 {
+                fs::sync();
+            }
+            0
+        }
+        149..=152 | 325 => 0, // mlock ฯลฯ: ไม่รับประกัน แต่ไม่ผิด
+        221 | 273 => 0, // fadvise set_robust_list
+        319 => match fs::open_nameless() {
+            // memfd_create: ไฟล์ที่ไม่มีชื่อ ใช้เป็นหน่วยความจำร่วม
+            Ok(h) => {
+                let file = File { path: String::from("memfd"), handle: Arc::new(h), pos: 0, readable: true, writable: true, append: false };
+                add_fd(Object::File(Arc::new(SpinLock::new(file))), if b & 1 != 0 { 0x80002 } else { 2 }, 0)
+            }
+            Err(e) => errno(e),
+        },
         // xattr (ข้อมูลเสริมติดไฟล์): เรายังไม่เก็บ ตอบแบบระบบไฟล์ที่ไม่มี โปรแกรมจะข้ามไปเอง
         194..=196 => 0,
         188..=193 | 197..=199 => -95, // EOPNOTSUPP
@@ -2355,7 +2487,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         99 => {
             let mut out = [0u8; 112];
             let memory = crate::heap::stats();
-            for (at, v) in [(0, ticks() / TIMER_HZ), (32, memory.size as u64), (40, crate::heap::free_bytes() as u64)] {
+            for (at, v) in [(0, ticks() / TIMER_HZ), (32, memory.size as u64), (40, crate::heap::free_bytes() as u64), (64, crate::swap::usage().1 as u64 * PAGE), (72, crate::swap::free() as u64 * PAGE)] {
                 out[at..at + 8].copy_from_slice(&v.to_le_bytes());
             }
             out[80..82].copy_from_slice(&1u16.to_le_bytes());
@@ -2420,7 +2552,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             tasks::set_clear_tid(if a % 4 == 0 && user_slice(a, 4).is_some() { a } else { 0 });
             tasks::current_id() as i64
         }
-        318 => match user_slice(a, b.min(1 << 20)) {
+        318 => match user_room(a, b.min(1 << 20)) {
             Some(out) => {
                 crate::random::fill(out);
                 out.len() as i64
@@ -2600,7 +2732,7 @@ fn change_owner(path: &str, uid: u64, gid: u64) -> i64 {
 
 fn limit(what: u64) -> Vec<u8> {
     let value = match what {
-        3 => USER_BASE + USER_SIZE - STACK_LIMIT,
+        3 => MOST_STACK,
         7 => MAX_FDS as u64,
         _ => u64::MAX,
     };

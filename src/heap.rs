@@ -145,6 +145,44 @@ pub fn stats() -> Stats {
     Stats { start: START.load(core::sync::atomic::Ordering::Relaxed), size: h.size, used: h.used, peak: h.peak, allocations: h.allocations, free_blocks: h.free_blocks, largest_free: h.largest() }
 }
 
+// ---------- หน้า RAM ของโปรแกรม (vm.rs) ----------
+
+const FRAME: Layout = unsafe { Layout::from_size_align_unchecked(PAGE, PAGE) };
+
+// ขอหนึ่งหน้า (เนื้อยังไม่ล้าง) โดยต้องเหลือให้เคอร์เนลอย่างน้อย reserve ไบต์ ตัวนับผู้ใช้เริ่มที่ 1
+pub fn take_frame(reserve: usize) -> Option<u64> {
+    let mut heap = HEAP.lock();
+    if heap.size - heap.used < reserve {
+        return None;
+    }
+    let frame = unsafe { heap.alloc(FRAME) };
+    if frame.is_null() {
+        return None;
+    }
+    if let Some(refs) = heap.refs(frame as usize) {
+        refs.store(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    Some(frame as u64)
+}
+
+pub fn share_frame(frame: u64) {
+    if let Some(refs) = HEAP.lock().refs(frame as usize) {
+        refs.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn frame_users(frame: u64) -> u32 {
+    HEAP.lock().refs(frame as usize).map_or(1, |r| r.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+// เลิกใช้หน้านี้ คนสุดท้ายเลิก = คืน RAM
+pub fn drop_frame(frame: u64) {
+    let mut heap = HEAP.lock();
+    if heap.refs(frame as usize).is_none_or(|r| r.fetch_sub(1, core::sync::atomic::Ordering::Relaxed) == 1) {
+        unsafe { heap.dealloc(frame as *mut u8, FRAME) };
+    }
+}
+
 // ไบต์ที่ยังว่าง ใช้กันโปรแกรม user กิน heap จนเคอร์เนลไม่เหลือ
 pub fn free_bytes() -> usize {
     let heap = HEAP.lock();

@@ -13,232 +13,24 @@
 //   เสร็จแล้วค่อยคืนรีจิสเตอร์ทั้งหมดแล้ว iretq กลับ ring 3
 // - เหมือน Linux: เคอร์เนลไม่เชื่อ pointer ที่โปรแกรมส่งมา ต้องเช็กว่าอยู่ในช่วงของ user ก่อนแตะ
 
-use crate::ahci::zeroed_box;
 use crate::interrupts::InterruptFrame;
 use crate::gfx::Rect;
 use alloc::format;
 use crate::spin::SpinLock;
 use crate::tasks::{self, Context, Exit};
 use alloc::sync::Arc;
-use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub const USER_BASE: u64 = 0x4000_0000_0000; // ช่องที่ 128 ของ P4
-pub const USER_SIZE: u64 = 0x4000_0000; // โปรแกรมใช้ได้ 1 GiB (เช็ก pointer ด้วยช่วงนี้)
-pub const STACK_PAGES: u64 = 64; // stack ของโปรแกรม 256 KiB อยู่ท้ายช่วง (Lua เรียกฟังก์ชันซ้อนลึก)
+pub use crate::vm::{in_user, USER_BASE};
+use crate::vm::{self, AddressSpace, Fault, Region, Space, EXEC, READ, WRITE};
+
+const OWN_SIZE: u64 = 0x4000_0000; // โปรแกรมของเราเอง (ไม่ใช่ Linux) วางทุกอย่างใน 1 GiB แรก stack อยู่ท้ายช่วง
+const OWN_END: u64 = USER_BASE + OWN_SIZE;
+pub const STACK_PAGES: u64 = 64;
 pub const KERNEL_RESERVE: usize = 24 << 20;
-const MIN_LIMIT: usize = 65536; // โปรแกรมหนึ่งใช้ RAM ได้ 256 MiB (เว็บเบราว์เซอร์กินเยอะ) ถ้าเครื่องมีพอ
-
-// เครื่อง RAM เยอะให้ได้ถึงหนึ่งในสี่ของเครื่อง (RAM 4 GB = โปรแกรมละราว 1 GB เต็มช่วงที่อยู่ของโปรแกรมพอดี)
-fn max_pages() -> usize {
-    (crate::heap::size() / 4 / 4096).max(MIN_LIMIT)
-}
-const STACK_GUARD: u64 = 16 * 4096; // heap (brk) ห้ามโตเข้าใกล้ stack เกินนี้
-
-const PRESENT: u64 = 1 << 0;
-const WRITABLE: u64 = 1 << 1;
-const USER: u64 = 1 << 2;
-const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
-const LINUX_MARK: u64 = 1 << 9; // บิตที่ CPU ไม่สนใจ: ติดที่ช่อง P4 ของโปรแกรม Linux (ดู fill_hole)
-
-#[repr(C, align(4096))]
-struct Page([u8; 4096]);
-
-// ---------- ที่อยู่ (address space) ของโปรแกรม ----------
-
-pub struct AddressSpace {
-    p4: Box<Page>,
-    tables: Vec<Box<Page>>, // P3/P2/P1 ที่สร้างเพิ่ม
-    // ที่อยู่ของโปรแกรม → หน้า RAM จริง  BTreeMap = ตารางเรียงตาม key หาเร็ว (log n) โปรแกรมใหญ่มีเป็นหมื่นหน้า
-    frames: BTreeMap<u64, Box<Page>>,
-}
-
-// หน่วยความจำของโปรแกรมที่ทุก thread ใช้ร่วมกัน (อยู่ใน Arc: thread สุดท้ายถูกล้างเมื่อไร หน่วยความจำคืนเมื่อนั้น)
-// cr3 แยกออกมานอกกุญแจ เพราะ scheduler อ่านใน interrupt (ห้ามรอกุญแจ) และค่านี้ไม่เปลี่ยน
-pub struct Space {
-    pub cr3: u64,
-    pub memory: SpinLock<AddressSpace>, // ขอหน้าเพิ่มทีละ thread
-    pub pages: core::sync::atomic::AtomicUsize, // จำนวนหน้าที่ใช้ (4 KiB) อ่านได้โดยไม่ต้องถือกุญแจ
-}
-
-impl AddressSpace {
-    pub fn new() -> AddressSpace {
-        let mut p4: Box<Page> = zeroed_box();
-        // ก๊อปช่องของเคอร์เนลทั้งหมด (ช่อง 128 ว่างไว้ให้โปรแกรม)
-        let kernel = tasks::kernel_cr3() as *const u64;
-        let entries = p4.0.as_mut_ptr() as *mut u64;
-        for i in 0..512 {
-            if i != (USER_BASE >> 39) as usize {
-                unsafe { *entries.add(i) = *kernel.add(i) };
-            }
-        }
-        AddressSpace { p4, tables: Vec::new(), frames: BTreeMap::new() }
-    }
-
-    pub fn cr3(&self) -> u64 {
-        self.p4.0.as_ptr() as u64
-    }
-
-    // ตารางชั้นถัดไป (ยังไม่มี = สร้าง) ทุกชั้นต้องมีบิต USER ไม่งั้นโปรแกรมแตะหน้าข้างใต้ไม่ได้
-    fn next(&mut self, table: *mut u64, index: usize) -> *mut u64 {
-        unsafe {
-            let entry = table.add(index);
-            if *entry & PRESENT == 0 {
-                let new: Box<Page> = zeroed_box();
-                *entry = new.0.as_ptr() as u64 | PRESENT | WRITABLE | USER;
-                self.tables.push(new);
-            }
-            (*entry & ADDRESS) as *mut u64
-        }
-    }
-
-    // หน้า 4 KiB ของโปรแกรมที่ address (ยังไม่มี = จอง RAM ใหม่แล้ว map ให้) คืน pointer ไปที่ RAM นั้น
-    pub fn page(&mut self, address: u64) -> Option<*mut u8> {
-        let address = address & !0xFFF;
-        if let Some(frame) = self.frames.get_mut(&address) {
-            return Some(frame.0.as_mut_ptr());
-        }
-        // เก็บ heap ไว้ให้เคอร์เนลอย่างน้อย 24 MiB เสมอ (desktop, เน็ต, ไฟล์) โปรแกรมขอเกินกว่านั้น = malloc คืน NULL
-        if self.frames.len() >= MIN_LIMIT && self.frames.len() >= max_pages() || crate::heap::free_bytes() < KERNEL_RESERVE {
-            return None;
-        }
-        let mut frame: Box<Page> = zeroed_box();
-        let physical = frame.0.as_mut_ptr();
-        let p4 = self.p4.0.as_mut_ptr() as *mut u64;
-        let p3 = self.next(p4, ((address >> 39) & 0x1FF) as usize);
-        let p2 = self.next(p3, ((address >> 30) & 0x1FF) as usize);
-        let p1 = self.next(p2, ((address >> 21) & 0x1FF) as usize);
-        let entry = unsafe { p1.add(((address >> 12) & 0x1FF) as usize) };
-        let hole = unsafe { entry.read_volatile() } != 0; // เคยถูก fill_hole อุดไว้
-        unsafe { entry.write_volatile(physical as u64 | PRESENT | WRITABLE | USER) };
-        self.frames.insert(address, frame);
-        if hole {
-            tasks::flush_everywhere(self.cr3());
-        }
-        Some(physical)
-    }
-
-    // สำเนาทั้งหมด (fork): หน้าต่อหน้า None = RAM ไม่พอ
-    pub fn duplicate(&self) -> Option<AddressSpace> {
-        let mut copy = AddressSpace::new();
-        for (&address, frame) in &self.frames {
-            let page = copy.page(address)?;
-            unsafe { core::ptr::copy_nonoverlapping(frame.0.as_ptr(), page, 4096) };
-        }
-        Some(copy)
-    }
-
-    pub fn has(&self, address: u64) -> bool {
-        self.frames.contains_key(&(address & !0xFFF))
-    }
-
-    pub fn page_count(&self) -> usize {
-        self.frames.len()
-    }
-
-    // บอกว่าเป็นโปรแกรม Linux: หน้าของมันหายไประหว่างที่เคอร์เนลใช้อยู่ได้ (มี munmap)
-    pub fn mark_linux(&mut self) {
-        let entry = unsafe { (self.p4.0.as_mut_ptr() as *mut u64).add((USER_BASE >> 39) as usize) };
-        unsafe { *entry |= LINUX_MARK };
-    }
-
-    // ถอดทุกหน้าในช่วงออก (munmap) แล้วคืน RAM
-    // แต่ละคอร์จำตารางหน้าที่เคยอ่านไว้เอง (TLB): ต้องให้ทุกคอร์ที่รัน thread ของโปรแกรมนี้ลืมก่อน
-    // ไม่งั้น thread อื่นยังเขียนลง RAM ที่เราเอาไปให้คนอื่นแล้วได้
-    pub fn unmap(&mut self, start: u64, end: u64) {
-        let pages: Vec<u64> = self.frames.range(start & !0xFFF..end).map(|(&a, _)| a).collect();
-        if pages.is_empty() {
-            return;
-        }
-        let mut gone = Vec::with_capacity(pages.len());
-        for address in pages {
-            let mut table = self.p4.0.as_mut_ptr() as *mut u64;
-            unsafe {
-                for shift in [39, 30, 21] {
-                    table = (*table.add((address >> shift & 0x1FF) as usize) & ADDRESS) as *mut u64;
-                }
-                table.add((address >> 12 & 0x1FF) as usize).write_volatile(0);
-            }
-            gone.extend(self.frames.remove(&address));
-        }
-        tasks::flush_everywhere(self.cr3());
-        drop(gone); // คืน RAM หลังไม่มีใครเห็นหน้าเหล่านี้แล้วเท่านั้น
-    }
-
-    // ก๊อปข้อมูลลงหน่วยความจำของโปรแกรม (ข้ามหน้าได้)
-    pub fn copy_in(&mut self, mut address: u64, mut data: &[u8], mut zeros: usize) -> Option<()> {
-        while !data.is_empty() || zeros > 0 {
-            let page = self.page(address)?;
-            let offset = (address & 0xFFF) as usize;
-            let room = 4096 - offset;
-            if !data.is_empty() {
-                let n = data.len().min(room);
-                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), page.add(offset), n) };
-                data = &data[n..];
-                address += n as u64;
-            } else {
-                let n = zeros.min(room); // หน้าใหม่เป็นศูนย์อยู่แล้ว แค่ต้องมีหน้า
-                zeros -= n;
-                address += n as u64;
-            }
-        }
-        Some(())
-    }
-}
-
-// ช่องในตารางหน้าชั้นล่างสุดของ address ตามที่ CPU เห็นตอนนี้ (อ่านจาก cr3 ตรง ๆ ไม่ใช้กุญแจ: เรียกใน exception ได้)
-// คืน (ช่อง P4, pointer ไปช่องชั้นล่าง) None = ยังไม่มีตาราง
-fn live_entry(address: u64) -> Option<(u64, *mut u64)> {
-    let cr3: u64;
-    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
-    let mut table = (cr3 & ADDRESS) as *mut u64;
-    let mut top = 0;
-    for shift in [39, 30, 21] {
-        let entry = unsafe { table.add((address >> shift & 0x1FF) as usize).read_volatile() };
-        if entry & (PRESENT | USER) != PRESENT | USER {
-            return None;
-        }
-        if shift == 39 {
-            top = entry;
-        }
-        table = (entry & ADDRESS) as *mut u64;
-    }
-    Some((top, unsafe { table.add((address >> 12 & 0x1FF) as usize) }))
-}
-
-// ทุกหน้าในช่วงนี้มีจริงไหม (โปรแกรม Linux ส่ง pointer ผิดต้องได้ EFAULT ไม่ใช่ตาย)
-pub fn mapped(address: u64, length: u64) -> bool {
-    in_user(address, length)
-        && (address & !0xFFF..address + length).step_by(4096).all(|page| {
-            live_entry(page).is_some_and(|(_, entry)| unsafe { entry.read_volatile() } & (PRESENT | USER) == PRESENT | USER)
-        })
-}
-
-// ตารางหน้าที่ใช้อยู่ตอนนี้เป็นของโปรแกรม Linux ไหม (หน้าบนสุดของ stack มีเสมอ)
-pub fn linux_here() -> bool {
-    live_entry(USER_BASE + USER_SIZE - 4096).is_some_and(|(top, _)| top & LINUX_MARK != 0)
-}
-
-// หน้าสำรองที่ไม่มีใครสนใจเนื้อหา
-static mut SINK: Page = Page([0; 4096]);
-
-// เคอร์เนลแตะหน้าของโปรแกรม Linux ที่เพิ่งถูก thread อื่นคืนไป: เอาหน้าสำรองมาอุดให้ทำต่อจนจบ
-// (ตายตรงนี้ไม่ได้ เคอร์เนลอาจถือกุญแจอยู่) ไม่ใส่บิต USER: โปรแกรมเองแตะแล้วยังผิดเหมือนเดิม
-pub fn fill_hole(address: u64) -> bool {
-    if !in_user(address, 1) {
-        return false;
-    }
-    let Some((top, entry)) = live_entry(address) else { return false };
-    if top & LINUX_MARK == 0 {
-        return false;
-    }
-    let sink = &raw const SINK as u64 | PRESENT | WRITABLE;
-    let entry = unsafe { core::sync::atomic::AtomicU64::from_ptr(entry) };
-    // มีค่าอยู่แล้ว = คอร์อื่นเพิ่งใส่ให้ ลองคำสั่งเดิมใหม่ได้เลย
-    !matches!(entry.compare_exchange(0, sink, core::sync::atomic::Ordering::SeqCst, core::sync::atomic::Ordering::SeqCst), Err(v) if v & PRESENT == 0)
-}
+const STACK_GUARD: u64 = 9 << 20; // heap (brk) ห้ามโตเข้าใกล้ stack เกินนี้ (stack โตได้ 8 MiB)
 
 // ---------- โหลด ELF ----------
 
@@ -253,7 +45,7 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 }
 
 // คืน (ที่อยู่ทางเข้า, address space, ต้น heap = ท้ายส่วนสุดท้ายของโปรแกรม) หรือข้อความบอกว่าทำไมโหลดไม่ได้
-fn load(elf: &[u8]) -> Result<(u64, AddressSpace, u64), &'static str> {
+fn load(elf: &[u8]) -> Result<(u64, Arc<Space>, u64), &'static str> {
     if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || u16_at(elf, 0x12) != 0x3E {
         return Err("not a 64-bit x86 ELF program");
     }
@@ -261,9 +53,9 @@ fn load(elf: &[u8]) -> Result<(u64, AddressSpace, u64), &'static str> {
     let phoff = u64_at(elf, 0x20) as usize;
     let phentsize = u16_at(elf, 0x36) as usize;
     let phnum = u16_at(elf, 0x38) as usize;
-    let mut space = AddressSpace::new();
+    let space = Space::new(AddressSpace::new(USER_BASE), false);
     let mut end = USER_BASE;
-    let in_user = |a: u64, n: u64| a >= USER_BASE && a.checked_add(n).map_or(false, |end| end <= USER_BASE + USER_SIZE - STACK_PAGES * 4096);
+    let in_user = |a: u64, n: u64| a >= USER_BASE && a.checked_add(n).map_or(false, |end| end <= OWN_END - STACK_GUARD);
     for i in 0..phnum {
         let ph = phoff + i * phentsize;
         if ph + 56 > elf.len() || u32_at(elf, ph) != 1 {
@@ -276,15 +68,25 @@ fn load(elf: &[u8]) -> Result<(u64, AddressSpace, u64), &'static str> {
         if !in_user(vaddr, mem_size as u64) || file_size > mem_size || offset + file_size > elf.len() {
             return Err("program wants memory outside the user area");
         }
-        space.copy_in(vaddr, &elf[offset..offset + file_size], mem_size - file_size).ok_or("program is too big")?;
+        let flags = u32_at(elf, ph + 4);
+        let allowed = [(1, EXEC), (2, WRITE), (4, READ)].iter().filter(|(bit, _)| flags & bit != 0).fold(0, |a, (_, b)| a | b);
+        space.with(|m| {
+            // สองส่วนอาจอยู่ในหน้าเดียวกัน (ลิงก์แบบแน่น): หน้านั้นได้สิทธิ์ของทั้งคู่
+            for page in (vaddr & !0xFFF..vaddr + mem_size as u64).step_by(4096) {
+                match m.region_at(page).map(|(_, r)| r.allowed) {
+                    Some(before) => { m.protect(page, page + 4096, before | allowed); }
+                    None => m.insert(page, Region::memory(page + 4096, allowed)),
+                }
+            }
+        });
+        space.write(vaddr, &elf[offset..offset + file_size], 0).map_err(|_| "not enough memory")?;
         end = end.max(vaddr + mem_size as u64);
     }
     if !in_user(entry, 1) {
         return Err("bad entry point");
     }
     // stack ท้ายช่วง
-    let stack_bottom = USER_BASE + USER_SIZE - STACK_PAGES * 4096;
-    space.copy_in(stack_bottom, &[], (STACK_PAGES * 4096) as usize).ok_or("out of memory")?;
+    space.with(|m| m.insert(OWN_END - STACK_PAGES * 4096, Region { stack: true, ..Region::memory(OWN_END, READ | WRITE) }));
     Ok((entry, space, (end + 0xFFF) & !0xFFF))
 }
 
@@ -443,6 +245,7 @@ const EMFILE: i64 = 24;
 const EFBIG: i64 = 27;
 const EXDEV: i64 = 18; // โปรแกรมเจอเลขนี้จะก๊อปแล้วลบแทน
 const ELOOP: i64 = 40;
+const ETXTBSY: i64 = 26;
 const EDQUOT: i64 = 122;
 const ENOSPC: i64 = 28;
 const EROFS: i64 = 30;
@@ -466,6 +269,7 @@ pub fn errno(e: crate::fs::FsError) -> i64 {
         TooBig => EFBIG,
         Denied => EACCES,
         CrossDisk => EXDEV,
+        Busy => ETXTBSY,
         Loop => ELOOP,
         Special => EINVAL,
         DiskIo | Damaged | Stopped => EIO,
@@ -531,20 +335,14 @@ pub fn run(elf: Vec<u8>, path: String, cwd: String, args: String, size: (u16, u1
     files.resize_with(3, || None); // fd 0 1 2 ไม่ใช่ไฟล์
     PROCS.lock().push(Proc { pid, cwd, args, heap_start, brk: heap_start, files });
     // ABI ของ x86-64: ตอนเข้าฟังก์ชัน rsp ต้อง = 8 (mod 16) (เหมือนเพิ่งถูก call) ไม่งั้นคำสั่ง SSE แบบ movaps โดน fault
-    enter(space, entry, USER_BASE + USER_SIZE - 16 - 8)
+    enter(space, entry, OWN_END - 16 - 8)
 }
 
 // งานนี้กลายเป็นโปรแกรม ring 3 ตั้งแต่บรรทัดนี้ (ไม่กลับมาอีก)
-fn enter(space: AddressSpace, entry: u64, stack_top: u64) -> ! {
-    let space = share(space);
+fn enter(space: Arc<Space>, entry: u64, stack_top: u64) -> ! {
     let cr3 = space.cr3;
     tasks::become_user(space); // จำ address space ไว้ที่งานนี้ (scheduler สลับ CR3 ให้ทุกครั้งที่สลับงาน)
     jump(cr3, entry, stack_top)
-}
-
-pub fn share(space: AddressSpace) -> Arc<Space> {
-    let (cr3, pages) = (space.cr3(), space.frames.len().into());
-    Arc::new(Space { cr3, memory: SpinLock::new(space), pages })
 }
 
 // เข้า ring 3 ที่ entry ด้วยรีจิสเตอร์สะอาด (คนเรียกต้องไม่ถือของที่ต้องคืนไว้ เพราะไม่กลับมาอีก)
@@ -601,17 +399,70 @@ pub fn trap(frame: &mut InterruptFrame, fx: *mut u8) {
     enter_kernel(frame, fx, syscall_entry);
 }
 
-// page fault เพราะ stack ต้องโต: จดรีจิสเตอร์ไว้ แล้วไปขอหน้าเพิ่มใน grow_entry (false = ไม่ใช่งานของโปรแกรม)
-pub fn trap_stack_growth(frame: &mut InterruptFrame, fx: *mut u8, address: u64) -> bool {
-    frame.error_code = address; // ช่องนี้ไม่มีใครใช้แล้ว ฝากที่อยู่ไปกับรีจิสเตอร์ที่จดไว้
-    enter_kernel(frame, fx, grow_entry)
+// page fault ที่ที่อยู่ของโปรแกรม (vm.rs เป็นคนแก้) คืน false = ไม่ใช่เรื่องของโปรแกรม
+// ห้ามแก้ใน handler: การหา RAM ต้องรอกุญแจและดิสก์ได้ แต่ handler ใช้ stack ร่วมกันทั้งคอร์ เปิด interrupt เมื่อไรถูกเขียนทับทันที
+// จึงส่งต่อให้ทำบน stack ของงานเอง แบบเดียวกับ system call
+pub fn trap_fault(frame: &mut InterruptFrame, fx: *mut u8, address: u64) -> bool {
+    if !in_user(address, 1) {
+        return false;
+    }
+    let error = frame.error_code;
+    if frame.cs & 3 == 3 {
+        // สองช่องนี้ไม่มีใครใช้แล้ว ฝากที่อยู่กับสาเหตุไปกับรีจิสเตอร์ที่จดไว้
+        (frame.error_code, frame.vector) = (address, error);
+        return enter_kernel(frame, fx, user_fault_entry);
+    }
+    // เคอร์เนลเองกำลังอ่าน/เขียนให้โปรแกรมอยู่: จดสถานะไว้บน stack ของงาน (ใต้ที่ใช้อยู่ เว้น 128 ไบต์ที่คอมไพเลอร์ใช้ได้โดยไม่บอก)
+    // แก้เสร็จแล้วกลับมาทำคำสั่งเดิมซ้ำ  interrupt ปิดอยู่ = โค้ดตรงนั้นรอใครไม่ได้ ถือเป็นบั๊กของเคอร์เนล
+    if frame.rflags & 0x200 == 0 || !tasks::current_is_user() {
+        return false;
+    }
+    let size = core::mem::size_of::<KernelFault>() as u64;
+    let at = (frame.rsp - 128 - size) & !63;
+    // SAFETY: stack ของงานนี้ยังเหลือที่ (512 KB) และไม่มีใครใช้ส่วนที่ต่ำกว่า rsp - 128
+    unsafe {
+        let saved = at as *mut KernelFault;
+        (*saved).context.frame = *frame;
+        core::ptr::copy_nonoverlapping(fx, (&raw mut (*saved).context.fx) as *mut u8, 512);
+        (*saved).address = address;
+        (*saved).error = error;
+    }
+    frame.rip = kernel_fault_entry as *const () as u64;
+    frame.rdi = at;
+    frame.rsp = at - 8;
+    true
 }
 
-extern "C" fn grow_entry() -> ! {
-    let context = tasks::user_context();
-    let address = context.frame.error_code;
-    if !crate::linux::grow_stack(address, 1) {
-        tasks::end(Exit::Crashed, Some(alloc::format!("Not enough memory for the stack at {:#x} (rip {:#x})", address, context.frame.rip)));
+#[repr(C, align(64))]
+struct KernelFault {
+    context: Context,
+    address: u64,
+    error: u64,
+}
+
+extern "C" fn kernel_fault_entry(saved: &KernelFault) -> ! {
+    vm::kernel_fault(saved.address, saved.error & 2 != 0);
+    return_to_user(&saved.context) // กลับไปที่เคอร์เนลจุดเดิม (iretq ใช้ cs/rsp ที่จดไว้)
+}
+
+extern "C" fn user_fault_entry() -> ! {
+    let mut context = tasks::user_context();
+    let (address, error) = (context.frame.error_code, context.frame.vector);
+    let Some(space) = tasks::current_space() else { tasks::end(Exit::Crashed, None) };
+    let result = space.resolve(address, error & 2 != 0, error & 16 != 0, false);
+    let linux = space.linux;
+    drop(space);
+    match result {
+        Ok(()) => {}
+        Err(Fault::Stopped) => tasks::end(Exit::Stopped, Some(String::from("stopped"))),
+        Err(Fault::Memory) => tasks::end(Exit::Crashed, Some(String::from("out of memory"))),
+        Err(why) => {
+            // โปรแกรม Linux อาจตั้งฟังก์ชันรับ SIGSEGV ไว้
+            if !linux || !crate::linux::memory_signal(&mut context, address, why == Fault::Bus) {
+                let what = if why == Fault::Bus { "Bus error" } else { "Page fault" };
+                tasks::end(Exit::Crashed, Some(alloc::format!("{} at {:#x} (rip {:#x})", what, address, context.frame.rip)));
+            }
+        }
     }
     if tasks::should_stop() {
         tasks::end(Exit::Stopped, Some(String::from("stopped")));
@@ -646,23 +497,18 @@ extern "C" fn syscall_entry() -> ! {
 }
 
 // ช่วงที่โปรแกรมส่งมาต้องอยู่ในพื้นที่ของ user ทั้งหมด (ไม่งั้นโปรแกรมหลอกให้เคอร์เนลอ่าน/เขียนหน่วยความจำของเคอร์เนลได้)
+// ที่อยู่ในพื้นที่แต่ไม่มีอะไร = ปิดโปรแกรมตรงนี้ ก่อนที่เคอร์เนลจะถือกุญแจใด ๆ
 pub fn user_slice<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
-    if length > 64 << 20 || address < USER_BASE || address.checked_add(length)? > USER_BASE + USER_SIZE {
+    if length > 64 << 20 || !in_user(address, length) {
         return None;
     }
-    // แตะทุกหน้าก่อนหนึ่งครั้ง: หน้าที่ยังไม่ map จะ page fault ตรงนี้ → ปิดโปรแกรมนี้ ระบบไม่เป็นไร
-    // ต้องทำก่อนถือกุญแจใด ๆ ไม่งั้นงานตายทั้งที่ถือกุญแจ (เช่น PROCS) แล้วโปรแกรมอื่นค้างหมด
-    let mut page = address & !0xFFF;
-    while page < address + length {
-        unsafe { (page.max(address) as *const u8).read_volatile() };
-        page += 4096;
+    match vm::fault_in(address, length, false) {
+        Ok(()) => {}
+        Err(Fault::Stopped) => tasks::end(Exit::Stopped, Some(String::from("stopped"))),
+        Err(_) => tasks::end(Exit::Crashed, Some(alloc::format!("Page fault: the program gave the system a bad address ({:#x})", address))),
     }
+    // SAFETY: อยู่ในพื้นที่ของโปรแกรมทั้งช่วง หน้าที่หายไปทีหลังได้กลับมาเองทาง page fault (trap_fault)
     Some(unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length as usize) })
-}
-
-// ช่วงที่อยู่นี้อยู่ในพื้นที่ของโปรแกรมไหม (ไม่ได้เช็กว่ามีหน้าจริง)
-pub fn in_user(address: u64, length: u64) -> bool {
-    address >= USER_BASE && address.checked_add(length).map_or(false, |end| end <= USER_BASE + USER_SIZE)
 }
 
 fn path_of(pid: u32, raw: &[u8]) -> Option<String> {
@@ -973,14 +819,14 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             }
             let ticks = c.checked_mul(crate::pic::TIMER_HZ).map(|t| t.div_ceil(1000));
             let until = ticks.map_or(u64::MAX, |t| (crate::pic::ticks() + 1).saturating_add(t));
-            match tasks::futex_wait(a, b as u32, until) {
+            match tasks::futex_wait(a, (pid, a), b as u32, until) {
                 tasks::FutexWait::Woken => 0,
                 tasks::FutexWait::Changed => -EAGAIN,
                 tasks::FutexWait::TimedOut => -ETIMEDOUT,
                 tasks::FutexWait::Signal | tasks::FutexWait::Stopped => -EINTR,
             }
         }
-        35 => tasks::futex_wake(a, b as usize) as i64,
+        35 => tasks::futex_wake((pid, a), b as usize) as i64,
         36 => {
             if !in_user(a, 8) {
                 return -EINVAL; // ค่าที่ CPU ไม่ยอมรับจะทำให้ wrmsr เกิด exception ในเคอร์เนล
@@ -1261,30 +1107,15 @@ fn http_answer(method: &str, url: &str, headers: &str, body: Option<&[u8]>, foll
 }
 
 // brk: ย้ายท้าย heap ไปที่ address (0 = แค่ถาม) คืนท้าย heap ใหม่ ทำไม่ได้ = คืนค่าเดิม (แบบ Linux)
-// หน้าใหม่ map ให้ทันที (ยังไม่มี "จองตอนแตะ" แบบ demand paging)
+// แค่จดช่วงไว้ ได้ RAM ตอนแตะ
 fn brk(pid: u32, address: u64) -> i64 {
     let Some((start, old)) = with_proc(pid, |p| (p.heap_start, p.brk)) else { return -ENOMEM };
-    let stack_bottom = USER_BASE + USER_SIZE - STACK_PAGES * 4096;
-    if address < start || address > stack_bottom - STACK_GUARD {
+    if address < start || address > OWN_END - STACK_GUARD {
         return old as i64;
     }
-    if address > old {
-        let Some(space) = tasks::current_space() else { return old as i64 };
-        let mut memory = space.memory.lock();
-        let mut page = (old + 0xFFF) & !0xFFF;
-        let mut ok = true;
-        while page < address {
-            if memory.page(page).is_none() {
-                ok = false; // เกินโควตา RAM ของโปรแกรม
-                break;
-            }
-            page += 4096;
-        }
-        space.pages.store(memory.frames.len(), core::sync::atomic::Ordering::Relaxed);
-        drop(memory);
-        if !ok {
-            return old as i64;
-        }
+    let (from, to) = ((old + 0xFFF) & !0xFFF, (address + 0xFFF) & !0xFFF);
+    if let Some(space) = tasks::current_space() {
+        space.with(|m| if to > from { m.insert(from, Region::memory(to, READ | WRITE)) } else { m.unmap(to, from) });
     }
     with_proc(pid, |p| p.brk = address);
     address as i64

@@ -2742,6 +2742,9 @@ impl Desktop {
                 self.start_session(user);
             }
         }
+        if let Some(text) = crate::vm::NOTICE.lock().take() {
+            self.show_toast(text);
+        }
         if let Some(text) = crate::power::message() {
             if self.toast.as_ref().is_none_or(|(shown, _)| shown != text) {
                 self.show_toast(String::from(text));

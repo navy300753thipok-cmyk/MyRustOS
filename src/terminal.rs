@@ -109,6 +109,7 @@ Background jobs (run while you keep working):
   chmod MODE FILE, chown USER[:GROUP] FILE   who may use a file (ls -l shows it)
   ps, kill PID, top  list tasks / stop one / open Task Manager
 Disks: df, mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
+  swapon, swapoff   the part of memory that is on the disk (/swapfile)
   growdisk (use the free space after the end), cryptdisk (is the disk encrypted?)
   quota, repquota, setquota NAME SIZE [FILES]   how much disk a user may use
 Sound: play FILE.wav/.flac, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
@@ -125,7 +126,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "ln", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount", "growdisk", "cryptdisk", "quota", "setquota", "repquota",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf",
 ];
@@ -1753,6 +1754,7 @@ impl Terminal {
             "wget" => self.error("usage: wget URL [FILE]   (e.g. wget example.com, wget https://example.com)"),
             "nslookup" => self.error("usage: nslookup NAME   (e.g. nslookup example.com)"),
             "mount" => self.mount(args),
+            "swapon" | "swapoff" => self.swap(command),
             "growdisk" | "cryptdisk" | "quota" | "setquota" | "repquota" => self.disk_command(command, args),
             "df" => match crate::storage::info() {
                 // df = disk free: ใช้ดิสก์ไปเท่าไร
@@ -2242,6 +2244,10 @@ impl Terminal {
             let fs = FS.lock();
             (fs.count(), fs.total_bytes(), fs.cached_bytes())
         };
+        let (used, total) = crate::swap::usage();
+        if total > 0 {
+            let _ = writeln!(self, "swap     {:>10}  used of {}", Size(used * 4096), Size(total * 4096));
+        }
         let _ = writeln!(self, "files    {:>10}  in {} files, {} of it in memory now", Size(bytes), count, Size(cached));
     }
 
@@ -2292,6 +2298,22 @@ impl Terminal {
             }
             _ => self.error("usage: mount | mount -w NAME | mount -r NAME"),
         }
+    }
+
+    // swapon = เริ่มใช้ /swapfile, swapoff = เลิกใช้ (ลบไฟล์ได้หลังจากนั้น)
+    fn swap(&mut self, command: &str) {
+        if !tasks::cred().is_root() {
+            return self.error(&alloc::format!("{}: only root can do that (use sudo)", command));
+        }
+        let on = command == "swapon";
+        self.start_job(command, move || String::from(match (on, crate::swap::usage().1 > 0) {
+            (true, true) => "swap is on already",
+            (true, false) if crate::fs::start_swap() => "swap is on",
+            (true, false) => "no swap: it needs a disk of ours with room for it",
+            (false, false) => "swap is off already",
+            (false, true) if crate::swap::stop() => "swap is off (/swapfile can be deleted now)",
+            (false, true) => "not enough memory to take everything back",
+        }));
     }
 
     // growdisk, cryptdisk, quota, repquota, setquota NAME SIZE [FILES]

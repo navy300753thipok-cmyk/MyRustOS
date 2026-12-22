@@ -128,6 +128,7 @@ extern "C" fn ap_entry(cpu: usize) -> ! {
     gdt::load_cpu(cpu);
     interrupts::load();
     crate::paging::setup_pat(); // ต้องเหมือนคอร์แรก
+    crate::vm::init_cpu();
     apic::enable(false);
     tasks::join(cpu); // กลายเป็นงาน idle ของคอร์นี้
     ALIVE.store(cpu as u32, Ordering::Release);
