@@ -2304,7 +2304,7 @@ impl Terminal {
                 let _ = writeln!(self, "the disk can use {} more", Size(storage::spare() as usize));
                 self.error("growdisk: only root can do that (use sudo)");
             }
-            ("growdisk", _) => self.start_job("growdisk", || storage::grow().map_or_else(|e| alloc::format!("growdisk: {}", e), |n| alloc::format!("the disk now has {}", Size(n as usize)))),
+            ("growdisk", _) => self.start_job("growdisk", || storage::grow().map_or_else(|e| String::from(e), |n| alloc::format!("the disk now has {}", Size(n as usize)))),
             ("cryptdisk", _) => {
                 let text = match storage::info().map(|d| d.encrypted) {
                     None => String::from("no disk"),
