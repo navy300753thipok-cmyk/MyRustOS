@@ -783,7 +783,7 @@ impl Desktop {
             }
         };
         let cwd = self.home.clone();
-        match crate::tasks::spawn(look.id, true, move || crate::process::run(elf, String::from(look.id), cwd, String::from(look.id))) {
+        match crate::tasks::spawn(look.id, true, move || crate::process::run(elf, String::from(look.id), cwd, String::from(look.id), (22, 72))) {
             Some(pid) => self.launched.push((pid, index)),
             None => self.show_toast(String::from("Too many tasks running")),
         }
@@ -2283,6 +2283,7 @@ impl Desktop {
         }
         self.mark(changed);
         crate::tasks::reap();
+        crate::linux::ring_alarms();
 
         // ไฟล์เปลี่ยน (สร้าง/ลบ/เปลี่ยนชื่อ จาก terminal, editor, wget ...) = จัดไอคอนบน desktop ใหม่
         if self.login.is_none() && FS.lock().version() != self.fs_version {

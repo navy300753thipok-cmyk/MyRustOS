@@ -36,6 +36,7 @@ const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
 const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
+const LINUX_MARK: u64 = 1 << 9; // บิตที่ CPU ไม่สนใจ: ติดที่ช่อง P4 ของโปรแกรม Linux (ดู fill_hole)
 
 #[repr(C, align(4096))]
 struct Page([u8; 4096]);
@@ -104,8 +105,13 @@ impl AddressSpace {
         let p3 = self.next(p4, ((address >> 39) & 0x1FF) as usize);
         let p2 = self.next(p3, ((address >> 30) & 0x1FF) as usize);
         let p1 = self.next(p2, ((address >> 21) & 0x1FF) as usize);
-        unsafe { *p1.add(((address >> 12) & 0x1FF) as usize) = physical as u64 | PRESENT | WRITABLE | USER };
+        let entry = unsafe { p1.add(((address >> 12) & 0x1FF) as usize) };
+        let hole = unsafe { entry.read_volatile() } != 0; // เคยถูก fill_hole อุดไว้
+        unsafe { entry.write_volatile(physical as u64 | PRESENT | WRITABLE | USER) };
         self.frames.insert(address, frame);
+        if hole {
+            tasks::flush_everywhere(self.cr3());
+        }
         Some(physical)
     }
 
@@ -127,20 +133,33 @@ impl AddressSpace {
         self.frames.len()
     }
 
-    // ถอดหน้าออก (munmap) แล้วคืน RAM เรียกได้เฉพาะโปรแกรมที่มี thread เดียว:
-    // ล้างความจำตารางหน้า (TLB) แค่คอร์นี้ คอร์อื่นที่กำลังรัน thread ของโปรแกรมเดียวกันจะยังจำของเก่า
-    pub fn unmap(&mut self, address: u64) {
-        let address = address & !0xFFF;
-        let Some(frame) = self.frames.remove(&address) else { return };
-        let mut table = self.p4.0.as_mut_ptr() as *mut u64;
-        unsafe {
-            for shift in [39, 30, 21] {
-                table = (*table.add((address >> shift & 0x1FF) as usize) & ADDRESS) as *mut u64;
-            }
-            table.add((address >> 12 & 0x1FF) as usize).write_volatile(0);
-            core::arch::asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
+    // บอกว่าเป็นโปรแกรม Linux: หน้าของมันหายไประหว่างที่เคอร์เนลใช้อยู่ได้ (มี munmap)
+    pub fn mark_linux(&mut self) {
+        let entry = unsafe { (self.p4.0.as_mut_ptr() as *mut u64).add((USER_BASE >> 39) as usize) };
+        unsafe { *entry |= LINUX_MARK };
+    }
+
+    // ถอดทุกหน้าในช่วงออก (munmap) แล้วคืน RAM
+    // แต่ละคอร์จำตารางหน้าที่เคยอ่านไว้เอง (TLB): ต้องให้ทุกคอร์ที่รัน thread ของโปรแกรมนี้ลืมก่อน
+    // ไม่งั้น thread อื่นยังเขียนลง RAM ที่เราเอาไปให้คนอื่นแล้วได้
+    pub fn unmap(&mut self, start: u64, end: u64) {
+        let pages: Vec<u64> = self.frames.range(start & !0xFFF..end).map(|(&a, _)| a).collect();
+        if pages.is_empty() {
+            return;
         }
-        drop(frame); // คืน RAM หลังไม่มีใครเห็นหน้านี้แล้วเท่านั้น
+        let mut gone = Vec::with_capacity(pages.len());
+        for address in pages {
+            let mut table = self.p4.0.as_mut_ptr() as *mut u64;
+            unsafe {
+                for shift in [39, 30, 21] {
+                    table = (*table.add((address >> shift & 0x1FF) as usize) & ADDRESS) as *mut u64;
+                }
+                table.add((address >> 12 & 0x1FF) as usize).write_volatile(0);
+            }
+            gone.extend(self.frames.remove(&address));
+        }
+        tasks::flush_everywhere(self.cr3());
+        drop(gone); // คืน RAM หลังไม่มีใครเห็นหน้าเหล่านี้แล้วเท่านั้น
     }
 
     // ก๊อปข้อมูลลงหน่วยความจำของโปรแกรม (ข้ามหน้าได้)
@@ -162,6 +181,53 @@ impl AddressSpace {
         }
         Some(())
     }
+}
+
+// ช่องในตารางหน้าชั้นล่างสุดของ address ตามที่ CPU เห็นตอนนี้ (อ่านจาก cr3 ตรง ๆ ไม่ใช้กุญแจ: เรียกใน exception ได้)
+// คืน (ช่อง P4, pointer ไปช่องชั้นล่าง) None = ยังไม่มีตาราง
+fn live_entry(address: u64) -> Option<(u64, *mut u64)> {
+    let cr3: u64;
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    let mut table = (cr3 & ADDRESS) as *mut u64;
+    let mut top = 0;
+    for shift in [39, 30, 21] {
+        let entry = unsafe { table.add((address >> shift & 0x1FF) as usize).read_volatile() };
+        if entry & (PRESENT | USER) != PRESENT | USER {
+            return None;
+        }
+        if shift == 39 {
+            top = entry;
+        }
+        table = (entry & ADDRESS) as *mut u64;
+    }
+    Some((top, unsafe { table.add((address >> 12 & 0x1FF) as usize) }))
+}
+
+// ทุกหน้าในช่วงนี้มีจริงไหม (โปรแกรม Linux ส่ง pointer ผิดต้องได้ EFAULT ไม่ใช่ตาย)
+pub fn mapped(address: u64, length: u64) -> bool {
+    in_user(address, length)
+        && (address & !0xFFF..address + length).step_by(4096).all(|page| {
+            live_entry(page).is_some_and(|(_, entry)| unsafe { entry.read_volatile() } & (PRESENT | USER) == PRESENT | USER)
+        })
+}
+
+// หน้าสำรองที่ไม่มีใครสนใจเนื้อหา
+static mut SINK: Page = Page([0; 4096]);
+
+// เคอร์เนลแตะหน้าของโปรแกรม Linux ที่เพิ่งถูก thread อื่นคืนไป: เอาหน้าสำรองมาอุดให้ทำต่อจนจบ
+// (ตายตรงนี้ไม่ได้ เคอร์เนลอาจถือกุญแจอยู่) ไม่ใส่บิต USER: โปรแกรมเองแตะแล้วยังผิดเหมือนเดิม
+pub fn fill_hole(address: u64) -> bool {
+    if !in_user(address, 1) {
+        return false;
+    }
+    let Some((top, entry)) = live_entry(address) else { return false };
+    if top & LINUX_MARK == 0 {
+        return false;
+    }
+    let sink = &raw const SINK as u64 | PRESENT | WRITABLE;
+    let entry = unsafe { core::sync::atomic::AtomicU64::from_ptr(entry) };
+    // มีค่าอยู่แล้ว = คอร์อื่นเพิ่งใส่ให้ ลองคำสั่งเดิมใหม่ได้เลย
+    !matches!(entry.compare_exchange(0, sink, core::sync::atomic::Ordering::SeqCst, core::sync::atomic::Ordering::SeqCst), Err(v) if v & PRESENT == 0)
 }
 
 // ---------- โหลด ELF ----------
@@ -237,8 +303,12 @@ pub fn is_vt(pid: u32) -> bool {
 
 // terminal บอกขนาดตัวเอง (โปรแกรมถามได้ จะได้ตัดบรรทัดถูก)
 pub fn set_size(pid: u32, rows: u16, columns: u16) {
-    if let Some(p) = PIPES.lock().iter_mut().find(|p| p.pid == pid) {
-        p.size = (rows, columns);
+    let changed = match PIPES.lock().iter_mut().find(|p| p.pid == pid) {
+        Some(p) => core::mem::replace(&mut p.size, (rows, columns)) != (rows, columns),
+        None => false,
+    };
+    if changed {
+        crate::linux::window_resized(pid);
     }
 }
 
@@ -423,10 +493,11 @@ fn flush_all(pid: u32) {
 // ---------- เริ่มโปรแกรม ----------
 
 // งาน (task) ของโปรแกรมเรียกฟังก์ชันนี้: โหลด ELF แล้วกระโดดเข้า ring 3 (ไม่กลับมาอีก ยกเว้นโหลดไม่สำเร็จ)
+// size = ขนาดหน้าต่าง terminal (แถว, ช่อง) ต้องถูกตั้งแต่คำสั่งแรก: vi จองที่เก็บภาพจากค่านี้
 // path = ไฟล์ที่โหลดมา (โปรแกรม Linux ถามได้ว่าตัวเองอยู่ไหน) args = บรรทัดคำสั่งที่พิมพ์ ซึ่งอาจเรียกคนละชื่อกับไฟล์
-pub fn run(elf: Vec<u8>, path: String, cwd: String, args: String) -> String {
+pub fn run(elf: Vec<u8>, path: String, cwd: String, args: String, size: (u16, u16)) -> String {
     let pid = tasks::current_id();
-    PIPES.lock().push(Pipe { pid, output: String::new(), input: VecDeque::new(), ready: VecDeque::new(), size: (22, 72), typing: Vec::new(), vt: false, partial: Vec::new() });
+    PIPES.lock().push(Pipe { pid, output: String::new(), input: VecDeque::new(), ready: VecDeque::new(), size, typing: Vec::new(), vt: false, partial: Vec::new() });
     if crate::linux::is_linux(&elf) {
         return match crate::linux::prepare(&elf, &path, &cwd, &args) {
             Ok((space, entry, rsp)) => {
@@ -878,7 +949,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
                 tasks::FutexWait::Woken => 0,
                 tasks::FutexWait::Changed => -EAGAIN,
                 tasks::FutexWait::TimedOut => -ETIMEDOUT,
-                tasks::FutexWait::Stopped => -EINTR,
+                tasks::FutexWait::Signal | tasks::FutexWait::Stopped => -EINTR,
             }
         }
         35 => tasks::futex_wake(a, b as usize) as i64,

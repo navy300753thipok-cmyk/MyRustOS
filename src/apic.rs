@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 pub const TIMER_VECTOR: u64 = 49;
 pub const KICK_VECTOR: u64 = 50; // "มีงานใหม่ ตื่นมาเลือกงาน"
 pub const HALT_VECTOR: u64 = 51; // "ระบบ panic หยุดเดี๋ยวนี้"
+pub const FLUSH_VECTOR: u64 = 52; // "ตารางหน้าเปลี่ยน ลืมที่จำไว้" (tasks::flush_everywhere)
 pub const SPURIOUS_VECTOR: u64 = 63; // สัญญาณหลอก (CPU บางรุ่นบังคับให้ 4 บิตล่างเป็น 1)
 
 const ID: u32 = 0x20;
@@ -169,6 +170,10 @@ fn without_interrupts(f: impl FnOnce()) {
 
 pub fn kick(target: u32) {
     without_interrupts(|| command(target, 1 << 14 | KICK_VECTOR as u32));
+}
+
+pub fn send_flush(target: u32) {
+    without_interrupts(|| command(target, 1 << 14 | FLUSH_VECTOR as u32));
 }
 
 // INIT = รีเซ็ตคอร์ปลายทางให้รอคำสั่งเริ่ม

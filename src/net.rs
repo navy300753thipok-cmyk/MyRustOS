@@ -20,6 +20,7 @@
 use crate::nic::Nic;
 use crate::spin::SpinLock;
 use crate::tasks;
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -34,6 +35,12 @@ pub struct Ip(pub [u8; 4]);
 impl Ip {
     pub const ZERO: Ip = Ip([0, 0, 0, 0]);
     pub const BROADCAST: Ip = Ip([255, 255, 255, 255]);
+    pub const LOCAL: Ip = Ip([127, 0, 0, 1]);
+
+    // 127.x.x.x = "เครื่องนี้เอง" (loopback) ข้อมูลไม่ออกไปที่สาย
+    pub fn is_local(self) -> bool {
+        self.0[0] == 127
+    }
 
     // แปลงข้อความ "1.2.3.4" เป็น Ip (ไม่ใช่รูปแบบนี้ → None)
     pub fn parse(text: &str) -> Option<Ip> {
@@ -125,6 +132,7 @@ fn seq_le(a: u32, b: u32) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TcpState {
     SynSent,     // ส่ง SYN ไปแล้ว รอตอบ
+    SynReceived, // มีคนขอเชื่อมต่อเข้ามา เราตอบ SYN+ACK แล้ว รอเขายืนยัน
     Established, // เชื่อมต่อแล้ว ส่ง/รับข้อมูลได้
     Closed,      // จบแล้ว (ฝั่งโน้นปิดครบ หรือ reset หรือหมดเวลา)
 }
@@ -162,6 +170,54 @@ struct Tcp {
     retransmit_at: u64,
     retries: u32,
     closed_at: u64,
+    listener: u32, // มาจากช่องฟังไหน และยังไม่มีโปรแกรมมารับ (0 = มีเจ้าของแล้ว)
+}
+
+impl Tcp {
+    fn new(id: u32, local_port: u16, remote_ip: Ip, remote_port: u16, state: TcpState) -> Tcp {
+        let iss = crate::random::u32(); // เลขลำดับเริ่มต้นแบบสุ่ม (กันคนอื่นเดาแล้วแทรกข้อมูล)
+        Tcp {
+            id,
+            local_port,
+            remote_ip,
+            remote_port,
+            state,
+            error: None,
+            snd_una: iss,
+            snd_nxt: iss.wrapping_add(1),
+            tx: Vec::new(),
+            peer_window: 0,
+            peer_mss: 536,
+            rcv_nxt: 0,
+            rx: Vec::new(),
+            advertised: RX_WINDOW,
+            want_fin: false,
+            fin_sent: false,
+            fin_acked: false,
+            fin_received: false,
+            app_closed: false,
+            retransmit_at: now() + retransmit_delay(0),
+            retries: 0,
+            closed_at: 0,
+            listener: 0,
+        }
+    }
+}
+
+// พอร์ตที่มีโปรแกรมรอรับสาย (server) สายที่ต่อติดแล้วรออยู่ใน sockets โดยมี listener = id นี้
+struct Listening {
+    id: u32,
+    port: u16,
+    local_only: bool, // ฟังที่ 127.0.0.1 = รับเฉพาะโปรแกรมในเครื่องนี้
+    backlog: usize,   // สายที่ค้างรอได้
+}
+
+// พอร์ต UDP ที่โปรแกรมเปิดไว้
+struct UdpPort {
+    id: u32,
+    port: u16,
+    local_only: bool,
+    inbox: VecDeque<(Ip, u16, Vec<u8>)>,
 }
 
 // ---------- ตัว stack ----------
@@ -182,6 +238,10 @@ pub struct Stack {
     udp_inbox: Vec<UdpPacket>,
     pings: Vec<(u16, u16)>, // ping ที่ได้คำตอบแล้ว (id, ลำดับ)
     sockets: Vec<Tcp>,
+    listening: Vec<Listening>,
+    udp_ports: Vec<UdpPort>,
+    loopback: VecDeque<Vec<u8>>,       // ก้อน IP ที่ส่งหาตัวเอง รอวนกลับเข้าทางรับ
+    unrouted: Vec<(u64, Ip, Vec<u8>)>, // ก้อน UDP ที่รอรู้ MAC ก่อน (หมดอายุเมื่อไร, ถึงใคร, เนื้อหา)
     next_socket: u32,
     next_port: u16,
     ip_id: u16,
@@ -340,11 +400,17 @@ impl Stack {
 
     // ห่อหัว IPv4 แล้วส่ง คืน false ถ้ายังไม่รู้ MAC ของทางผ่าน (ส่งคำถาม ARP ไปแล้ว ให้ลองใหม่ทีหลัง)
     fn send_ip(&mut self, dst: Ip, protocol: u8, payload: &[u8]) -> bool {
+        let to_self = self.is_self(dst);
         let hop = self.next_hop(dst);
-        let Some(mac) = self.lookup_mac(hop) else {
-            self.send_arp_request(hop);
-            return false;
+        let mac = match self.lookup_mac(hop) {
+            Some(mac) => mac,
+            None if to_self => self.mac,
+            None => {
+                self.send_arp_request(hop);
+                return false;
+            }
         };
+        let src = self.source_for(dst);
         let total = 20 + payload.len();
         let mut packet = Vec::with_capacity(total);
         packet.push(0x45); // เวอร์ชัน 4, หัวยาว 5 x 4 = 20 ไบต์
@@ -356,13 +422,29 @@ impl Stack {
         packet.push(64); // TTL: ผ่านเราเตอร์ได้ 64 ตัวก่อนถูกทิ้ง (กันวนไม่รู้จบ)
         packet.push(protocol);
         packet.extend_from_slice(&[0, 0]); // ช่อง checksum ใส่ทีหลัง
-        packet.extend_from_slice(&self.ip.0);
+        packet.extend_from_slice(&src.0);
         packet.extend_from_slice(&dst.0);
         let sum = checksum(&[&packet[..20]]);
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
         packet.extend_from_slice(payload);
-        self.send_frame(mac, ETHERTYPE_IPV4, &packet);
+        if to_self {
+            if self.loopback.len() >= 512 {
+                return false; // เต็ม: เหมือนก้อนหายกลางทาง TCP ส่งใหม่เอง
+            }
+            self.loopback.push_back(packet);
+        } else {
+            self.send_frame(mac, ETHERTYPE_IPV4, &packet);
+        }
         true
+    }
+
+    fn is_self(&self, ip: Ip) -> bool {
+        ip.is_local() || (ip == self.ip && ip != Ip::ZERO)
+    }
+
+    // ส่งหา dst เราใช้ชื่อ (IP) อะไร
+    fn source_for(&self, dst: Ip) -> Ip {
+        if dst.is_local() { dst } else { self.ip }
     }
 
     fn send_udp(&mut self, src_port: u16, dst: Ip, dst_port: u16, data: &[u8]) -> bool {
@@ -388,8 +470,38 @@ impl Stack {
 
     fn ephemeral_port(&mut self) -> u16 {
         // พอร์ตชั่วคราวฝั่งเรา 49152-65535 (ช่วงที่มาตรฐานกันไว้ให้)
-        self.next_port = if self.next_port >= 65535 { 49152 } else { self.next_port + 1 };
-        self.next_port
+        loop {
+            self.next_port = if self.next_port >= 65535 { 49152 } else { self.next_port + 1 };
+            let port = self.next_port;
+            if !self.sockets.iter().any(|s| s.local_port == port) && !self.listening.iter().any(|l| l.port == port) && !self.udp_ports.iter().any(|u| u.port == port) {
+                return port;
+            }
+        }
+    }
+
+    fn new_id(&mut self) -> u32 {
+        self.next_socket += 1;
+        self.next_socket - 1
+    }
+
+    // ปฏิเสธก้อน TCP ที่ไม่มีใครรับ: ฝั่งโน้นรู้ทันทีว่า "connection refused" ไม่ต้องรอจนหมดเวลา
+    fn send_reset(&mut self, dst: Ip, tcp: &[u8], length: usize) {
+        let flags = tcp[13];
+        let (seq, ack, kind) = if flags & FLAG_ACK != 0 {
+            (be32(tcp, 8), 0, FLAG_RST)
+        } else {
+            (0, be32(tcp, 4).wrapping_add(length as u32 + (flags & FLAG_SYN != 0) as u32), FLAG_RST | FLAG_ACK)
+        };
+        let mut reply = [0u8; 20];
+        reply[0..2].copy_from_slice(&tcp[2..4]); // สลับพอร์ตต้นทาง/ปลายทาง
+        reply[2..4].copy_from_slice(&tcp[0..2]);
+        reply[4..8].copy_from_slice(&seq.to_be_bytes());
+        reply[8..12].copy_from_slice(&ack.to_be_bytes());
+        reply[12] = 5 << 4;
+        reply[13] = kind;
+        let sum = checksum(&[&pseudo_header(self.source_for(dst), dst, PROTO_TCP, 20), &reply]);
+        reply[16..18].copy_from_slice(&sum.to_be_bytes());
+        self.send_ip(dst, PROTO_TCP, &reply);
     }
 
     // สร้างก้อน TCP: หัว 20 ไบต์ (+ ตัวเลือก MSS ตอน SYN) + ข้อมูล แล้วส่ง
@@ -411,7 +523,7 @@ impl Stack {
         tcp.extend_from_slice(options);
         tcp.extend_from_slice(data);
         // checksum ของ TCP คิดรวม "หัวเทียม" (IP ต้นทาง/ปลายทาง, โปรโตคอล, ความยาว) ด้วย
-        let pseudo = pseudo_header(self.ip, s.remote_ip, PROTO_TCP, tcp.len());
+        let pseudo = pseudo_header(self.source_for(s.remote_ip), s.remote_ip, PROTO_TCP, tcp.len());
         let sum = checksum(&[&pseudo, &tcp]);
         tcp[16..18].copy_from_slice(&sum.to_be_bytes());
         let remote = s.remote_ip;
@@ -435,7 +547,7 @@ impl Stack {
         let payload = &frame[14..];
         match be16(frame, 12) {
             ETHERTYPE_ARP => self.handle_arp(payload),
-            ETHERTYPE_IPV4 => self.handle_ipv4(payload),
+            ETHERTYPE_IPV4 => self.handle_ipv4(payload, false),
             _ => {} // อย่างอื่น (เช่น IPv6) ไม่สนใจ
         }
     }
@@ -454,6 +566,16 @@ impl Stack {
             entry.1 = sender_mac;
         } else if sender_ip != Ip::ZERO {
             self.arp.push((sender_ip, sender_mac));
+            // ก้อนที่รอรู้ทางอยู่: ส่งได้แล้ว
+            for (until, dst, udp) in core::mem::take(&mut self.unrouted) {
+                if self.lookup_mac(self.next_hop(dst)).is_some() {
+                    self.send_ip(dst, PROTO_UDP, &udp);
+                } else {
+                    self.unrouted.push((until, dst, udp));
+                }
+            }
+            let t = now();
+            self.sockets.iter_mut().filter(|s| s.state == TcpState::SynSent && s.retries == 0).for_each(|s| s.retransmit_at = t);
         }
         // มีคนถามหา IP ของเรา → ตอบ
         if op == 1 && target_ip == self.ip && self.ip != Ip::ZERO {
@@ -468,7 +590,8 @@ impl Stack {
         }
     }
 
-    fn handle_ipv4(&mut self, packet: &[u8]) {
+    // local = ก้อนที่เราส่งหาตัวเอง ไม่ได้มาจากสาย
+    fn handle_ipv4(&mut self, packet: &[u8], local: bool) {
         if packet.len() < 20 || packet[0] >> 4 != 4 {
             return;
         }
@@ -478,14 +601,19 @@ impl Stack {
             return;
         }
         let dst = Ip([packet[16], packet[17], packet[18], packet[19]]);
-        if dst != self.ip && dst != Ip::BROADCAST && self.ip != Ip::ZERO {
-            return; // ไม่ใช่ของเรา
-        }
         let src = Ip([packet[12], packet[13], packet[14], packet[15]]);
+        if !local {
+            if dst != self.ip && dst != Ip::BROADCAST && self.ip != Ip::ZERO {
+                return; // ไม่ใช่ของเรา
+            }
+            if dst.is_local() || src.is_local() {
+                return; // คนข้างนอกแอบอ้างว่าเป็นเครื่องเราเอง
+            }
+        }
         let body = &packet[header_len..total];
         match packet[9] {
             PROTO_ICMP => self.handle_icmp(src, body),
-            PROTO_UDP => self.handle_udp(body),
+            PROTO_UDP => self.handle_udp(src, dst, body),
             PROTO_TCP => self.handle_tcp(src, body),
             _ => {}
         }
@@ -516,11 +644,18 @@ impl Stack {
         }
     }
 
-    fn handle_udp(&mut self, udp: &[u8]) {
+    fn handle_udp(&mut self, src: Ip, dst: Ip, udp: &[u8]) {
         if udp.len() < 8 {
             return;
         }
         let length = (be16(udp, 4) as usize).clamp(8, udp.len());
+        let port = be16(udp, 2);
+        if let Some(open) = self.udp_ports.iter_mut().find(|u| u.port == port) {
+            if (dst.is_local() || !open.local_only) && open.inbox.len() < 64 {
+                open.inbox.push_back((src, be16(udp, 0), Vec::from(&udp[8..length])));
+            }
+            return;
+        }
         if self.udp_inbox.len() >= 32 {
             self.udp_inbox.remove(0); // ไม่มีใครมารับนานแล้ว ทิ้งของเก่า
         }
@@ -547,15 +682,31 @@ impl Stack {
         let Some(index) = self
             .sockets
             .iter()
-            .position(|s| s.remote_ip == src && s.remote_port == src_port && s.local_port == dst_port)
+            .position(|s| s.state != TcpState::Closed && s.remote_ip == src && s.remote_port == src_port && s.local_port == dst_port)
         else {
-            return; // ไม่มีใครรอ (ของเก่าค้าง) ทิ้งไป
+            if flags & (FLAG_SYN | FLAG_ACK | FLAG_RST) == FLAG_SYN {
+                if let Some((id, backlog)) = self.listening.iter().find(|l| l.port == dst_port && (!l.local_only || src.is_local())).map(|l| (l.id, l.backlog)) {
+                    // มีคนโทรเข้า: ขั้นที่ 2 ของ three-way handshake (คิวเต็ม = เงียบไว้ ฝั่งโน้นจะลองใหม่เอง)
+                    if self.sockets.iter().filter(|s| s.listener == id && s.state != TcpState::Closed).count() < backlog {
+                        let mut s = Tcp::new(self.new_id(), dst_port, src, src_port, TcpState::SynReceived);
+                        s.listener = id;
+                        s.rcv_nxt = seq.wrapping_add(1);
+                        s.peer_window = window;
+                        s.peer_mss = parse_mss(&tcp[20..header_len]).unwrap_or(536).clamp(64, MSS);
+                        let iss = s.snd_una;
+                        self.sockets.push(s);
+                        self.send_segment(self.sockets.len() - 1, FLAG_SYN | FLAG_ACK, iss, &[]);
+                    }
+                    return;
+                }
+            }
+            if flags & FLAG_RST == 0 && (flags & FLAG_SYN != 0 || !data.is_empty()) {
+                self.send_reset(src, tcp, data.len());
+            }
+            return;
         };
         let t = now();
         let s = &mut self.sockets[index];
-        if s.state == TcpState::Closed {
-            return;
-        }
 
         if flags & FLAG_RST != 0 {
             if s.error.is_none() {
@@ -567,7 +718,22 @@ impl Stack {
             }
             s.state = TcpState::Closed;
             s.closed_at = t;
+            s.app_closed |= s.listener != 0; // ยังไม่มีใครรับสาย: ลบทิ้งได้เลย
             return;
+        }
+
+        if s.state == TcpState::SynReceived {
+            if flags & FLAG_SYN != 0 {
+                let seq = s.snd_una; // SYN+ACK ของเราหาย เขาจึงถามซ้ำ
+                self.send_segment(index, FLAG_SYN | FLAG_ACK, seq, &[]);
+                return;
+            }
+            if flags & FLAG_ACK == 0 || ack != s.snd_nxt {
+                return;
+            }
+            s.snd_una = ack; // ขั้นที่ 3: ต่อติดแล้ว (ก้อนนี้อาจมีข้อมูลมาด้วย ทำต่อข้างล่าง)
+            s.state = TcpState::Established;
+            s.retries = 0;
         }
 
         if s.state == TcpState::SynSent {
@@ -576,7 +742,7 @@ impl Stack {
                 s.snd_una = ack;
                 s.rcv_nxt = seq.wrapping_add(1); // SYN กินเลขลำดับ 1 ตัว
                 s.peer_window = window;
-                s.peer_mss = parse_mss(&tcp[20..header_len]).unwrap_or(536).min(MSS);
+                s.peer_mss = parse_mss(&tcp[20..header_len]).unwrap_or(536).clamp(64, MSS);
                 s.state = TcpState::Established;
                 s.retries = 0;
                 self.send_ack(index); // ขั้นที่ 3 ของ "three-way handshake"
@@ -595,25 +761,30 @@ impl Stack {
             s.snd_una = ack;
             s.retries = 0;
             s.retransmit_at = t + retransmit_delay(0);
+            if s.app_closed {
+                s.closed_at = t; // โปรแกรมปิดแล้วแต่ข้อมูลยังส่งไม่หมด: ตราบใดที่ยังคืบหน้าก็ส่งต่อ
+            }
         }
         if flags & FLAG_ACK != 0 {
             s.peer_window = window;
         }
 
         // ข้อมูลเข้า: รับเฉพาะส่วนที่ต่อจากที่มีอยู่พอดี (ก้อนที่มาข้ามลำดับทิ้งไป ฝั่งโน้นจะส่งใหม่เอง)
-        let mut should_ack = !data.is_empty() || flags & FLAG_FIN != 0;
+        // ACK เปล่า ๆ ไม่ต้องตอบ: ถ้าทั้งสองฝั่งตอบ ACK ด้วย ACK จะคุยกันไม่จบ (เคยเกิดตอนต่อหาเครื่องตัวเอง)
+        let should_ack = !data.is_empty() || flags & FLAG_FIN != 0;
         let offset = s.rcv_nxt.wrapping_sub(seq) as usize; // ข้อมูลส่วนหัวที่เคยได้แล้ว (ส่งซ้ำ)
         if !s.fin_received && (s.rcv_nxt.wrapping_sub(seq) as i32) >= 0 && offset <= data.len() {
             let fresh = &data[offset..];
             let room = RX_WINDOW.saturating_sub(s.rx.len());
-            let take = fresh.len().min(room);
-            s.rx.extend_from_slice(&fresh[..take]);
+            let take = if s.app_closed { fresh.len() } else { fresh.len().min(room) };
+            if !s.app_closed {
+                s.rx.extend_from_slice(&fresh[..take]);
+            }
             s.rcv_nxt = s.rcv_nxt.wrapping_add(take as u32);
             if flags & FLAG_FIN != 0 && take == fresh.len() {
                 s.rcv_nxt = s.rcv_nxt.wrapping_add(1); // FIN กินเลขลำดับ 1 ตัว
                 s.fin_received = true;
             }
-            should_ack = true;
         }
         if s.fin_received && s.fin_acked {
             s.state = TcpState::Closed;
@@ -628,6 +799,7 @@ impl Stack {
 
     fn service_sockets(&mut self) {
         let t = now();
+        self.unrouted.retain(|(until, ..)| t < *until);
         let mut index = 0;
         while index < self.sockets.len() {
             let s = &self.sockets[index];
@@ -650,6 +822,20 @@ impl Stack {
                             s.retries += 1;
                             s.retransmit_at = t + retransmit_delay(s.retries);
                             self.send_segment(index, FLAG_SYN, seq, &[]);
+                        }
+                    }
+                }
+                TcpState::SynReceived => {
+                    if t >= s.retransmit_at {
+                        let seq = s.snd_una;
+                        let s = &mut self.sockets[index];
+                        s.retries += 1;
+                        s.retransmit_at = t + retransmit_delay(s.retries);
+                        if s.retries > 5 {
+                            s.state = TcpState::Closed;
+                            s.app_closed = true;
+                        } else {
+                            self.send_segment(index, FLAG_SYN | FLAG_ACK, seq, &[]);
                         }
                     }
                 }
@@ -761,16 +947,27 @@ fn with_stack<R>(f: impl FnOnce(&mut Stack) -> R) -> Option<R> {
 
 // รับเฟรมที่ค้างอยู่ทั้งหมด แล้วดูแล TCP (ส่งต่อ/ส่งซ้ำ) เรียกบ่อย ๆ ได้
 pub fn poll() {
-    with_stack(|stack| {
+    let busy = with_stack(|stack| {
+        let mut busy = false;
         let mut buffer = [0u8; 1518];
         for _ in 0..256 {
             let Some(length) = stack.nic.receive(&mut buffer) else { break };
             if length > 0 {
+                busy = true;
                 stack.handle_frame(&buffer[..length]);
             }
         }
         stack.service_sockets();
+        for _ in 0..512 {
+            let Some(packet) = stack.loopback.pop_front() else { break };
+            busy = true;
+            stack.handle_ipv4(&packet, true);
+        }
+        busy
     });
+    if busy == Some(true) {
+        tasks::notify_event(); // โปรแกรมที่รอ socket อยู่มาดูได้แล้ว
+    }
 }
 
 // รอจนกว่า check จะได้ค่า (Some) หรือหมดเวลา (หน่วย tick: 100 = 1 วินาที) ระหว่างรอก็ poll ไปด้วย
@@ -809,6 +1006,10 @@ pub fn run() -> String {
         udp_inbox: Vec::new(),
         pings: Vec::new(),
         sockets: Vec::new(),
+        listening: Vec::new(),
+        udp_ports: Vec::new(),
+        loopback: VecDeque::new(),
+        unrouted: Vec::new(),
         next_socket: 1,
         next_port: 49152 + (crate::random::u32() % 10000) as u16,
         ip_id: 1,
@@ -884,7 +1085,7 @@ fn forget_address() {
         s.arp.clear();
         s.dns_cache.clear();
         for sock in s.sockets.iter_mut() {
-            if sock.state != TcpState::Closed {
+            if sock.state != TcpState::Closed && !sock.remote_ip.is_local() {
                 sock.state = TcpState::Closed;
                 sock.closed_at = t;
                 sock.error = Some("the network was disconnected");
@@ -1034,6 +1235,9 @@ pub fn resolve(name: &str) -> Result<Ip, &'static str> {
     if let Some(ip) = Ip::parse(name) {
         return Ok(ip);
     }
+    if name.eq_ignore_ascii_case("localhost") {
+        return Ok(Ip::LOCAL);
+    }
     require_ready()?;
     if name.is_empty() || name.len() > 253 {
         return Err("bad host name");
@@ -1139,51 +1343,37 @@ pub struct TcpStream {
     id: u32,
 }
 
-pub fn connect(ip: Ip, port: u16) -> Result<TcpStream, &'static str> {
-    require_ready()?;
-    resolve_route(ip)?;
-    let iss = crate::random::u32(); // เลขลำดับเริ่มต้นแบบสุ่ม (กันคนอื่นเดาแล้วแทรกข้อมูล)
-    let id = with_stack(|s| {
-        let id = s.next_socket;
-        s.next_socket += 1;
-        let local_port = s.ephemeral_port();
-        s.sockets.push(Tcp {
-            id,
-            local_port,
-            remote_ip: ip,
-            remote_port: port,
-            state: TcpState::SynSent,
-            error: None,
-            snd_una: iss,
-            snd_nxt: iss.wrapping_add(1),
-            tx: Vec::new(),
-            peer_window: 0,
-            peer_mss: 536,
-            rcv_nxt: 0,
-            rx: Vec::new(),
-            advertised: RX_WINDOW,
-            want_fin: false,
-            fin_sent: false,
-            fin_acked: false,
-            fin_received: false,
-            app_closed: false,
-            retransmit_at: now() + retransmit_delay(0),
-            retries: 0,
-            closed_at: 0,
-        });
-        let index = s.sockets.len() - 1;
-        s.send_segment(index, FLAG_SYN, iss, &[]); // ขั้นที่ 1 ของ three-way handshake
-        id
+// เริ่มเชื่อมต่อ ไม่รอผล (ดูผลด้วย state())
+pub fn connect_start(ip: Ip, port: u16, local_port: Option<u16>) -> Result<TcpStream, &'static str> {
+    if !ip.is_local() {
+        require_ready()?;
+    }
+    with_stack(|s| {
+        let id = s.new_id();
+        let local_port = local_port.unwrap_or_else(|| s.ephemeral_port());
+        let sock = Tcp::new(id, local_port, ip, port, TcpState::SynSent);
+        let iss = sock.snd_una;
+        s.sockets.push(sock);
+        s.send_segment(s.sockets.len() - 1, FLAG_SYN, iss, &[]); // ขั้นที่ 1 ของ three-way handshake
+        TcpStream { id }
     })
-    .ok_or("no network card")?;
-    let stream = TcpStream { id };
+    .ok_or("no network card")
+}
+
+pub fn connect(ip: Ip, port: u16) -> Result<TcpStream, &'static str> {
+    if !ip.is_local() {
+        require_ready()?;
+        resolve_route(ip)?;
+    }
+    let stream = connect_start(ip, port, None)?;
+    let id = stream.id;
     // รอขั้นที่ 2 (SYN+ACK) ไม่เกิน 10 วินาที
     let result = wait_for(1000, |s| {
         let s = &s.sockets[s.socket(id)?];
         match s.state {
             TcpState::Established => Some(Ok(())),
             TcpState::Closed => Some(Err(s.error.unwrap_or("connection closed"))),
-            TcpState::SynSent => None,
+            TcpState::SynSent | TcpState::SynReceived => None,
         }
     });
     match result {
@@ -1194,7 +1384,108 @@ pub fn connect(ip: Ip, port: u16) -> Result<TcpStream, &'static str> {
     }
 }
 
+// socket ตอนนี้ทำอะไรได้ (poll/select/epoll ของโปรแกรม Linux ถาม)
+#[derive(Clone, Copy, Default)]
+pub struct Ready {
+    pub connecting: bool,
+    pub readable: bool, // มีข้อมูล หรืออ่านแล้วได้คำตอบทันที (จบสาย/ผิดพลาด)
+    pub writable: bool,
+    pub ended: bool,  // ฝั่งโน้นส่งครบแล้ว
+    pub closed: bool, // ปิดทั้งสองทาง
+    pub error: Option<&'static str>,
+}
+
 impl TcpStream {
+    pub fn ready(&self) -> Ready {
+        with_stack(|s| {
+            let k = &s.sockets[s.socket(self.id)?];
+            let closed = k.state == TcpState::Closed;
+            Some(Ready {
+                connecting: matches!(k.state, TcpState::SynSent | TcpState::SynReceived),
+                readable: !k.rx.is_empty() || k.fin_received || closed,
+                writable: closed || k.state == TcpState::Established && k.tx.len() < MAX_SEND_BUFFER,
+                ended: k.fin_received || closed,
+                closed,
+                error: k.error,
+            })
+        })
+        .flatten()
+        .unwrap_or(Ready { readable: true, writable: true, ended: true, closed: true, ..Ready::default() })
+    }
+
+    // (ฝั่งเรา, ฝั่งโน้น)
+    pub fn names(&self) -> Option<((Ip, u16), (Ip, u16))> {
+        with_stack(|s| {
+            let k = &s.sockets[s.socket(self.id)?];
+            Some(((s.source_for(k.remote_ip), k.local_port), (k.remote_ip, k.remote_port)))
+        })
+        .flatten()
+    }
+
+    pub fn waiting_bytes(&self) -> usize {
+        with_stack(|s| s.socket(self.id).map(|i| s.sockets[i].rx.len())).flatten().unwrap_or(0)
+    }
+
+    // อ่านเท่าที่มี ไม่รอ: None = ยังไม่มีอะไร, Ok(ว่าง) = ฝั่งโน้นจบแล้ว  peek = ดูเฉย ๆ ไม่เอาออก
+    pub fn try_read(&self, most: usize, peek: bool) -> Option<Result<Vec<u8>, &'static str>> {
+        with_stack(|s| {
+            let Some(index) = s.socket(self.id) else { return Some(Ok(Vec::new())) };
+            let k = &mut s.sockets[index];
+            if k.rx.is_empty() {
+                return match (k.fin_received, k.state == TcpState::Closed, k.error) {
+                    (true, ..) | (_, true, None) => Some(Ok(Vec::new())),
+                    (_, true, Some(e)) => Some(Err(e)),
+                    _ => None,
+                };
+            }
+            let n = k.rx.len().min(most);
+            if peek {
+                return Some(Ok(Vec::from(&k.rx[..n])));
+            }
+            let data: Vec<u8> = k.rx.drain(..n).collect();
+            // หน้าต่างรับเคยแคบ ตอนนี้ว่างพอสมควรแล้ว → บอกฝั่งโน้นว่าส่งต่อได้
+            if k.advertised < 4 * MSS && RX_WINDOW - k.rx.len() >= k.advertised + 2 * MSS && k.state == TcpState::Established {
+                s.send_ack(index);
+            }
+            Some(Ok(data))
+        })
+        .unwrap_or(Some(Err("no network card")))
+    }
+
+    // ส่งเท่าที่บัฟเฟอร์รับไหว ไม่รอ: None = เต็มอยู่
+    pub fn try_write(&self, data: &[u8]) -> Option<Result<usize, &'static str>> {
+        with_stack(|s| {
+            let Some(index) = s.socket(self.id) else { return Some(Err("connection closed")) };
+            let k = &mut s.sockets[index];
+            match k.state {
+                TcpState::SynSent | TcpState::SynReceived => return None,
+                TcpState::Closed => return Some(Err(k.error.unwrap_or("connection closed"))),
+                TcpState::Established if k.want_fin => return Some(Err("connection closed")),
+                TcpState::Established => {}
+            }
+            let n = MAX_SEND_BUFFER.saturating_sub(k.tx.len()).min(data.len());
+            if n == 0 && !data.is_empty() {
+                return None;
+            }
+            k.tx.extend_from_slice(&data[..n]);
+            s.transmit(index, now());
+            Some(Ok(n))
+        })
+        .unwrap_or(Some(Err("no network card")))
+    }
+
+    // บอกฝั่งโน้นว่าเราส่งครบแล้ว (ยังรับต่อได้)
+    pub fn finish_writing(&self) {
+        with_stack(|s| {
+            if let Some(index) = s.socket(self.id) {
+                s.sockets[index].want_fin = true;
+                if s.sockets[index].state == TcpState::Established {
+                    s.transmit(index, now());
+                }
+            }
+        });
+    }
+
     // ส่งข้อมูลทั้งหมด (ถ้าบัฟเฟอร์ส่งเต็มก็รอให้ฝั่งโน้นรับไปก่อน)
     pub fn write_all(&self, mut data: &[u8]) -> Result<(), &'static str> {
         while !data.is_empty() {
@@ -1271,10 +1562,149 @@ impl Drop for TcpStream {
                 if sock.state != TcpState::Closed {
                     sock.closed_at = t;
                 }
-                s.transmit(index, t);
+                match sock.state {
+                    TcpState::Established => s.transmit(index, t),
+                    _ => sock.state = TcpState::Closed, // ยังต่อไม่ติด: ไม่มีอะไรต้องส่งต่อ
+                }
             }
         });
     }
+}
+
+// ---------- รอรับสาย (server) และ UDP ----------
+
+pub struct Listener {
+    id: u32,
+}
+
+// เริ่มฟังที่ port (0 = เลือกให้) Err = พอร์ตนี้มีคนใช้แล้ว หรือไม่มีการ์ดแลน
+pub fn listen(port: u16, local_only: bool, backlog: usize) -> Result<Listener, &'static str> {
+    with_stack(|s| {
+        let port = if port == 0 { s.ephemeral_port() } else { port };
+        if s.listening.iter().any(|l| l.port == port) {
+            return Err(IN_USE);
+        }
+        let id = s.new_id();
+        s.listening.push(Listening { id, port, local_only, backlog: backlog.clamp(1, 128) });
+        Ok(Listener { id })
+    })
+    .unwrap_or(Err("no network card"))
+}
+
+pub const IN_USE: &str = "the port is already in use";
+
+pub fn port_in_use(port: u16, udp: bool) -> bool {
+    with_stack(|s| if udp { s.udp_ports.iter().any(|u| u.port == port) } else { s.listening.iter().any(|l| l.port == port) }).unwrap_or(false)
+}
+
+pub fn free_port() -> u16 {
+    with_stack(|s| s.ephemeral_port()).unwrap_or(0)
+}
+
+impl Listener {
+    pub fn port(&self) -> u16 {
+        with_stack(|s| s.listening.iter().find(|l| l.id == self.id).map(|l| l.port)).flatten().unwrap_or(0)
+    }
+
+    pub fn ready(&self) -> bool {
+        with_stack(|s| s.sockets.iter().any(|k| k.listener == self.id && k.state == TcpState::Established)).unwrap_or(false)
+    }
+
+    // รับสายแรกในคิว (ไม่มี = None)
+    pub fn accept(&self) -> Option<TcpStream> {
+        with_stack(|s| {
+            let k = s.sockets.iter_mut().find(|k| k.listener == self.id && k.state == TcpState::Established)?;
+            k.listener = 0;
+            Some(TcpStream { id: k.id })
+        })
+        .flatten()
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let t = now();
+        with_stack(|s| {
+            s.listening.retain(|l| l.id != self.id);
+            // สายที่ยังไม่มีใครรับ: ตัดทิ้ง
+            for index in 0..s.sockets.len() {
+                if s.sockets[index].listener == self.id {
+                    let seq = s.sockets[index].snd_nxt;
+                    s.send_segment(index, FLAG_RST | FLAG_ACK, seq, &[]);
+                    let k = &mut s.sockets[index];
+                    (k.state, k.app_closed, k.closed_at, k.listener) = (TcpState::Closed, true, t, 0);
+                }
+            }
+        });
+    }
+}
+
+pub struct UdpSocket {
+    id: u32,
+}
+
+pub const MAX_DATAGRAM: usize = 1472; // เราไม่แบ่งก้อน IP: 1500 - หัว IP 20 - หัว UDP 8
+
+impl UdpSocket {
+    pub fn open(port: u16, local_only: bool) -> Result<UdpSocket, &'static str> {
+        with_stack(|s| {
+            let port = if port == 0 { s.ephemeral_port() } else { port };
+            // 68 = DHCP ของระบบเอง
+            if port == 68 || s.udp_ports.iter().any(|u| u.port == port) {
+                return Err(IN_USE);
+            }
+            let id = s.new_id();
+            s.udp_ports.push(UdpPort { id, port, local_only, inbox: VecDeque::new() });
+            Ok(UdpSocket { id })
+        })
+        .unwrap_or(Err("no network card"))
+    }
+
+    pub fn port(&self) -> u16 {
+        with_stack(|s| s.udp_ports.iter().find(|u| u.id == self.id).map(|u| u.port)).flatten().unwrap_or(0)
+    }
+
+    pub fn waiting(&self) -> Option<usize> {
+        with_stack(|s| s.udp_ports.iter().find(|u| u.id == self.id)?.inbox.front().map(|p| p.2.len())).flatten()
+    }
+
+    pub fn send(&self, to: Ip, port: u16, data: &[u8]) -> Result<(), &'static str> {
+        if !to.is_local() {
+            require_ready()?;
+        }
+        let from = self.port();
+        with_stack(|s| {
+            if !s.send_udp(from, to, port, data) && !s.is_self(to) && s.unrouted.len() < 32 {
+                // ยังไม่รู้ MAC (ถาม ARP ไปแล้ว): เก็บไว้ส่งตอนได้คำตอบ
+                let mut udp = Vec::with_capacity(8 + data.len());
+                for v in [from, port, 8 + data.len() as u16, 0] {
+                    udp.extend_from_slice(&v.to_be_bytes());
+                }
+                udp.extend_from_slice(data);
+                s.unrouted.push((now() + 200, to, udp));
+            }
+        });
+        Ok(())
+    }
+
+    pub fn receive(&self, peek: bool) -> Option<(Ip, u16, Vec<u8>)> {
+        with_stack(|s| {
+            let u = s.udp_ports.iter_mut().find(|u| u.id == self.id)?;
+            if peek { u.inbox.front().cloned() } else { u.inbox.pop_front() }
+        })
+        .flatten()
+    }
+}
+
+impl Drop for UdpSocket {
+    fn drop(&mut self) {
+        with_stack(|s| s.udp_ports.retain(|u| u.id != self.id));
+    }
+}
+
+// DNS ที่ใช้อยู่ (โปรแกรม Linux อ่านจาก /etc/resolv.conf)
+pub fn dns_server() -> Option<Ip> {
+    with_stack(|s| s.dns_override.unwrap_or(s.dns)).filter(|ip| *ip != Ip::ZERO)
 }
 
 // ข้อมูลสำหรับคำสั่ง ifconfig

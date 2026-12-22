@@ -120,7 +120,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "bluetooth", "mount",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
@@ -667,7 +667,8 @@ impl Terminal {
         let path = String::from(name);
         let task_name = String::from(args.split_whitespace().next().map_or(name, crate::fs::base_name));
         let args = String::from(args);
-        match tasks::spawn(&task_name, true, move || crate::process::run(elf, path, cwd, args)) {
+        let size = (self.rows as u16, self.cols as u16);
+        match tasks::spawn(&task_name, true, move || crate::process::run(elf, path, cwd, args, size)) {
             Some(pid) => self.foreground = Some((pid, task_name)),
             None => self.error("too many tasks running, stop one first (ps, kill PID)"),
         }
@@ -1134,6 +1135,7 @@ impl Terminal {
                 self.place_cursor();
                 self.put_char('\n');
                 let line = core::mem::take(&mut self.line);
+                self.cursor = 0;
                 // จำคำสั่งไว้ในประวัติ (ไม่จำบรรทัดว่าง และไม่จำซ้ำกับคำสั่งก่อนหน้า)
                 let command = line.trim();
                 if !command.is_empty() && self.history.last().map(|s| s.as_str()) != Some(command) {
@@ -2204,7 +2206,10 @@ impl Terminal {
             self.cols = cols;
             self.col = self.col.min(cols);
             self.input_col = self.input_col.min(cols - 1);
-            self.redraw_input(0);
+            // โปรแกรมกำลังใช้จออยู่ = ไม่มีบรรทัดคำสั่งให้วาด (เคยวาดแล้วเคอร์เนลล่ม)
+            if self.foreground.is_none() && !self.waiting_password() {
+                self.redraw_input(0);
+            }
         }
     }
 

@@ -43,7 +43,8 @@
    - ✅ Linux Tools ใน App Store (105 คำสั่ง พร้อมซอร์สโค้ดตาม GPL ใน store/source)
    - ✅ ขั้น 3: fork/exec/wait + signal + terminal เต็มรูปแบบ → ท่อ (|), vi, less, Ctrl+C (เสร็จ 2026-12-22 บน QEMU)
    - ⬜ bash (ต้องดาวน์โหลดจาก Alpine: bash, readline, ncurses)
-   - ⬜ ขั้น 4: thread และเครือข่าย → Python, curl
+   - ✅ ขั้น 4: thread + socket + เว็บ server (คำสั่ง `webserver`) (เสร็จ 2026-12-22 บน QEMU)
+   - ⬜ Python และ curl (ต้องดาวน์โหลดจาก Alpine)
 7. ⬜ **ลองบูตบนเครื่องจริง** (ผู้ใช้สั่ง 2026-12-22, ต้องผ่านก่อนข้อ 8-10)
    - ผู้ใช้บูต os-uefi.img จาก USB ตาม docs/real-hardware.md แล้วถ่ายรูปผลส่งมา
    - เช็ก: ภาพขึ้นจอ, คีย์บอร์ด/เมาส์ USB, สายแลน (RTL8168 ยังไม่เคยทดสอบ), ปิดเปิดแล้วไฟล์อยู่, ดิสก์ Windows ไม่ถูกแตะ

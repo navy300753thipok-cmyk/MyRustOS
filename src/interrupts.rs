@@ -373,6 +373,10 @@ extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame, fx: *mut u8) {
             crate::apic::end_of_interrupt();
             tasks::on_interrupt(frame, fx, Event::Kick);
         }
+        crate::apic::FLUSH_VECTOR => {
+            crate::apic::end_of_interrupt();
+            tasks::flush_here();
+        }
         crate::apic::HALT_VECTOR => loop {
             unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
         },
@@ -389,6 +393,10 @@ fn exception(frame: &mut InterruptFrame, fx: *mut u8) {
         // page fault: CR2 เก็บ address ที่พยายามเข้าถึงแล้วพลาด
         let address: u64;
         unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+        // เคอร์เนลกำลังอ่านหน่วยความจำของโปรแกรม แต่ thread อื่นของมันเพิ่งคืนหน้านั้นไป: ไม่ใช่ความผิดของเคอร์เนล
+        if frame.cs & 3 == 0 && crate::process::fill_hole(address) {
+            return;
+        }
         // ถ้าเกิดในงานเบื้องหลัง: ปิดแค่งานนั้น ระบบทำต่อได้ (format_args! = จัดข้อความโดยไม่ใช้ heap)
         let rip = frame.rip;
         if crate::tasks::crash_current(frame, fx, format_args!("{} at {:#x} (rip {:#x})", name, address, rip)) {

@@ -49,7 +49,7 @@ if ($LASTEXITCODE -ne 0) { throw "link failed" }
 # ไม่มี ISO ต้นแบบของ GRUB ที่ ..\my-rust-os.iso แล้ว = ใช้ base.iso (สำเนาที่เก็บไว้ในโปรเจกต์)
 if (-not (Test-Path $BaseIso)) { $BaseIso = Join-Path $PSScriptRoot "base.iso" }
 # programs that are too big to live inside the kernel go into programs.pak (a GRUB module)
-python tools\mkpak.py user\out\programs.pak chello=user\out\chello.elf threads=user\out\threads.elf paint=user\out\paint.elf tone=user\out\tone.elf linuxtest=user\out\linuxtest.elf fetch=user\out\fetch.elf lua=user\out\lua.elf netsurf=user\out\netsurf.elf
+python tools\mkpak.py user\out\programs.pak chello=user\out\chello.elf threads=user\out\threads.elf paint=user\out\paint.elf tone=user\out\tone.elf linuxtest=user\out\linuxtest.elf webserver=user\out\webserver.elf fetch=user\out\fetch.elf lua=user\out\lua.elf netsurf=user\out\netsurf.elf
 if ($LASTEXITCODE -ne 0) { throw "mkpak failed" }
 python tools\patch_iso.py $BaseIso iso\boot\kernel.bin os.iso iso\boot\grub\grub.cfg user\out\programs.pak
 if ($LASTEXITCODE -ne 0) { throw "making os.iso failed" }

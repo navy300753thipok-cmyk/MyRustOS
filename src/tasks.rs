@@ -125,6 +125,7 @@ struct Slot {
     process: u32,                   // หมายเลขโปรแกรมที่ thread นี้สังกัด (0 = งานของเคอร์เนล)
     fs_base: u64,                   // ที่อยู่ข้อมูลส่วนตัวของ thread (TLS): โปรแกรมอ่านผ่านรีจิสเตอร์ fs
     clear_tid: u64,                 // จบแล้วเขียน 0 ที่นี่และปลุกคนรอ (pthread_join รอที่ช่องนี้)
+    signal: bool,                   // มี signal มาถึงโปรแกรม: ถ้าหลับใน futex อยู่ให้ตื่นมาดู
     futex_woken: bool,              // ตื่นเพราะมีคนปลุก (ไม่ใช่หมดเวลา)
     group_end: Option<GroupEnd>,
     on_core: bool,
@@ -158,6 +159,7 @@ impl Slot {
         process: 0,
         fs_base: 0,
         clear_tid: 0,
+        signal: false,
         futex_woken: false,
         group_end: None,
         on_core: false,
@@ -565,6 +567,20 @@ pub enum ThreadError {
 
 // สร้าง thread ใหม่ในโปรแกรมเดียวกับงานที่กำลังทำ คืนหมายเลข thread
 pub fn spawn_thread(new: NewThread) -> Result<u32, ThreadError> {
+    // สถานะเริ่มต้น = เหมือนถูก interrupt ตอนกำลังจะทำคำสั่งแรกใน ring 3 (scheduler พาเข้า ring 3 ด้วย iretq เอง)
+    let mut context: Context = unsafe { core::mem::zeroed() };
+    context.fx[0..2].copy_from_slice(&0x037Fu16.to_le_bytes()); // x87 สะอาด (เท่ากับ fninit)
+    context.fx[24..28].copy_from_slice(&0x1F80u32.to_le_bytes()); // MXCSR มาตรฐาน
+    context.frame.rip = new.entry;
+    context.frame.rflags = 0x202;
+    context.frame.rsp = new.stack;
+    context.frame.rdi = new.argument;
+    clone_thread(context, new.fs_base, new.clear_tid, [0; 2])
+}
+
+// thread ใหม่ที่เริ่มจากรีจิสเตอร์ชุดนี้ (clone ของ Linux: เหมือนคนสร้างทุกอย่าง ยกเว้น rax กับ stack)
+// write_id = ที่อยู่ในโปรแกรมที่ต้องเขียนหมายเลข thread ลงไป "ก่อน" มันเริ่มทำงาน (0 = ไม่ต้อง) ผู้เรียกตรวจที่อยู่แล้ว
+pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id: [u64; 2]) -> Result<u32, ThreadError> {
     // thread ที่จบแล้วยังกินช่องจนกว่าจะมีคนล้าง โปรแกรมที่สร้าง thread รัว ๆ รอ desktop ล้างให้ไม่ทัน
     reap();
     let layout = Layout::from_size_align(STACK_SIZE, 16).unwrap();
@@ -575,16 +591,8 @@ pub fn spawn_thread(new: NewThread) -> Result<u32, ThreadError> {
     if stack.is_null() {
         return Err(ThreadError::NoMemory);
     }
-    // สถานะเริ่มต้น = เหมือนถูก interrupt ตอนกำลังจะทำคำสั่งแรกใน ring 3 (scheduler พาเข้า ring 3 ด้วย iretq เอง)
-    let mut context: Context = unsafe { core::mem::zeroed() };
-    context.fx[0..2].copy_from_slice(&0x037Fu16.to_le_bytes()); // x87 สะอาด (เท่ากับ fninit)
-    context.fx[24..28].copy_from_slice(&0x1F80u32.to_le_bytes()); // MXCSR มาตรฐาน
-    context.frame.rip = new.entry;
     context.frame.cs = crate::gdt::USER_CODE_SELECTOR as u64;
-    context.frame.rflags = 0x202;
-    context.frame.rsp = new.stack;
     context.frame.ss = crate::gdt::USER_DATA_SELECTOR as u64;
-    context.frame.rdi = new.argument;
     let now = crate::pic::ticks();
     let id = with(|s| {
         let (process, cr3, name, stop) = {
@@ -622,9 +630,13 @@ pub fn spawn_thread(new: NewThread) -> Result<u32, ThreadError> {
         slot.cr3 = cr3;
         slot.space = space;
         slot.process = process;
-        slot.fs_base = new.fs_base;
-        slot.clear_tid = new.clear_tid;
+        slot.fs_base = fs_base;
+        slot.clear_tid = clear_tid;
+        slot.signal = false;
         slot.group_end = None;
+        for address in write_id.into_iter().filter(|&a| a != 0) {
+            unsafe { (address as *mut u32).write_volatile(id) };
+        }
         s.kick(1);
         Some(id)
     });
@@ -681,6 +693,7 @@ pub fn spawn_process(mut context: Context, space: Arc<crate::process::Space>, fs
         slot.space = space.take();
         slot.fs_base = fs_base;
         slot.clear_tid = 0;
+        slot.signal = false;
         slot.group_end = None;
         slot.state = State::Ready;
         s.kick(1);
@@ -699,6 +712,7 @@ pub fn swap_space(new: Arc<crate::process::Space>) -> Option<Arc<crate::process:
         let slot = &mut s.slots[me];
         slot.cr3 = new.cr3;
         slot.fs_base = 0;
+        slot.clear_tid = 0; // ที่อยู่ในโปรแกรมเก่า
         load_fs_base(0);
         // เคอร์เนล map เหมือนกันทั้งสองชุด จึงสลับตรงนี้แล้วทำต่อได้
         unsafe { asm!("mov cr3, {}", in(reg) new.cr3, options(nostack, preserves_flags)) };
@@ -803,6 +817,59 @@ pub fn set_fs_base(address: u64) {
     });
 }
 
+// จบแล้วให้เขียน 0 ที่ไหน (set_tid_address ของ Linux) คืนค่าเดิม
+pub fn set_clear_tid(address: u64) -> u64 {
+    with(|s| {
+        let me = s.current();
+        core::mem::replace(&mut s.slots[me].clear_tid, address)
+    })
+}
+
+// ---------- ล้าง TLB ทุกคอร์ ----------
+
+static FLUSHED: [core::sync::atomic::AtomicU64; MAX_CPUS] = [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
+static FLUSHING: crate::spin::SpinLock<()> = crate::spin::SpinLock::new(());
+
+// เขียน CR3 ค่าเดิมทับ = CPU ลืมตารางหน้าที่จำไว้ทั้งหมด (เรียกใน interrupt FLUSH_VECTOR ได้)
+pub fn flush_here() {
+    unsafe { asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags)) };
+    FLUSHED[cpu_id()].fetch_add(1, Ordering::SeqCst);
+}
+
+// ตารางหน้า cr3 ถูกแก้แล้ว: ให้ทุกคอร์ที่ใช้มันอยู่ลืมของเก่า แล้วรอจนครบ
+// คอร์ที่เพิ่งสลับมาใช้หลังจากนี้โหลด cr3 ใหม่เองอยู่แล้ว  ห้ามเรียกตอนปิด interrupt หรือถือตารางงาน
+pub fn flush_everywhere(cr3: u64) {
+    if cores() == 1 {
+        return flush_here_if(cr3);
+    }
+    let _one = FLUSHING.lock(); // ทีละคน: ตัวนับของแต่ละคอร์จึงหมายถึงคำขอนี้แน่ ๆ
+    let mut waiting = [None; MAX_CPUS];
+    with(|s| {
+        flush_here_if(cr3);
+        let me = cpu_id();
+        for cpu in (0..MAX_CPUS).filter(|&c| c != me) {
+            let core = &s.cores[cpu];
+            if core.online && s.slots[core.current].cr3 == cr3 {
+                waiting[cpu] = Some(FLUSHED[cpu].load(Ordering::SeqCst));
+                crate::apic::send_flush(core.apic_id);
+            }
+        }
+    });
+    let give_up = crate::pic::ticks() + crate::pic::TIMER_HZ;
+    for (cpu, before) in waiting.into_iter().enumerate() {
+        let Some(before) = before else { continue };
+        while FLUSHED[cpu].load(Ordering::SeqCst) == before && crate::pic::ticks() < give_up {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn flush_here_if(cr3: u64) {
+    if read_cr3() == cr3 {
+        unsafe { asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags)) };
+    }
+}
+
 fn load_fs_base(address: u64) {
     unsafe {
         asm!("wrmsr", in("ecx") 0xC000_0100u32, in("eax") address as u32, in("edx") (address >> 32) as u32,
@@ -815,6 +882,7 @@ pub enum FutexWait {
     Woken,
     Changed, // ค่าไม่ใช่ที่คาดไว้แล้ว ไม่ต้องหลับ
     TimedOut,
+    Signal, // มี signal มาถึงโปรแกรม (อาจไม่ใช่ของ thread นี้ ผู้เรียกไปดูเอง)
     Stopped,
 }
 
@@ -829,6 +897,10 @@ pub fn futex_wait(address: u64, expected: u32, until: u64) -> FutexWait {
             early = Some(FutexWait::Stopped);
             return false;
         }
+        if core::mem::take(&mut s.slots[me].signal) {
+            early = Some(FutexWait::Signal);
+            return false;
+        }
         if unsafe { (address as *const u32).read_volatile() } != expected {
             early = Some(FutexWait::Changed);
             return false;
@@ -841,15 +913,34 @@ pub fn futex_wait(address: u64, expected: u32, until: u64) -> FutexWait {
         return result;
     }
     with(|s| {
-        let slot = &s.slots[s.current()];
+        let me = s.current();
+        let slot = &mut s.slots[me];
         if slot.stop {
             FutexWait::Stopped
         } else if slot.futex_woken {
             FutexWait::Woken
+        } else if core::mem::take(&mut slot.signal) {
+            FutexWait::Signal
         } else {
             FutexWait::TimedOut
         }
     })
+}
+
+// มี signal ใหม่ถึงโปรแกรมนี้: thread ที่หลับใน futex ต้องตื่นมาดู (ที่กำลังจะหลับก็เห็นธงนี้ก่อน)
+pub fn signal_arrived(process: u32) {
+    with(|s| {
+        let mut woken = 0;
+        for slot in s.slots[..MAX_TASKS].iter_mut().filter(|t| t.process == process) {
+            slot.signal = true;
+            if matches!(slot.state, State::Futex { .. }) {
+                slot.futex_woken = false;
+                slot.state = State::Ready;
+                woken += 1;
+            }
+        }
+        s.kick(woken);
+    });
 }
 
 // ปลุก thread ของโปรแกรมนี้ที่หลับรอ address อยู่ ไม่เกิน limit ตัว คืนจำนวนที่ปลุก

@@ -1,38 +1,7 @@
 /* linuxtest - a real Linux program (raw Linux system calls, no library) that checks src/linux.rs
    It is linked as a static PIE for Linux, so the same file also runs on a real Linux PC. */
-typedef unsigned long u64;
-typedef unsigned int u32;
-typedef unsigned short u16;
-typedef unsigned char u8;
+#include "linux.h"
 
-static long sys(long n, long a, long b, long c, long d, long e, long f) {
-    long ret;
-    register long r10 __asm__("r10") = d;
-    register long r8 __asm__("r8") = e;
-    register long r9 __asm__("r9") = f;
-    __asm__ volatile("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
-    return ret;
-}
-#define S0(n) sys(n, 0, 0, 0, 0, 0, 0)
-#define S1(n, a) sys(n, (long)(a), 0, 0, 0, 0, 0)
-#define S2(n, a, b) sys(n, (long)(a), (long)(b), 0, 0, 0, 0)
-#define S3(n, a, b, c) sys(n, (long)(a), (long)(b), (long)(c), 0, 0, 0)
-#define S4(n, a, b, c, d) sys(n, (long)(a), (long)(b), (long)(c), (long)(d), 0, 0)
-#define S6(n, a, b, c, d, e, f) sys(n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e), (long)(f))
-
-void *memset(void *p, int v, u64 n) { u8 *b = p; while (n--) *b++ = (u8)v; return p; }
-void *memcpy(void *d, const void *s, u64 n) { u8 *a = d; const u8 *b = s; while (n--) *a++ = *b++; return d; }
-static u64 len(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
-static int same(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return *a == *b; }
-static void say(const char *s) { S3(1, 1, s, len(s)); }
-static void number(long v) {
-    char b[24]; int i = 23, neg = v < 0; u64 u = neg ? -v : v;
-    b[i] = 0;
-    do b[--i] = '0' + u % 10, u /= 10; while (u);
-    if (neg) b[--i] = '-';
-    say(b + i);
-}
-__attribute__((noinline)) static const char *here(const char *p) { __asm__ volatile("" : "+r"(p)); return p; }
 static int failed;
 static void check(const char *name, int ok, long got) {
     say(ok ? "PASS  " : "FAIL  "); say(name);
@@ -50,6 +19,187 @@ static void handle(int n, void *what, long flags) {
     S4(13, n, &a, 0, 8);
 }
 static long status_of(long pid) { int st = -1; long r = S4(61, pid, &st, 0, 0); return r == pid ? st : -1000 - r; }
+
+/* threads */
+long clone_raw(long flags, u64 *stack, u32 *parent_id, u32 *child_id, void *tls);
+__asm__("clone_raw: mov %rcx, %r10\n mov $56, %eax\n syscall\n test %rax, %rax\n jnz 1f\n"
+        " xor %ebp, %ebp\n pop %rdi\n pop %rax\n call *%rax\n xor %edi, %edi\n mov $60, %eax\n syscall\n1: ret\n");
+typedef struct { volatile u32 id, again; u64 *stack; } Thread;
+static int begin(Thread *t, void (*f)(void *), void *arg) {
+    if (!t->stack) t->stack = (u64 *)S6(9, 0, 65536, 3, 0x22, -1, 0);
+    u64 *top = t->stack + 8192 - 2;
+    top[0] = (u64)arg; top[1] = (u64)f;
+    t->id = 1;
+    /* VM FS FILES SIGHAND THREAD SYSVSEM SETTLS PARENT_SETTID CHILD_CLEARTID */
+    return clone_raw(0x3D0F00, top, (u32 *)&t->id, (u32 *)&t->id, t->stack);
+}
+static void join(Thread *t) { u32 v; while ((v = __atomic_load_n(&t->id, __ATOMIC_SEQ_CST))) S4(202, &t->id, 0, v, 0); }
+static volatile u32 lock, go, seen, quit;
+static volatile long counter, same_pid, woken;
+static volatile u32 *shared_page;
+static void take(void) {
+    u32 v = 0;
+    if (__atomic_compare_exchange_n(&lock, &v, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+    while (__atomic_exchange_n(&lock, 2, __ATOMIC_SEQ_CST)) S4(202, &lock, 128, 2, 0);
+}
+static void give(void) { if (__atomic_exchange_n(&lock, 0, __ATOMIC_SEQ_CST) == 2) S4(202, &lock, 129, 1, 0); }
+static void adder(void *arg) {
+    for (int i = 0; i < 50000; i++) { take(); counter++; give(); }
+    if (S0(39) == (long)arg && S0(186) != (long)arg) __atomic_add_fetch(&same_pid, 1, __ATOMIC_SEQ_CST);
+}
+static void reader(void *arg) {
+    u32 last = 0;
+    while (!quit) if (go != last) { last = go; u32 v = *shared_page; __atomic_store_n(&seen, v, __ATOMIC_SEQ_CST); }
+}
+static void sleeper(void *arg) { woken = S4(202, &go, 0, go, 0); }
+static void ender(void *arg) { S1(231, 5); }
+static void nothing(void *arg) {}
+static void mapper(void *arg) {
+    for (int i = 0; i < 300; i++) {
+        u64 *p = (u64 *)S6(9, 0, 32768, 3, 0x22, -1, 0);
+        if ((long)p < 0 && (long)p > -4096) return;
+        for (int k = 0; k < 4096; k += 512) if (p[k]) return; else p[k] = (u64)arg;
+        for (int k = 0; k < 4096; k += 512) if (p[k] != (u64)arg) return;
+        S2(11, p, 32768);
+    }
+    __atomic_add_fetch(&same_pid, 1, __ATOMIC_SEQ_CST);
+}
+
+static void thread_tests(void) {
+    static Thread t[8];
+    u64 nap[2] = {0, 50000000};
+    long pid = S0(39);
+    for (int i = 0; i < 8; i++) begin(&t[i], adder, (void *)pid);
+    for (int i = 0; i < 8; i++) join(&t[i]);
+    check("8 threads with a futex lock", counter == 400000, counter);
+    check("threads share the pid but not the thread id", same_pid == 8, same_pid);
+    same_pid = 0;
+    for (int i = 0; i < 8; i++) begin(&t[i], mapper, (void *)(long)(i + 1));
+    for (int i = 0; i < 8; i++) join(&t[i]);
+    check("8 threads use mmap and munmap at once", same_pid == 8, same_pid);
+    shared_page = (u32 *)S6(9, 0, 4096, 3, 0x22, -1, 0);
+    begin(&t[0], reader, 0);
+    u32 round = 1;
+    u64 t1[2], t2[2];
+    S2(228, 1, t1);
+    for (; round <= 500; round++) {
+        S6(9, shared_page, 4096, 3, 0x32, -1, 0); /* new memory at the same address */
+        *shared_page = round;
+        __atomic_store_n(&go, round, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&seen, __ATOMIC_SEQ_CST) != round) { S2(228, 1, t2); if (t2[0] > t1[0] + 20) goto stale; }
+    }
+stale:
+    quit = 1;
+    join(&t[0]);
+    check("other cores forget unmapped memory", round == 501, round);
+    begin(&t[0], sleeper, 0);
+    S2(35, nap, 0);
+    S3(234, pid, t[0].id, 10);
+    join(&t[0]);
+    check("a signal wakes one thread from a futex", woken == -4 && caught == 10, woken);
+    int made = 0;
+    for (int i = 0; i < 500; i++) { if (begin(&t[1], nothing, 0) > 0) made++; join(&t[1]); }
+    check("500 threads one after another", made == 500, made);
+    long child = S0(57);
+    if (child == 0) { begin(&t[2], ender, 0); for (;;) S0(34); }
+    check("exit_group from a thread ends the program", status_of(child) == 5 << 8, 0);
+    child = S0(57);
+    if (child == 0) { quit = 0; begin(&t[3], sleeper, 0); u64 half[2] = {0, 50000000}; S2(35, half, 0); S1(231, 6); }
+    check("exit with a thread still sleeping", status_of(child) == 6 << 8, 0);
+}
+
+/* sockets */
+static u8 *address(int port) {
+    static u8 a[2][16]; static int turn;
+    u8 *p = a[turn ^= 1];
+    memset(p, 0, 16);
+    p[0] = 2; p[2] = port >> 8; p[3] = port; p[4] = 127; p[7] = 1;
+    return p;
+}
+static int port_of(int fd) { u8 a[16]; u32 n = 16; S3(51, fd, a, &n); return a[2] << 8 | a[3]; }
+
+static void socket_tests(void) {
+    static u8 data[65536], back[65536];
+    int door = S3(41, 2, 1, 0);
+    check("socket, bind and listen", door >= 0 && S3(49, door, address(0), 16) == 0 && S2(50, door, 8) == 0 && port_of(door) > 0, door);
+    int port = port_of(door);
+    S3(72, door, 4, 0x800);
+    long r = S4(288, door, 0, 0, 0);
+    check("accept without a visitor gives EAGAIN", r == -11, r);
+    S3(72, door, 4, 0);
+    long pid = S0(57);
+    if (pid == 0) { /* echo server */
+        int c = S3(43, door, 0, 0);
+        long n;
+        while ((n = S6(45, c, data, sizeof data, 0, 0, 0)) > 0) for (long k, at = 0; at < n; at += k) if ((k = S6(44, c, data + at, n - at, 0, 0, 0)) <= 0) S1(231, 1);
+        S1(231, n == 0 ? 0 : 2);
+    }
+    int c = S3(41, 2, 1, 0);
+    r = S3(42, c, address(port), 16);
+    check("connect to a server in this computer", r == 0, r);
+    long bad = 0, total = 0;
+    for (int round = 0; round < 32 && r == 0; round++) {
+        for (int i = 0; i < 32768; i++) data[i] = (u8)(i * 7 + round);
+        for (long k, at = 0; at < 32768; at += k) if ((k = S3(1, c, data + at, 32768 - at)) <= 0) { bad = k; goto done; }
+        for (long k, at = 0; at < 32768; at += k, total += k) if ((k = S3(0, c, back + at, 32768 - at)) <= 0) { bad = k; goto done; }
+        for (int i = 0; i < 32768; i++) if (back[i] != data[i]) bad++;
+    }
+done:
+    check("1 MB there and back through TCP", bad == 0 && total == 1 << 20, bad ? bad : total);
+    S2(48, c, 1);
+    check("shutdown ends both sides", S3(0, c, back, 10) == 0 && status_of(pid) == 0, 0);
+    S1(3, c);
+    S1(3, door);
+    c = S3(41, 2, 1, 0);
+    r = S3(42, c, address(port), 16);
+    check("connecting to a closed port is refused", r == -111, r);
+    S1(3, c);
+    if (S0(102) != 0) {
+        c = S3(41, 2, 1, 0);
+        r = S3(49, c, address(80), 16);
+        check("ports below 1024 are for the administrator", r == -13, r);
+        S1(3, c);
+    }
+    int a = S3(41, 2, 2, 0), b = S3(41, 2, 2, 0);
+    S3(49, a, address(0), 16);
+    S3(49, b, address(0), 16);
+    u8 from[16]; u32 n = 16;
+    r = S6(44, a, "ping", 4, 0, address(port_of(b)), 16);
+    long got = S6(45, b, back, 100, 0, from, &n);
+    check("UDP", r == 4 && got == 4 && back[0] == 'p' && (from[2] << 8 | from[3]) == port_of(a), got);
+    long limit[2] = {0, 50000};
+    S6(54, b, 1, 20, limit, 16, 0);
+    r = S6(45, b, back, 100, 0, 0, 0);
+    check("a receive timeout gives EAGAIN", r == -11, r);
+    int pair[2];
+    r = S4(53, 1, 1, 0, pair);
+    S3(1, pair[0], "ab", 2);
+    S3(1, pair[1], "cde", 3);
+    long x = S3(0, pair[1], back, 9), y = S3(0, pair[0], back, 9);
+    S1(3, pair[0]);
+    check("socketpair", r == 0 && x == 2 && y == 3 && S3(0, pair[1], back, 9) == 0, r);
+    int ep = S1(291, 0), ev = S2(290, 0, 0x800);
+    struct { u32 events; u64 data; } __attribute__((packed)) e = {1, 77}, o = {0, 0};
+    r = S4(233, ep, 1, ev, &e);
+    long none = S4(232, ep, &o, 1, 20);
+    pid = S0(57);
+    u64 one = 3;
+    if (pid == 0) { u64 nap[2] = {0, 50000000}; S2(35, nap, 0); S3(1, ev, &one, 8); S1(231, 0); }
+    long some = S4(232, ep, &o, 1, 5000);
+    one = 0;
+    S3(0, ev, &one, 8);
+    check("epoll and eventfd", r == 0 && none == 0 && some == 1 && o.data == 77 && one == 3 && S3(0, ev, &one, 8) == -11, some);
+    status_of(pid);
+    u64 set[16] = {0}, wait[2] = {0, 30000};
+    set[a / 64] |= 1ul << (a % 64);
+    r = S6(23, a + 1, set, 0, 0, wait, 0);
+    memset(set, 0, sizeof set);
+    set[a / 64] |= 1ul << (a % 64);
+    long w = S6(23, a + 1, 0, set, 0, 0, 0);
+    check("select", r == 0 && w == 1, r);
+    r = S3(1, 1, 0x40003F000000, 10);
+    check("a pointer to missing memory gives EFAULT", r == -14, r);
+}
 
 __attribute__((used)) static void start(u64 *sp) {
     long argc = sp[0];
@@ -220,12 +370,26 @@ __attribute__((used)) static void start(u64 *sp) {
     long nr = S2(35, longer, 0);
     S2(228, 1, t2);
     check("a signal interrupts sleeping", nr == -4 && t2[0] - t1[0] < 3 && status_of(pid) == 0, nr);
+    handle(14, (void *)here((char *)on_signal), 0);
+    long every[4] = {0, 50000, 0, 50000};
+    int rings = caught_twice;
+    S3(38, 0, every, 0);
+    for (int i = 0; i < 3; i++) S0(34);
+    memset(every, 0, sizeof every);
+    S3(38, 0, every, 0);
+    check("setitimer rings three times", caught == 14 && caught_twice == rings + 3, caught_twice - rings);
+    pid = S0(57);
+    if (pid == 0) { handle(14, 0, 0); S1(37, 1); for (;;) ; }
+    check("alarm ends a program that never sleeps", status_of(pid) == 14, 0);
     handle(17, (void *)1, 0);
     int forks = 0;
     for (; forks < 200; forks++) { pid = S0(57); if (pid == 0) S1(231, 0); if (pid < 0) { S2(35, nap, 0); forks--; } }
     check("200 forks", forks == 200, forks);
+    handle(17, 0, 0);
+    thread_tests();
+    socket_tests();
     say(failed ? "SOME TESTS FAILED\n" : "all Linux tests passed\n");
     S1(231, failed ? 1 : 0);
 }
 
-__asm__(".globl _start\n_start:\n xor %ebp, %ebp\n mov %rsp, %rdi\n and $-16, %rsp\n call start\n hlt\n");
+ENTRY
