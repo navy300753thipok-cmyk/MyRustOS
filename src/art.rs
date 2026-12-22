@@ -1,7 +1,7 @@
 // art.rs — ไอคอนภาพและพื้นหลังของ desktop (วาดเองทั้งหมดด้วย tools/make_art.py)
 //
 // แนวคิด:
-// - ไอคอนแต่ละตัวเก็บเป็นภาพโปร่งแสงสี่ขนาด: จุดหนึ่งมีสีกับ "ความทึบ" (alpha) ขอบไอคอนจึงกลืนกับพื้นทุกสี
+// - ไอคอนแต่ละตัวเก็บเป็นภาพโปร่งแสงห้าขนาด: จุดหนึ่งมีสีกับ "ความทึบ" (alpha) ขอบไอคอนจึงกลืนกับพื้นทุกสี
 //   สีคูณ alpha ไว้แล้ว (premultiplied) ตอนวาดเหลือแค่ สีใหม่ = ไอคอน + พื้น x (1 - alpha)
 // - พื้นหลังเป็น JPEG ถอดในงานเบื้องหลังครั้งเดียว แล้วเก็บเป็นภาพขนาดเท่าจอ: วาดใหม่ = ก๊อปแถว ไม่ต้องคำนวณ
 // - ทุกคอร์วาดพร้อมกัน ภาพจึงต้องอยู่นิ่งตลอดไป (leak) และประกาศว่าพร้อมด้วยตัวแปร atomic
@@ -13,8 +13,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-const SIZES: [usize; 4] = [18, 28, 44, 56];
-const EACH: usize = (18 * 18 + 28 * 28 + 44 * 44 + 56 * 56) * 4;
+const SIZES: [usize; 5] = [18, 28, 44, 56, 88]; // ตัวสุดท้ายเป็นต้นแบบของไอคอนที่กำลังขยายใน Dock
+const EACH: usize = (18 * 18 + 28 * 28 + 44 * 44 + 56 * 56 + 88 * 88) * 4;
 const COUNT: usize = 29;
 const FIRST: u32 = 0xE800; // ไอคอนภาพแทนด้วยตัวอักษรช่วงนี้ (ช่วง "ใช้ส่วนตัว" ของ Unicode) ส่งผ่าน (Rgb, char) เดิมได้เลย
 
@@ -52,19 +52,31 @@ pub fn init() {
 
 // วาดไอคอนกลางกรอบ size x size (ขนาดที่มีใกล้ที่สุดที่ไม่ล้น) คืน false = ตัวอักษรนี้ไม่ใช่ไอคอนภาพ
 pub fn draw(c: &mut Canvas, x: i32, y: i32, size: i32, letter: char) -> bool {
+    let which = SIZES.iter().rposition(|&s| s as i32 <= size).unwrap_or(0);
+    let Some(pixels) = picture(letter, which) else { return false };
+    let side = SIZES[which] as i32;
+    let inset = (size - side) / 2;
+    c.draw_rgba(x + inset, y + inset, side, pixels);
+    true
+}
+
+// ขนาดไหนก็ได้ถึง 88: ย่อจากภาพใหญ่สุด (Dock ขยายไอคอนทีละพิกเซล)
+pub fn draw_scaled(c: &mut Canvas, x: i32, y: i32, size: i32, letter: char) -> bool {
+    let Some(pixels) = picture(letter, SIZES.len() - 1) else { return false };
+    c.draw_rgba_scaled(x, y, size, SIZES[SIZES.len() - 1], pixels);
+    true
+}
+
+fn picture(letter: char, which: usize) -> Option<&'static [u8]> {
     let index = (letter as u32).wrapping_sub(FIRST) as usize;
     let data = ICONS.load(Ordering::Acquire);
     if index >= COUNT || data.is_null() {
-        return false;
+        return None;
     }
-    let which = SIZES.iter().rposition(|&s| s as i32 <= size).unwrap_or(0);
     let side = SIZES[which];
     let start = index * EACH + SIZES[..which].iter().map(|s| s * s * 4).sum::<usize>();
     // SAFETY: init เก็บก้อนยาว COUNT * EACH ไว้ตลอดไปและไม่มีใครแก้ start + ภาพนี้อยู่ในก้อนเสมอ
-    let pixels = unsafe { core::slice::from_raw_parts(data.add(start), side * side * 4) };
-    let inset = (size - side as i32) / 2;
-    c.draw_rgba(x + inset, y + inset, side as i32, pixels);
-    true
+    Some(unsafe { core::slice::from_raw_parts(data.add(start), side * side * 4) })
 }
 
 // ---------- พื้นหลัง ----------

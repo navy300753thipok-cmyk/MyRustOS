@@ -48,7 +48,7 @@
 <pre id="out"></pre>
 <script>
 (async () => {
-  const sizes = [18, 28, 44, 56], defs = document.getElementById('defs').outerHTML;
+  const sizes = [18, 28, 44, 56, 88], defs = document.getElementById('defs').outerHTML;
   let out = '';
   for (const svg of document.querySelectorAll('#icons > svg')) {
     const code = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="448" height="448">${defs}${svg.innerHTML}</svg>`;

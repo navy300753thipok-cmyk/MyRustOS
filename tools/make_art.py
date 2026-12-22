@@ -12,7 +12,7 @@ import base64, os, struct, subprocess, sys, tempfile, zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-SIZES = (18, 28, 44, 56)
+SIZES = (18, 28, 44, 56, 88)
 
 
 def run(name):

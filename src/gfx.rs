@@ -382,6 +382,42 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    // แบบเดียวกับ draw_rgba แต่ย่อ/ขยายเป็น size (ไม่เกิน 96) จุดปลายทาง = เฉลี่ยสี่จุดต้นทางรอบ ๆ ตามระยะ (bilinear)
+    pub fn draw_rgba_scaled(&mut self, x: i32, y: i32, size: i32, side: usize, pixels: &[u8]) {
+        let r = Rect::new(x, y, size, size).intersect(self.clip);
+        if r.is_empty() || !(1..=96).contains(&size) || side < 2 || pixels.len() < side * side * 4 {
+            return;
+        }
+        // ตำแหน่งในภาพต้นทาง: (จุดซ้าย, เศษ 0-255) คำนวณครั้งเดียวใช้ได้ทั้งแนวนอนและแนวตั้ง
+        let mut place = [(0usize, 0u32); 96];
+        for (i, p) in place[..size as usize].iter_mut().enumerate() {
+            let at = ((2 * i + 1) * side * 128 / size as usize).saturating_sub(128).min((side - 1) * 256 - 1);
+            *p = (at / 256, (at % 256) as u32);
+        }
+        for row in r.y..r.bottom() {
+            let (sy, fy) = place[(row - y) as usize];
+            let start = self.at(r.x, row);
+            for i in 0..r.w as usize {
+                let (sx, fx) = place[i + (r.x - x) as usize];
+                let at = (sy * side + sx) * 4;
+                let below = at + side * 4;
+                let one = |k: usize| {
+                    let top = pixels[at + k] as u32 * (256 - fx) + pixels[at + 4 + k] as u32 * fx;
+                    let low = pixels[below + k] as u32 * (256 - fx) + pixels[below + 4 + k] as u32 * fx;
+                    (top * (256 - fy) + low * fy + 32768) >> 16
+                };
+                let a = one(3);
+                if a == 0 {
+                    continue;
+                }
+                let p = &mut self.pixels[start + i];
+                let old = self.format.decode(*p);
+                let mix = |new: u32, old: u8| (new + old as u32 * (255 - a) / 255).min(255) as u8;
+                *p = self.format.encode(Rgb(mix(one(2), old.0), mix(one(1), old.1), mix(one(0), old.2)));
+            }
+        }
+    }
+
     // สี่เหลี่ยมโปร่งแสงมุมโค้งเรียบ (จุดตรงขอบโค้งจางตามส่วนที่ถูกทับจริง)
     pub fn blend_round(&mut self, r: Rect, radius: i32, color: Rgb, alpha: u32) {
         let radius = radius.min(r.w / 2).min(r.h / 2).max(0);

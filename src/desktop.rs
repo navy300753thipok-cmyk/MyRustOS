@@ -45,6 +45,8 @@ const BAR_H: i32 = 28; // แถบเมนูบนสุดของจอ
 const DOCK_H: i32 = 62;
 const DOCK_GAP: i32 = 8; // Dock ลอยห่างจากขอบล่าง
 const DOCK_SPACE: i32 = DOCK_H + DOCK_GAP + 6; // ความสูงที่หน้าต่างขยายเต็มจอต้องเว้นไว้
+const DOCK_GROW: i32 = 26; // ไอคอนใต้เมาส์ใหญ่ขึ้นได้กี่พิกเซล
+const DOCK_REACH: i32 = 130; // ไอคอนไกลจากเมาส์เท่านี้ไม่ขยาย
 const DOCK_SPLIT: i32 = 14; // ช่องที่มีเส้นคั่นก่อนถังขยะ
 const DOCK_ICON: i32 = 44;
 const DOCK_PAD: i32 = 8; // ช่องว่างรอบไอคอนใน Dock
@@ -498,6 +500,10 @@ pub struct Desktop {
     start_open: bool,
     anim: Option<Anim>,
     meter: Meter,
+    dock_zoom: i32, // Dock กำลังขยายแค่ไหน 0-256 (ค่อย ๆ เปลี่ยนตอนเมาส์เข้า/ออก)
+    dock_x: i32,    // เมาส์อยู่ตรงไหนของ Dock
+    dock_slow: u32,
+    dock_time: u64,
     pixel_format: Option<PixelFormat>, // แบบสีของจอ (รู้หลังวาดครั้งแรก)
     start_search: String,
     start_found: Vec<Found>,
@@ -554,6 +560,10 @@ impl Desktop {
             start_open: false,
             anim: None,
             meter: Meter::new(),
+            dock_zoom: 0,
+            dock_x: 0,
+            dock_slow: 0,
+            dock_time: 0,
             pixel_format: None,
             start_search: String::new(),
             start_found: Vec::new(),
@@ -726,16 +736,74 @@ impl Desktop {
         items
     }
 
-    // แผ่นของ Dock: กลางจอ กว้างตามจำนวนไอคอน (เมนูแอป + แอป + ถังขยะ)
-    fn dock_rect(&self) -> Rect {
-        let w = (self.dock_items().len() as i32 + 2) * DOCK_STEP + DOCK_SPLIT + 8;
+    // แผ่นของ Dock ตอนไม่มีเมาส์: กลางจอ กว้างตามจำนวนไอคอน (เมนูแอป + แอป + ถังขยะ)
+    fn dock_rest(&self, count: i32) -> Rect {
+        let w = count * DOCK_STEP + DOCK_SPLIT + 8;
         Rect::new(((self.width - w) / 2).max(4), self.height - DOCK_GAP - DOCK_H, w, DOCK_H)
+    }
+
+    // แผ่นของ Dock ตอนนี้ + (x, ขนาด) ของไอคอนทุกตัว
+    // ไอคอนใกล้เมาส์ใหญ่ขึ้นและดันตัวอื่นออกไปสองข้าง โดยจุดที่เมาส์ชี้อยู่กับที่เสมอ:
+    //   ส่วนที่งอกของไอคอนทางซ้ายดันไปทางซ้าย ทางขวาดันไปทางขวา ตัวที่ชี้อยู่แบ่งตามตำแหน่งเมาส์ในตัวมัน
+    fn dock_layout(&self) -> (Rect, Vec<(i32, i32)>) {
+        let count = self.dock_items().len() as i32 + 2;
+        let rest = self.dock_rest(count);
+        let (mut icons, mut grown, mut left) = (Vec::with_capacity(count as usize), 0, 0);
+        for i in 0..count {
+            let start = rest.x + 4 + i * DOCK_STEP + if i == count - 1 { DOCK_SPLIT } else { 0 };
+            let far = (self.dock_x - start - DOCK_STEP / 2).abs();
+            // ใกล้ = 256 ไกล = 0 แล้วทำให้โค้งนุ่ม (smoothstep: 3t² - 2t³)
+            let t = (256 - far * 256 / DOCK_REACH).max(0);
+            let extra = DOCK_GROW * (t * t / 256 * (768 - 2 * t) / 256) * self.dock_zoom / 65536;
+            left += extra * (self.dock_x - start).clamp(0, DOCK_STEP) / DOCK_STEP;
+            icons.push((start + (DOCK_STEP - DOCK_ICON) / 2 + grown, DOCK_ICON + extra));
+            grown += extra;
+        }
+        for (x, _) in &mut icons {
+            *x -= left;
+        }
+        (Rect::new(rest.x - left, rest.y, rest.w + grown, rest.h), icons)
+    }
+
+    // เมาส์ขยับหรือเวลาเดิน: Dock ควรขยายไหม (ticks = ผ่านมากี่ tick, 0 = แค่เมาส์ขยับ)
+    fn update_dock(&mut self, ticks: i32) {
+        let rest = self.dock_rest(self.dock_items().len() as i32 + 2);
+        let (x, y) = (self.pointer_x, self.pointer_y);
+        let top = rest.y - if self.dock_zoom > 0 { DOCK_GROW - DOCK_PAD } else { 0 };
+        let quiet = self.login.is_none() && self.drag.is_none() && self.menu.is_none() && self.switcher.is_none() && !self.start_open;
+        let near = quiet && self.meter.allowed() && y >= top && x >= rest.x && x < rest.right();
+        if !near && self.dock_zoom == 0 {
+            return;
+        }
+        let old = (self.dock_paint(), self.dock_zoom, self.dock_x);
+        if near {
+            if self.dock_zoom == 0 {
+                self.dock_slow = 0;
+            }
+            self.dock_x = x;
+        }
+        self.dock_zoom = (self.dock_zoom + if near { 32 } else { -32 } * ticks).clamp(0, 256);
+        if (old.1, old.2) != (self.dock_zoom, self.dock_x) {
+            let area = old.0.union(self.dock_paint());
+            self.mark(area);
+        }
+    }
+
+    // ส่วนที่ต้องวาดใหม่ตอน Dock ขยาย: แผ่น + ไอคอนที่โผล่พ้นขึ้นไป + ป้ายชื่อ
+    fn dock_paint(&self) -> Rect {
+        let bar = self.dock_rect();
+        let y = bar.y - 56;
+        Rect::new(bar.x - 70, y, bar.w + 140, self.height - y)
+    }
+
+    fn dock_rect(&self) -> Rect {
+        self.dock_layout().0
     }
 
     // ส่วนล่างของจอที่ต้องวาดใหม่เมื่อ Dock เปลี่ยน (รวมเงาและป้ายชื่อที่ลอยอยู่ข้างบน)
     // กว้างเต็มจอ เพราะ Dock ที่เพิ่งแคบลงทิ้งรอยเดิมไว้ข้าง ๆ
     fn dock_area(&self) -> Rect {
-        let y = self.dock_rect().y - 36;
+        let y = self.dock_rect().y - 56;
         Rect::new(0, y, self.width, self.height - y)
     }
 
@@ -743,6 +811,7 @@ impl Desktop {
     fn on_bars(&self, x: i32, y: i32) -> bool {
         let dock = self.dock_rect();
         self.menu_bar().contains(x, y) || Rect::new(dock.x, dock.y, dock.w, self.height - dock.y).contains(x, y)
+            || (self.dock_zoom > 0 && y >= BAR_H && self.taskbar_targets().iter().any(|(r, _)| r.contains(x, y))) // ไอคอนที่ขยายพ้นแผ่น
     }
 
     // หน้าต่างที่รับแป้นพิมพ์: ตัวบนสุดที่ไม่ได้ย่อ
@@ -1327,6 +1396,7 @@ impl Desktop {
             self.release(); // เพิ่งปล่อย
         }
         self.left_down = left;
+        self.update_dock(0);
         self.update_hot();
 
         if event.wheel != 0 {
@@ -2347,6 +2417,15 @@ impl Desktop {
 
     pub fn animate(&mut self, now: u64) {
         self.step_anim(now);
+        let ticks = now.saturating_sub(self.dock_time).min(4) as i32;
+        self.dock_time = now;
+        if ticks > 0 {
+            let before = self.dock_zoom;
+            self.update_dock(ticks);
+            if self.dock_zoom != before {
+                self.update_hot(); // ไอคอนขยับไปใต้เมาส์แล้ว ทั้งที่เมาส์อยู่กับที่
+            }
+        }
         let mut changed = NO_RECT;
         // Task Manager ต้องรู้ว่ามีหน้าต่างอะไรบ้าง: รวบรวมก่อน (ข้างในลูปยืม windows แบบแก้ไขอยู่ ถามซ้อนไม่ได้)
         let mut open_windows = Vec::new();
@@ -2509,8 +2588,16 @@ impl Desktop {
                 self.pixel_format = Some(screen.format());
                 self.meter.start();
             }
-            if let Some(anim) = &mut self.anim {
-                self.meter.frame(anim, crate::anim::cycles() - began);
+            if self.anim.is_some() || self.dock_zoom > 0 {
+                let late = self.meter.frame(crate::anim::cycles() - began);
+                let slow = match &mut self.anim {
+                    Some(anim) => &mut anim.slow,
+                    None => &mut self.dock_slow,
+                };
+                *slow += late as u32;
+                if late && *slow >= 2 {
+                    self.meter.pause();
+                }
             }
         }
         // ลบลูกศรตัวเก่า (ก๊อปฉากเดิมจาก back buffer กลับมา) แล้ววาดตัวใหม่
@@ -2683,14 +2770,17 @@ impl Desktop {
         let lang = small(sound.x, 42);
         out.extend([(clock, Target::Clock), (net, Target::Net), (sound, Target::Sound), (lang, Target::Language)]);
         // Dock: แต่ละไอคอนกินลงไปถึงขอบล่างของจอ (ลากเมาส์ลงสุดแล้วคลิกได้เลย ไม่ต้องเล็ง)
-        let dock = self.dock_rect();
-        let h = self.height - dock.y;
-        let at = |i: i32, extra: i32| Rect::new(dock.x + 4 + i * DOCK_STEP + (DOCK_STEP - DOCK_ICON) / 2 + extra, dock.y, DOCK_ICON, h);
-        out.push((at(0, 0), Target::Start));
+        let (dock, icons) = self.dock_layout();
+        let at = |i: usize| {
+            let (x, size) = icons[i];
+            let y = dock.y + (DOCK_PAD + DOCK_ICON - size).min(0);
+            Rect::new(x, y, size, self.height - y)
+        };
+        out.push((at(0), Target::Start));
         let apps = self.dock_items();
-        out.push((at(apps.len() as i32 + 1, DOCK_SPLIT), Target::Trash));
+        out.push((at(apps.len() + 1), Target::Trash));
         for (i, kind) in apps.into_iter().enumerate() {
-            out.push((at(i as i32 + 1, 0), Target::Dock(kind)));
+            out.push((at(i + 1), Target::Dock(kind)));
         }
         out
     }
@@ -2701,7 +2791,7 @@ impl Desktop {
 
     // พื้นที่ที่ต้องวาดใหม่เมื่อไฮไลต์เปลี่ยน: ไอคอนใน Dock มีป้ายชื่อลอยอยู่ข้างบน ต้องรวมไปด้วย
     fn hot_area(&self, r: Rect) -> Rect {
-        if r.y == self.dock_rect().y {
+        if r.bottom() == self.height { // มีแต่ไอคอนใน Dock ที่กรอบยาวถึงขอบล่างของจอ
             Rect::new(r.x - 90, r.y - 34, r.w + 180, r.h + 34)
         } else {
             r
@@ -2754,9 +2844,13 @@ impl Desktop {
             let hover = self.hot == Some(r);
             // ไอคอนใหญ่ที่เมาส์ชี้อยู่ยกขึ้น + ป้ายชื่อลอยข้างบน
             let icon = |c: &mut Canvas, look: (Rgb, char), lifted: bool, name: &str| {
-                draw_icon(c, r.x, bar.y + DOCK_PAD - if lifted { 5 } else { 0 }, DOCK_ICON, look);
+                // ขยายอยู่แล้วไม่ต้องยกอีก (ยก = ทางสำรองของเครื่องที่ช้า)
+                let y = bar.y + DOCK_PAD + DOCK_ICON - r.w - if lifted && self.dock_zoom == 0 { 5 } else { 0 };
+                if r.w == DOCK_ICON || !art::draw_scaled(c, r.x, y, r.w, look.1) {
+                    draw_icon(c, r.x, y, r.w, look);
+                }
                 if hover && !self.start_open {
-                    draw_tooltip(c, r, bar.y, name);
+                    draw_tooltip(c, r, y.min(bar.y), name);
                 }
             };
             let glow = |c: &mut Canvas, on: bool| {
@@ -4031,7 +4125,7 @@ fn draw_panel(c: &mut Canvas, r: Rect) {
 // ป้ายชื่อลอยเหนือไอคอนใน Dock
 fn draw_tooltip(c: &mut Canvas, r: Rect, dock_y: i32, name: &str) {
     let w = text_width(name) + 16;
-    let tip = Rect::new(r.x + DOCK_ICON / 2 - w / 2, dock_y - 30, w, 24);
+    let tip = Rect::new(r.x + r.w / 2 - w / 2, dock_y - 30, w, 24);
     blend_round(c, tip, PANEL, 235);
     c.draw_text(tip.x + 8, tip.y + 4, name, TASKBAR_TEXT);
 }

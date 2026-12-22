@@ -21,7 +21,7 @@ pub struct Anim {
     to: (Rect, u32),
     start: u64,
     length: u64,
-    slow: u32,
+    pub slow: u32,
 }
 
 impl Anim {
@@ -78,8 +78,12 @@ impl Meter {
         crate::pic::ticks() >= self.paused_until
     }
 
-    // วาดเฟรมของแอนิเมชันเสร็จ ใช้ไปกี่รอบ CPU
-    pub fn frame(&mut self, anim: &mut Anim, used: u64) {
+    pub fn pause(&mut self) {
+        self.paused_until = crate::pic::ticks() + PAUSE;
+    }
+
+    // วาดเฟรมที่มีของเคลื่อนไหวเสร็จ ใช้ไป used รอบ CPU คืน true = ช้าเกินไป
+    pub fn frame(&mut self, used: u64) -> bool {
         let now = crate::pic::ticks();
         let per_tick = cycles().saturating_sub(self.first.0) / now.saturating_sub(self.first.1).max(1);
         let us = used * (1_000_000 / crate::pic::TIMER_HZ) / per_tick.max(1);
@@ -87,10 +91,7 @@ impl Meter {
         self.worst = self.worst.max(us);
         if us > SLOW_US {
             self.late += 1;
-            anim.slow += 1;
-            if anim.slow >= 2 {
-                self.paused_until = now + PAUSE;
-            }
         }
+        us > SLOW_US
     }
 }
