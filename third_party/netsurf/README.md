@@ -91,4 +91,4 @@ A script that runs longer than 10 seconds is stopped; the page freezes until the
 
 Does not work: modern syntax (`let` in all forms, arrow functions, template strings, classes, modules, async), `fetch`/XMLHttpRequest,
 `localStorage`, `input`/`change`/`submit` events, canvas beyond the basics, relayout of pages with frames or iframes.
-So sites built as JavaScript apps (YouTube, Facebook, Gmail) still do not work here; the Web app (`tools/webhost.py`) shows those.
+So sites built as JavaScript apps (YouTube, Facebook, Gmail) still do not work here.

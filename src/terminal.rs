@@ -113,7 +113,7 @@ User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  ./FILE [ARGS]  (Ctrl+C stops)
 Linux programs (64-bit, PIE): ./FILE works too, linuxtest checks the support
 Apps: store (App Store), tools (commands from Linux Tools), cal [M Y], wallpaper [NAME]
-Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], netsurf [URL or words], web [URL]
+Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], netsurf [URL or words]
 Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears
 Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 ";
@@ -123,7 +123,7 @@ const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
     "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
-    "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf", "web",
+    "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf",
 ];
 
 // บรรทัดนี้ต้องให้ shell จริงทำไหม: มีท่อ | (นอกเครื่องหมายคำพูด) หรือใช้ > < && ; กับคำสั่งจากชุดเครื่องมือ
@@ -172,7 +172,6 @@ pub enum Request {
     Store,
     Wallpaper(usize),
     Browser(Option<String>),
-    Web(Option<String>), // แอป Web (เว็บหน้าตาจริงผ่าน webhost)
     Settings(crate::settings::Page),
     Files(String), // เปิดแอป Files ที่โฟลเดอร์นี้
     View(String),  // เปิดรูปใน Image Viewer
@@ -1608,10 +1607,6 @@ impl Terminal {
             "browser" | "netsurf" => {
                 let address = if args.is_empty() { None } else { Some(String::from(args)) };
                 self.request = Some(Request::Browser(address));
-            }
-            "web" => {
-                let address = if args.is_empty() { None } else { Some(String::from(args)) };
-                self.request = Some(Request::Web(address));
             }
             "wget" if !args.is_empty() => {
                 let mut words = args.split_whitespace();

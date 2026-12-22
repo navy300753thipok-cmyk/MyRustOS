@@ -26,7 +26,6 @@ mod users;
 mod login;
 mod usb_storage;
 mod viewer;
-mod webview;
 mod usergfx;
 mod programs;
 mod profile;

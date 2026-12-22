@@ -14,7 +14,6 @@ use crate::appstore::{self, Store};
 use crate::viewer::{self, Viewer};
 use crate::audio;
 use crate::player::{self, Player};
-use crate::webview::{self, WebView};
 use crate::login::Login;
 use crate::users::{self, User};
 use crate::usergfx::{self, UserWin};
@@ -93,7 +92,6 @@ enum App {
     Settings(Settings),
     Viewer(Viewer),
     Player(Player),
-    Web(WebView),
     User(UserWin), // หน้าต่างของโปรแกรมผู้ใช้ (ring 3) ภาพมาจาก usergfx
 }
 
@@ -109,7 +107,6 @@ enum AppKind {
     Settings,
     Viewer,
     Player,
-    Web,
     User,
 }
 
@@ -117,7 +114,7 @@ impl AppKind {
     // แอปที่ปรับขนาดได้ (วาดตามขนาดหน้าต่าง) ตัวอื่นขนาดตายตัว เช่นเกม เครื่องคิดเลข
     // ปุ่มขยายของแอปขนาดตายตัวเป็นสีเทากดไม่ได้ เหมือนกล่องโต้ตอบใน Windows
     fn resizable(self) -> bool {
-        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::NetSurf | AppKind::Viewer | AppKind::Player | AppKind::Web | AppKind::User | AppKind::TaskManager | AppKind::Settings | AppKind::Store | AppKind::App(_))
+        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::NetSurf | AppKind::Viewer | AppKind::Player | AppKind::User | AppKind::TaskManager | AppKind::Settings | AppKind::Store | AppKind::App(_))
     }
 
     fn name(self) -> &'static str {
@@ -132,7 +129,6 @@ impl AppKind {
             AppKind::Settings => "Settings",
             AppKind::Viewer => "Image Viewer",
             AppKind::Player => "Music",
-            AppKind::Web => "Web",
             AppKind::User => "Program",
         }
     }
@@ -150,7 +146,6 @@ impl AppKind {
             AppKind::Settings => Icon::Settings,
             AppKind::Viewer => Icon::Viewer,
             AppKind::Player => Icon::Music,
-            AppKind::Web => Icon::Web,
             AppKind::User => Icon::Program,
         }
         .look()
@@ -292,7 +287,6 @@ impl Window {
             App::Files(f) => f.resize(c.w, c.h),
             App::Viewer(v) => v.resize(c.w, c.h),
             App::Player(p) => p.resize(c.w, c.h),
-            App::Web(w) => w.resize(c.w, c.h),
             App::User(u) => u.resize(c.w, c.h),
         }
     }
@@ -392,10 +386,9 @@ struct DesktopIcon {
 }
 
 // แอปที่ปักไว้ใน Dock (หน้าต่างของแอปอื่นที่เปิดอยู่ต่อท้ายให้เอง)
-const DOCK_APPS: [AppKind; 8] = [
+const DOCK_APPS: [AppKind; 7] = [
     AppKind::Files,
     AppKind::Terminal,
-    AppKind::Web,
     AppKind::NetSurf,
     AppKind::Editor,
     AppKind::Store,
@@ -867,7 +860,6 @@ impl Desktop {
             }
             AppKind::Settings => self.open_settings(Page::Home),
             AppKind::NetSurf => self.open_browser(None),
-            AppKind::Web => self.open_web(None),
             AppKind::User => self.open_terminal_app(),
             AppKind::Viewer | AppKind::Player => self.open(AppKind::Files), // เลือกรูปจาก Files ก่อน
         }
@@ -1068,13 +1060,6 @@ impl Desktop {
             None => String::from("netsurf"),
         };
         self.start_task(AppKind::NetSurf, "netsurf", args, move || elf.to_vec());
-    }
-
-    // แอป Web: หน้าเว็บวาดโดย Edge บนเครื่องที่รัน tools/webhost.py (ดู webview.rs)
-    fn open_web(&mut self, address: Option<String>) {
-        let w = WebView::new(address);
-        let title = w.title();
-        self.open_window(AppKind::Web, &title, App::Web(w), webview::PIXEL_WIDTH, webview::PIXEL_HEIGHT);
     }
 
     // หน้าต่างของโปรแกรมผู้ใช้: เปิดอันที่โปรแกรมเพิ่งสร้าง, วาดส่วนที่โปรแกรมส่งภาพมา, ปิดอันที่โปรแกรมเลิกใช้
@@ -1552,7 +1537,6 @@ impl Desktop {
                 match &mut win.app {
                     App::Editor(e) => e.drag_to(px - c.x, py - c.y),
                     App::Terminal(t) => t.drag_to(px - c.x, py - c.y),
-                    App::Web(w) => w.drag_to(px - c.x, py - c.y),
                     App::User(u) => u.mouse(usergfx::MOVE, px - c.x, py - c.y, 1),
                     _ => {}
                 }
@@ -1617,13 +1601,10 @@ impl Desktop {
             return;
         }
         let (px, py) = (self.pointer_x, self.pointer_y);
-        // ปล่อยปุ่มหลังกดบนหน้าเว็บของแอป Web = ส่ง "ปล่อยเมาส์" ไปให้ Edge
+        // ปล่อยปุ่มหลังกดในหน้าต่างของโปรแกรม = บอกโปรแกรมว่าปล่อยแล้ว
         if let Some(Drag::Select { slot }) = self.drag {
             if let Some(Some(win)) = self.windows.get_mut(slot) {
                 let c = win.content();
-                if let App::Web(w) = &mut win.app {
-                    w.release(px - c.x, py - c.y);
-                }
                 if let App::User(u) = &win.app {
                     u.mouse(usergfx::UP, px - c.x, py - c.y, 1);
                 }
@@ -1882,7 +1863,6 @@ impl Desktop {
                             App::Store(s) => store_action = s.click(cx, cy),
                             App::Settings(s) => settings_action = s.click(cx, cy, crate::pic::ticks()),
                             App::TaskManager(t) => task_action = t.click(cx, cy),
-                            App::Web(w) => select = w.click(cx, cy), // กดบนหน้าเว็บ = ส่งการลากต่อ
                             App::User(u) => {
                                 u.mouse(usergfx::DOWN, cx, cy, 1);
                                 select = true; // ลากต่อ = MOVE กดค้าง, ปล่อย = UP (ใน release)
@@ -1928,7 +1908,7 @@ impl Desktop {
             None => &["Edit", "View"],
             Some(AppKind::Terminal | AppKind::Editor) => &["Edit"],
             Some(AppKind::Files) => &["Edit", "Go"],
-            Some(AppKind::Viewer | AppKind::Web) => &["View"],
+            Some(AppKind::Viewer) => &["View"],
             Some(AppKind::Player) => &["Controls"],
             Some(_) => &[],
         });
@@ -2132,7 +2112,6 @@ impl Desktop {
                 item("Trash", "", MenuCmd::OpenTrash, true),
             ],
             ("View", App::Viewer(_)) => vec![key("Next picture", "Right", Key::Right, true), key("Previous picture", "Left", Key::Left, true)],
-            ("View", _) => vec![key("Reload", "Ctrl+R", Key::Ctrl('r'), true), key("Go to address", "Ctrl+L", Key::Ctrl('l'), true)],
             ("Controls", _) => vec![
                 key("Play / Pause", "Space", Key::Char(' '), true),
                 separator(),
@@ -2251,10 +2230,6 @@ impl Desktop {
         let c = win.content();
         let (wx, wy) = (self.pointer_x - c.x, self.pointer_y - c.y);
         let moved = match &mut win.app {
-            App::Web(w) => {
-                w.wheel(wx, wy, lines);
-                false // ภาพใหม่จาก Edge จะมาเอง ไม่ต้องวาดตอนนี้
-            }
             App::User(u) => {
                 push_wheel(u, wx, wy, lines);
                 false
@@ -2592,7 +2567,6 @@ impl Desktop {
                         win.title = title;
                     }
                 }
-                App::Web(w) => w.key(key),
                 App::User(u) => u.key(key),
                 App::Settings(s) => s.key(key),
                 App::TaskManager(t) => task_action = t.key(key),
@@ -2633,7 +2607,6 @@ impl Desktop {
             Some(Request::TaskManager) => self.open(AppKind::TaskManager),
             Some(Request::Wallpaper(index)) => self.set_wallpaper(index),
             Some(Request::Browser(address)) => self.open_browser(address),
-            Some(Request::Web(address)) => self.open_web(address),
             Some(Request::Settings(page)) => self.open_settings(page),
             Some(Request::Files(dir)) => self.open_files(&dir),
             None => {}
@@ -2716,13 +2689,6 @@ impl Desktop {
                     let changed = p.update(now);
                     if changed && p.title() != win.title {
                         win.title = p.title();
-                    }
-                    changed
-                }
-                App::Web(w) => {
-                    let changed = w.update(now);
-                    if changed && w.title() != win.title {
-                        win.title = w.title();
                     }
                     changed
                 }
@@ -3241,9 +3207,9 @@ impl Desktop {
                 MenuAction::Open(kind) => Some((String::from(kind.name()), kind)),
                 MenuAction::NextWallpaper => None,
             }).collect();
-            kinds.push((String::from(AppKind::Web.name()), AppKind::Web));
             // ชื่อที่ขึ้นต้นด้วยคำนี้มาก่อนชื่อที่แค่มีคำนี้อยู่ข้างใน
-            kinds.retain(|(name, _)| name.to_lowercase().contains(&low));
+            // พิมพ์ web หรือ browser ก็เจอ NetSurf
+            kinds.retain(|(name, kind)| name.to_lowercase().contains(&low) || (*kind == AppKind::NetSurf && "web browser".contains(&low)));
             kinds.sort_by_key(|(name, _)| !name.to_lowercase().starts_with(&low));
             found.extend(kinds.into_iter().take(4).map(|(label, kind)| Found { icon: kind.icon(), label, detail: String::from("App"), action: FoundAction::Menu(MenuAction::Open(kind)) }));
             found.extend(settings::search(&low).take(2).map(|(page, name, icon)| Found { icon: icon.look(), label: String::from(name), detail: String::from("Settings"), action: FoundAction::Page(page) }));
@@ -4526,7 +4492,6 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
             App::Settings(s) => s.draw(c, content.x, content.y),
             App::Viewer(v) => v.draw(c, content.x, content.y),
             App::Player(p) => p.draw(c, content.x, content.y),
-            App::Web(w) => w.draw(c, content.x, content.y),
             App::User(u) => u.draw(c, content.x, content.y),
         }
     }
