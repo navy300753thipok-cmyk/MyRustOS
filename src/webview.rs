@@ -331,22 +331,22 @@ impl WebView {
         let color = if self.editing.is_none() && self.url.is_empty() { DIM } else { TEXT };
         let shown = if self.fresh && self.editing.is_some() { String::from(shown.trim_end_matches('_')) } else { shown };
         // ยาวเกินช่อง = แสดงท้ายข้อความ (ตอนพิมพ์ต้องเห็นตัวที่พิมพ์ล่าสุด)
-        let room = ((f.w - 12) / 8).max(1) as usize;
-        let cells = gfx::str_cells(&shown);
-        let visible = if cells <= room {
-            &shown[..]
-        } else if self.editing.is_some() && !self.fresh {
-            &shown[gfx::byte_at_cell(&shown, cells - room)..] // ยาวเกินช่องตอนพิมพ์: เห็นท้ายข้อความ (ตัวที่เพิ่งพิมพ์)
+        let room = f.w - 12;
+        let mut visible = shown;
+        if self.editing.is_some() && !self.fresh {
+            while gfx::text_width(&visible) > room {
+                visible.remove(0); // ยาวเกินช่องตอนพิมพ์: เห็นท้ายข้อความ (ตัวที่เพิ่งพิมพ์)
+            }
         } else {
-            &shown[..gfx::byte_at_cell(&shown, room)] // ไม่ได้พิมพ์: เห็นต้นที่อยู่ (ชื่อเว็บ) แบบเบราว์เซอร์ทั่วไป
-        };
+            visible = crate::desktop::fit_text(&visible, room); // ไม่ได้พิมพ์: เห็นต้นที่อยู่ (ชื่อเว็บ)
+        }
         if self.fresh && self.editing.is_some() {
             // ทั้งข้อความถูกเลือก: พื้นสีฟ้า ตัวอักษรขาว
-            let w = (gfx::str_cells(visible) as i32 * 8).min(f.w - 8);
+            let w = gfx::text_width(&visible).min(f.w - 8);
             c.fill_rect(Rect::new(f.x + 5, f.y + 3, w + 2, 18), FOCUS_LINE);
-            c.draw_text(f.x + 6, f.y + 4, visible, Rgb(255, 255, 255));
+            c.draw_text(f.x + 6, f.y + 4, &visible, Rgb(255, 255, 255));
         } else {
-            c.draw_text(f.x + 6, f.y + 4, visible, color);
+            c.draw_text(f.x + 6, f.y + 4, &visible, color);
         }
 
         // หน้าเว็บ

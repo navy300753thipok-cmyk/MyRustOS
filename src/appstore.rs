@@ -434,8 +434,8 @@ impl Store {
         c.set_clip(saved);
 
         // แถบบน: ชื่อ + ช่องค้นหา
-        c.draw_text_scaled(x + MARGIN, y + 10, "A", ACCENT, 2);
-        c.draw_text_scaled(x + MARGIN + 16, y + 10, "PP STORE", TEXT, 2);
+        let a = c.draw_text_scaled(x + MARGIN, y + 10, "A", ACCENT, 2);
+        c.draw_text_scaled(x + MARGIN + a, y + 10, "PP STORE", TEXT, 2);
         c.fill_rect(Rect::new(x, y + TOP_H - 1, self.width, 1), EDGE);
         let s = at(self.search_rect());
         c.fill_rect(s, PANEL);

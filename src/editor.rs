@@ -520,13 +520,13 @@ impl Editor {
             }
             // เลขบรรทัด ชิดขวาในช่อง 4 ตัว
             let number = alloc::format!("{:4}", index + 1);
-            c.draw_text(x + PADDING, py, &number, GUTTER_TEXT);
+            c.draw_text_mono(x + PADDING, py, &number, GUTTER_TEXT);
             // เฉพาะส่วนที่อยู่ในหน้าต่างมอง (เลื่อนแนวนอนแล้ว)
             let line = &self.lines[index];
             let start = byte_at_cell(line, self.left);
             if start < line.len() {
                 let end = byte_at_cell(line, self.left + self.view_cols);
-                c.draw_text(text_x, py, &line[start..end], TEXT);
+                c.draw_text_mono(text_x, py, &line[start..end], TEXT);
             }
         }
         if focused {

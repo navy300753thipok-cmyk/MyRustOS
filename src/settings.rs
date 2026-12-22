@@ -59,11 +59,11 @@ const PAGES: [(Page, &str, Icon, &str); 9] = [
     // หน้า, ชื่อ, ไอคอน, คำอื่นที่คนอาจพิมพ์ค้น
     (Page::Accounts, "Accounts", Icon::Accounts, "user password login"),
     (Page::Display, "Display", Icon::Display, "screen resolution monitor"),
-    (Page::Personalization, "Personalization", Icon::Palette, "wallpaper background theme"),
+    (Page::Personalization, "Personalization", Icon::Palette, "wallpaper background theme font text"),
     (Page::Network, "Network", Icon::Network, "internet dns ip lan wifi"),
     (Page::Sound, "Sound", Icon::Sound, "volume speaker audio mute"),
     (Page::Bluetooth, "Bluetooth", Icon::Bluetooth, "wireless mouse headphones"),
-    (Page::Language, "Keyboard & Language", Icon::Keyboard, "thai english typing"),
+    (Page::Language, "Keyboard", Icon::Keyboard, "language thai english typing"),
     (Page::Storage, "Storage", Icon::Storage, "disk usb space"),
     (Page::About, "About", Icon::About, "system memory processor version"),
 ];
@@ -88,6 +88,7 @@ fn matches(page: &(Page, &str, Icon, &str), word: &str) -> bool {
 
 pub enum Action {
     Wallpaper(usize),
+    TextChanged, // สลับฟอนต์เรียบ/พิกเซล ต้องวาดใหม่ทั้งจอ
     LanguageChanged, // ป้ายภาษาบนแถบบนต้องวาดใหม่
 }
 
@@ -246,6 +247,11 @@ impl Settings {
         let w = ((b.w - 24) / 3).min(170);
         let (col, row) = (i as i32 % 3, i as i32 / 3);
         Rect::new(b.x + col * (w + 12), b.y + 70 + row * 130, w, 96)
+    }
+
+    fn text_rect(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.x + i as i32 * 190, b.y + 364, 180, 34)
     }
 
     fn language_rect(&self, i: usize) -> Rect {
@@ -454,6 +460,10 @@ impl Settings {
                     self.wallpaper = i;
                     return Some(Action::Wallpaper(i));
                 }
+                if let Some(i) = (0..2).find(|&i| self.text_rect(i).contains(x, y)) {
+                    crate::smooth::choose(i == 0);
+                    return Some(Action::TextChanged);
+                }
             }
             Page::Language => {
                 if let Some(i) = (0..2).find(|&i| self.language_rect(i).contains(x, y)) {
@@ -635,7 +645,10 @@ impl Settings {
             Page::Sound => self.draw_sound(c, x, y, b),
             Page::Bluetooth => self.draw_bluetooth(c, x, y, b),
             Page::Display => self.draw_display(c, x, y, b),
-            Page::Personalization => self.draw_papers(c, x, y, b),
+            Page::Personalization => {
+                self.draw_papers(c, x, y, b);
+                self.draw_text_choice(c, x, y, b);
+            }
             Page::Language => self.draw_language(c, x, y, b),
             Page::Storage => self.draw_storage(c, b),
             Page::Accounts => self.draw_accounts(c, x, y, b),
@@ -683,6 +696,14 @@ impl Settings {
                 c.stroke_rect(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), ACCENT);
             }
             c.draw_text(r.x + 2, r.bottom() + 6, w.name, if i == self.wallpaper { ACCENT } else { TEXT });
+        }
+    }
+
+    fn draw_text_choice(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
+        c.draw_text(b.x, b.y + 340, "Text (Terminal and Editor always use pixels)", DIM);
+        for (i, name) in ["Smooth", "Pixel"].iter().enumerate() {
+            let r = self.text_rect(i);
+            radio(c, Rect::new(r.x + x, r.y + y, r.w, r.h), name, crate::smooth::on() == (i == 0));
         }
     }
 
@@ -793,6 +814,7 @@ impl Settings {
             ("Network", String::from(crate::net::status().text())),
             ("Files", String::from(if crate::fs::on_disk() { "saved on disk" } else { "in RAM only" })),
             ("Up time", format!("{}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60)),
+            ("Fonts", String::from("Inter, Noto Sans Thai (OFL; Terminal: licenses)")),
         ];
         for (i, (label, text)) in lines.iter().enumerate() {
             let y = b.y + 128 + i as i32 * 26;

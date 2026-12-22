@@ -18,6 +18,24 @@ pub mod gfx;
 #[allow(dead_code)]
 #[path = "../../../src/theme.rs"]
 pub mod theme; // สีชุดเดียวกับแอปในเคอร์เนล
+// ฟอนต์เรียบยังมีเฉพาะในเคอร์เนล (ข้อมูล 200 KB ต่อแอปใหญ่เกินไป): ในแอป gfx.rs จึงใช้ฟอนต์พิกเซลเสมอ
+#[allow(dead_code)]
+mod smooth {
+    pub enum Face {
+        Text,
+        Bold,
+        Big,
+    }
+    pub fn on() -> bool {
+        false
+    }
+    pub fn draw(_: &mut crate::gfx::Canvas, _: i32, _: i32, _: &str, _: crate::gfx::Rgb, _: Face) -> i32 {
+        0
+    }
+    pub fn width(_: &str, _: Face) -> i32 {
+        0
+    }
+}
 mod memory;
 pub mod rtc;
 

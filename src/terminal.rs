@@ -102,6 +102,7 @@ const HELP: &str = "Commands:
 Background jobs (run while you keep working):
   primes N, sleep N, spin, crashjob, panicjob
   cores             how busy each CPU core is     gfxbench  drawing speed
+  licenses          the licences of the fonts
   id, users, su NAME, sudo COMMAND, passwd [NAME], adduser, userdel, groupadd
   chmod MODE FILE, chown USER[:GROUP] FILE   who may use a file (ls -l shows it)
   ps, kill PID, top  list tasks / stop one / open Task Manager
@@ -120,7 +121,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf", "web",
 ];
@@ -1644,6 +1645,22 @@ impl Terminal {
                     let _ = writeln!(self, "MyRustOS myos 0.1.0 x86_64");
                 } else {
                     let _ = writeln!(self, "MyRustOS");
+                }
+            }
+            "licenses" => {
+                // สัญญาของฟอนต์กำหนดให้ข้อความนี้ติดไปกับ OS: วางเป็นไฟล์แล้วเปิดใน Editor (ยาวเกินจอ Terminal)
+                let path = crate::fs::join(&users::home(), "font-licenses.txt");
+                let text = concat!(
+                    "Inter (Latin letters)\n\n", include_str!("../third_party/fonts/OFL-Inter.txt"),
+                    "\n\n==========\n\nNoto Sans Thai (Thai letters)\n\n", include_str!("../third_party/fonts/OFL-NotoSansThai.txt")
+                );
+                let there = FS.lock().exists(&path); // มีไฟล์ชื่อนี้แล้ว: ไม่เขียนทับ
+                let wrote = if there { Ok(()) } else { FS.lock().write(&path, text.as_bytes(), false) };
+                match wrote {
+                    Ok(_) => self.request = Some(Request::Edit(path)),
+                    Err(e) => {
+                        let _ = writeln!(self, "licenses: {}", e);
+                    }
                 }
             }
             "cores" => {

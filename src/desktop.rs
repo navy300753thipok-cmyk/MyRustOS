@@ -635,6 +635,7 @@ impl Desktop {
         self.user = user.name;
         self.home = user.home;
         self.wallpaper = wallpaper::load();
+        crate::smooth::load();
         audio::load_settings();
         crate::display::load();
         self.sync_icons();
@@ -675,6 +676,7 @@ impl Desktop {
         self.user.clear();
         self.home.clear();
         self.wallpaper = 0;
+        crate::smooth::set(true);
         self.anim = None; // ภาพหน้าต่างของคนเก่า
         self.mark_all();
     }
@@ -913,6 +915,7 @@ impl Desktop {
     fn settings_action(&mut self, action: Option<settings::Action>) {
         match action {
             Some(settings::Action::Wallpaper(i)) => self.set_wallpaper(i),
+            Some(settings::Action::TextChanged) => self.mark_all(),
             Some(settings::Action::LanguageChanged) => self.mark(self.target_rect(Target::Language)),
             None => {}
         }
@@ -4061,10 +4064,10 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
     // ไอคอน + ชื่อ อยู่กลางแถบแบบ macOS (หน้าต่างแคบ = ขยับขวาพอไม่ให้ทับปุ่ม)
     let lights = win.lights();
     let left = lights.right() + 10;
-    let title = fit_text(&win.title, r.right() - 12 - left - 26);
-    let x = (r.x + (r.w - text_width(&title) - 26) / 2).max(left);
+    let title = fit_text(&win.title, r.right() - 12 - left - 30); // ตัวหนากว้างกว่าที่ fit_text วัดเล็กน้อย
+    let x = (r.x + (r.w - crate::gfx::text_width_bold(&title) - 26) / 2).max(left);
     draw_icon(c, x, r.y + 7, 18, win.kind.icon());
-    c.draw_text(x + 26, r.y + 8, &title, if focused { TITLE_TEXT_ACTIVE } else { TITLE_TEXT_INACTIVE });
+    c.draw_text_bold(x + 26, r.y + 8, &title, if focused { TITLE_TEXT_ACTIVE } else { TITLE_TEXT_INACTIVE });
 
     // ปุ่มกลม: สีเต็มเมื่อหน้าต่างใช้อยู่หรือเมาส์ชี้อยู่ สัญลักษณ์ขึ้นเฉพาะตอนชี้
     let hover = hot == Some(lights);

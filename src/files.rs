@@ -612,7 +612,7 @@ impl Files {
         }
         let nf = r(self.new_folder_button());
         c.blend_round(nf, 5, crate::theme::BUTTON, 255);
-        c.draw_text(nf.x + 14, nf.y + 6, "+ Folder", TEXT);
+        c.draw_text(nf.x + (nf.w - crate::gfx::text_width("+ Folder")) / 2, nf.y + 6, "+ Folder", TEXT);
         // path แบบ breadcrumb: / docs / work
         let inside_home = self.dir.strip_prefix(self.home.as_str()).filter(|rest| !self.home.is_empty() && (rest.is_empty() || rest.starts_with('/')));
         let mut crumbs = String::from(if inside_home.is_some() { "Home" } else { "Computer" });

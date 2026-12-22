@@ -10,6 +10,7 @@
 //   รีจิสเตอร์กว้าง 128 บิต = 4 พิกเซลต่อคำสั่ง ใช้กับงานที่ทำซ้ำทุกจุด (ผสมสี ตัวหนังสือ)
 //   ทุกฟังก์ชันที่เร่งแล้วยังเก็บแบบทีละจุดไว้คู่กัน ใช้กับเศษท้ายแถว และใช้เทียบว่าภาพเหมือนกันทุกจุด (self_test)
 
+use crate::smooth::Face;
 use crate::font::{FONT, GLYPH_HEIGHT, GLYPH_WIDTH};
 use core::arch::x86_64::*;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -469,6 +470,27 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    // ภาพขาวดำแบบมีเทา: จุดละ 4 บิต (0 = ไม่ทับ, 15 = ทับเต็ม) ผสมสี fg ตามส่วน (ตัวอักษรของฟอนต์เรียบ)
+    pub fn cover(&mut self, x: i32, y: i32, w: i32, h: i32, bits: &[u8], fg: Rgb) {
+        let r = Rect::new(x, y, w, h).intersect(self.clip);
+        if r.is_empty() {
+            return;
+        }
+        let value = self.format.encode(fg);
+        for py in r.y..r.bottom() {
+            let start = self.at(r.x, py);
+            let first = ((py - y) * w + r.x - x) as usize;
+            for (i, p) in self.pixels[start..start + r.w as usize].iter_mut().enumerate() {
+                let n = first + i;
+                match bits[n / 2] >> (n % 2 * 4) & 15 {
+                    0 => {}
+                    15 => *p = value,
+                    a => *p = mix(*p, value, a as u32 * 17),
+                }
+            }
+        }
+    }
+
     // วาดตัวอักษรหนึ่งตัวจากฟอนต์ 8x16: ไล่ 16 แถว แต่ละแถวดู 8 บิต บิตไหนเป็น 1 ก็ระบาย
     // bg = Some(สี) จะระบายพื้นหลังด้วย, None = พื้นหลังโปร่งใส (เห็นของที่อยู่ข้างใต้)
     pub fn draw_char(&mut self, x: i32, y: i32, byte: u8, fg: Rgb, bg: Option<Rgb>) {
@@ -508,7 +530,10 @@ impl<'a> Canvas<'a> {
 
     // วาดข้อความแบบขยาย scale เท่า: แต่ละจุดของฟอนต์กลายเป็นสี่เหลี่ยม scale x scale พิกเซล
     // (ฟอนต์เรามีขนาดเดียว 8x16 ขยายแบบนี้ได้ตัวใหญ่ที่ขอบเป็นขั้นบันไดนิดหน่อย แต่อ่านง่าย)
-    pub fn draw_text_scaled(&mut self, x: i32, y: i32, text: &str, fg: Rgb, scale: i32) {
+    pub fn draw_text_scaled(&mut self, x: i32, y: i32, text: &str, fg: Rgb, scale: i32) -> i32 {
+        if scale == 2 && crate::smooth::on() {
+            return crate::smooth::draw(self, x, y, text, fg, Face::Big);
+        }
         let mut cx = x;
         for c in text.chars() {
             let g = to_glyph(c);
@@ -520,6 +545,7 @@ impl<'a> Canvas<'a> {
             self.draw_glyph_scaled(cx, y, g, fg, scale);
             cx += GLYPH_WIDTH as i32 * scale;
         }
+        cx - x
     }
 
     pub fn draw_glyph_scaled(&mut self, x: i32, y: i32, g: Glyph, fg: Rgb, scale: i32) {
@@ -538,6 +564,22 @@ impl<'a> Canvas<'a> {
 
     // วาดข้อความทั้งบรรทัด คืนค่าความกว้างที่ใช้ไป (พิกเซล)
     pub fn draw_text(&mut self, x: i32, y: i32, text: &str, fg: Rgb) -> i32 {
+        if crate::smooth::on() {
+            return crate::smooth::draw(self, x, y, text, fg, Face::Text);
+        }
+        self.draw_text_mono(x, y, text, fg)
+    }
+
+    // ตัวหนา (มีเฉพาะฟอนต์เรียบ) ใช้คู่กับ text_width_bold
+    pub fn draw_text_bold(&mut self, x: i32, y: i32, text: &str, fg: Rgb) -> i32 {
+        if crate::smooth::on() {
+            return crate::smooth::draw(self, x, y, text, fg, Face::Bold);
+        }
+        self.draw_text_mono(x, y, text, fg)
+    }
+
+    // ฟอนต์พิกเซลเสมอ ทุกช่องกว้าง 8 เท่ากัน (โค้ดใน Editor ต้องตรงแถว)
+    pub fn draw_text_mono(&mut self, x: i32, y: i32, text: &str, fg: Rgb) -> i32 {
         let mut cx = x;
         for c in text.chars() {
             let g = to_glyph(c);
@@ -712,6 +754,17 @@ pub fn self_test(count: u32) -> u32 {
 
 // ความกว้างของข้อความเป็นพิกเซล (ทุกช่องกว้าง 8 เท่ากัน ตัวซ้อนของไทยไม่กินช่อง)
 pub fn text_width(text: &str) -> i32 {
+    if crate::smooth::on() {
+        return crate::smooth::width(text, Face::Text);
+    }
+    text_width_mono(text)
+}
+
+pub fn text_width_bold(text: &str) -> i32 {
+    if crate::smooth::on() { crate::smooth::width(text, Face::Bold) } else { text_width_mono(text) }
+}
+
+pub fn text_width_mono(text: &str) -> i32 {
     (text.chars().filter(|&c| !is_combining_char(c)).count() * GLYPH_WIDTH) as i32
 }
 

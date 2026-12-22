@@ -1,0 +1,63 @@
+<!doctype html><meta charset="utf-8">
+<!-- Letters of Inter and Noto Sans Thai as small grey pictures: tools/make_art.py fonts -> src/font_smooth.bin -->
+<style>
+@font-face { font-family: Latin; src: url(../../third_party/fonts/Inter.ttf); font-weight: 100 900 }
+@font-face { font-family: Thai; src: url(../../third_party/fonts/NotoSansThai.ttf); font-weight: 100 900 }
+</style>
+<pre id="out"></pre>
+<script>
+(async () => {
+  const K = 8, W = 72, H = 56, OX = 24, BASE = 36; // every letter is drawn 8 times too big, then averaged (no hinting)
+  const cv = document.createElement('canvas'); cv.width = W * K; cv.height = H * K;
+  const g = cv.getContext('2d', { willReadFrequently: true });
+  const faces = [[13.5, 450], [13.5, 600], [22, 600]];
+  let font = '';
+  const big = (text, shift = 0) => { // coverage of the text, big size
+    g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, W * K, H * K);
+    g.setTransform(K, 0, 0, K, (OX + shift) * K, BASE * K);
+    g.font = font; g.fillStyle = '#fff'; if (text) g.fillText(text, 0, 0);
+    const d = g.getImageData(0, 0, W * K, H * K).data, a = new Uint8Array(W * K * H * K);
+    for (let i = 0; i < a.length; i++) a[i] = d[i * 4 + 3];
+    return a;
+  };
+  const minus = (a, b) => a.map((v, i) => Math.max(0, v - b[i]));
+  const box = a => { let l = 1e9, t = 1e9, r = -1, b = -1; for (let y = 0; y < H * K; y++) for (let x = 0; x < W * K; x++) if (a[y * W * K + x] > 127) { l = Math.min(l, x); r = Math.max(r, x); t = Math.min(t, y); b = Math.max(b, y); } return [l, t, r, b]; };
+  const small = a => { const o = []; for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { let s = 0; for (let j = 0; j < K; j++) for (let i = 0; i < K; i++) s += a[(y * K + j) * W * K + x * K + i]; o.push(Math.round(s / K / K / 17)); } return o; };
+  const lines = [];
+  const emit = (face, code, advance, pictures) => {
+    const parts = pictures.map(p => { let l = W, t = H, r = -1, b = -1; for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (p[y * W + x]) { l = Math.min(l, x); r = Math.max(r, x); t = Math.min(t, y); b = Math.max(b, y); }
+      if (r < 0) return '0,0,0,0,'; let s = ''; for (let y = t; y <= b; y++) for (let x = l; x <= r; x++) s += p[y * W + x].toString(16); return `${l - OX},${t - BASE},${r - l + 1},${b - t + 1},${s}`; });
+    lines.push(`G ${face} ${code} ${Math.round(advance * 64)} ${parts.join(' ')}`);
+  };
+  const S = String.fromCharCode, KO = '\u0e01', upper = [0xe31, 0xe34, 0xe35, 0xe36, 0xe37, 0xe47, 0xe4d], lower = [0xe38, 0xe39, 0xe3a], tone = [0xe48, 0xe49, 0xe4a, 0xe4b, 0xe4c, 0xe4e];
+  for (let f = 0; f < faces.length; f++) {
+    const [size, weight] = faces[f];
+    await document.fonts.load(`${weight} ${size}px Latin`); await document.fonts.load(`${weight} ${size}px Thai`, KO);
+    font = `${weight} ${size}px Latin`;
+    const zero = g.measureText('0').width; g.font = font;
+    const width = t => { g.font = font; return g.measureText(t).width; };
+    const four = draw => [0, .25, .5, .75].map(s => small(draw(s)));
+    const latin = []; for (let c = 0x20; c < 0x7f; c++) latin.push(c); for (let c = 0xa1; c < 0x100; c++) if (c != 0xad) latin.push(c);
+    latin.push(0x2013, 0x2014, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2026, 0x20ac, 0x2190, 0x2191, 0x2192, 0x2193);
+    const digit = width('0');
+    for (const c of latin) { const t = S(c), w = width(t); if (c >= 48 && c < 58) emit(f, c, digit, four(s => big(t, s + (digit - w) / 2))); else emit(f, c, w, four(s => big(t, s))); }
+    font = `${weight} ${size}px Thai`;
+    const marks = new Set([...upper, ...lower, ...tone]);
+    for (let c = 0xe01; c <= 0xe5b; c++) { if (c > 0xe3a && c < 0xe3f || marks.has(c) || c == 0xe33) continue; emit(f, c, width(S(c)), four(s => big(S(c), s))); }
+    // marks: what they add to the letter KO KAI; a tone above a vowel is a second, higher picture (0xF700 +)
+    for (const m of marks) emit(f, m, 0, four(s => minus(big(KO + S(m), s), big(KO, s))));
+    const II = '\u0e35', T = '\u0e48', U = '\u0e38';
+    for (const m of tone) emit(f, 0xf700 + (m & 0x7f), 0, four(s => minus(big(KO + II + S(m), s), big(KO + II, s))));
+    // YO YING and THO THAN lose their foot when a vowel stands below: take the letter from the rows above the vowel
+    for (const c of [0xe0d, 0xe10]) emit(f, 0xf780 + (c & 0x7f), width(S(c)), four(s => { const all = big(S(c) + U, s), cut = (BASE + size * .05) * K; return all.map((v, i) => i / (W * K) < cut ? v : 0); }));
+    // how far every consonant moves its marks, in 1/8 pixel, compared with KO KAI
+    const add = (a, m) => box(minus(big(a + m), big(a)));
+    const from = [add(KO, II), add(KO, T), add(KO, U)];
+    for (let c = 0xe01; c <= 0xe2e; c++) { const o = [II, T, U].map((m, i) => { let p; if (i == 2 && (c == 0xe0d || c == 0xe10)) p = [from[2][0] + add(S(c), II)[0] - from[0][0], from[2][1]]; else p = add(S(c), m); return [p[0] - from[i][0], p[1] - from[i][1]]; });
+      lines.push(`B ${f} ${c} ${o.flat().join(' ')}`); }
+    const high = add(KO + II, T);
+    for (const v of upper) { const p = add(KO + S(v), T); lines.push(`V ${f} ${v} ${p[0] - high[0]} ${p[1] - high[1]}`); }
+  }
+  document.getElementById('out').textContent = lines.join('\n') + '\nEND\n';
+})().catch(e => document.getElementById('out').textContent = String(e.stack));
+</script>

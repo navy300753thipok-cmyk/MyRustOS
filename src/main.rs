@@ -52,6 +52,7 @@ mod gdt;
 mod gfx;
 mod art;
 mod anim;
+mod smooth;
 mod theme;
 mod heap;
 mod image;
@@ -458,7 +459,7 @@ fn panic(info: &PanicInfo) -> ! {
         let mut canvas = screen.front();
         let width = screen.width() as i32 - 80;
         canvas.fill_rect(Rect::new(40, 40, width, 160), Rgb(170, 30, 30));
-        canvas.draw_text(56, 52, "KERNEL PANIC - the system has stopped", Rgb(255, 255, 255));
+        canvas.draw_text_mono(56, 52, "KERNEL PANIC - the system has stopped", Rgb(255, 255, 255));
         // ตัดข้อความเป็นบรรทัดตามความกว้างกล่อง
         let per_line = ((width - 32) / 8) as usize;
         let mut y = 80;
@@ -467,7 +468,7 @@ fn panic(info: &PanicInfo) -> ! {
             while !rest.is_empty() && y < 190 {
                 let cut = rest.len().min(per_line);
                 let cut = (0..=cut).rev().find(|&i| rest.is_char_boundary(i)).unwrap_or(0);
-                canvas.draw_text(56, y, &rest[..cut], Rgb(255, 230, 230));
+                canvas.draw_text_mono(56, y, &rest[..cut], Rgb(255, 230, 230));
                 rest = &rest[cut..];
                 y += 18;
             }

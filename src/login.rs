@@ -210,7 +210,13 @@ impl Login {
             if let Some(first) = name.chars().next() {
                 let mut buffer = [0u8; 4];
                 let letter = first.to_ascii_uppercase();
-                c.draw_text_scaled(p.x + p.w / 2 - 12, p.y + 44, letter.encode_utf8(&mut buffer), TEXT, 3);
+                let text = letter.encode_utf8(&mut buffer);
+                if crate::smooth::on() {
+                    let w = crate::smooth::width(text, crate::smooth::Face::Big);
+                    c.draw_text_scaled(p.x + (p.w - w) / 2, p.y + 52, text, TEXT, 2);
+                } else {
+                    c.draw_text_scaled(p.x + p.w / 2 - 12, p.y + 44, text, TEXT, 3);
+                }
             }
             middle(c, 116, name, TEXT);
             if self.users.len() > 1 {
