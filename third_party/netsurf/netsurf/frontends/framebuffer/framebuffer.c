@@ -504,7 +504,9 @@ framebuffer_plot_text(const struct redraw_context *ctx,
 	if (!codepoint_displayable(ucs4))
 		continue;
 
-	loc.x0 = x;
+	bool mark = thai_mark(ucs4); /* myos: drawn on top of the letter before it */
+
+	loc.x0 = mark ? x - w : x;
 	loc.y0 = y;
 	loc.x1 = loc.x0 + w;
 	loc.y1 = loc.y0 + h;
@@ -512,7 +514,8 @@ framebuffer_plot_text(const struct redraw_context *ctx,
 	chrp = fb_get_glyph(ucs4, style, size);
 	nsfb_plot_glyph1(nsfb, &loc, chrp, p, fstyle->foreground);
 
-	x += w;
+	if (!mark)
+		x += w;
 
     }
 

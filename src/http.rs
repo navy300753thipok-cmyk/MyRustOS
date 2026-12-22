@@ -515,3 +515,16 @@ pub fn display_url(url: &str) -> String {
     }
     out
 }
+
+// เข้ารหัสคำค้นให้ใส่ใน URL ได้: ตัวอักษร/ตัวเลขคงเดิม ช่องว่าง → + ที่เหลือ → %XX
+pub fn url_encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&alloc::format!("%{:02X}", b)),
+        }
+    }
+    out
+}

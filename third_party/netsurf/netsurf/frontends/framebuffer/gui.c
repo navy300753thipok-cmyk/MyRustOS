@@ -44,6 +44,10 @@
 #include "netsurf/cookie_db.h"
 #include "content/fetch.h"
 
+#include <myos.h>
+#include "myos/address_myos.h" /* myos */
+#include "utils/utf8.h"
+int myos_surface_window(void); /* surface_myos.c */
 #include "framebuffer/gui.h"
 #include "framebuffer/fbtk.h"
 #include "framebuffer/framebuffer.h"
@@ -1167,7 +1171,11 @@ fb_url_enter(void *pw, char *text)
 	nsurl *url;
 	nserror error;
 
+	text = myos_address(text); /* myos: plain words become a web search */
+	if (text == NULL)
+		return 0;
 	error = nsurl_create(text, &url);
+	free(text);
 	if (error != NSERROR_OK) {
 		fb_warn_user("Errorcode:", messages_get_errorcode(error));
 	} else {
@@ -1990,8 +1998,23 @@ gui_window_set_pointer(struct gui_window *g, gui_pointer_shape shape)
 static nserror
 gui_window_set_url(struct gui_window *g, nsurl *url)
 {
-	fbtk_set_text(g->url, nsurl_access(url));
+	char *text = myos_readable(nsurl_access(url)); /* myos: Thai addresses in Thai */
+	fbtk_set_text(g->url, text != NULL ? text : nsurl_access(url));
+	free(text);
 	return NSERROR_OK;
+}
+
+/* myos: the name of the page is the title of our desktop window */
+static void
+gui_window_set_title(struct gui_window *g, const char *title)
+{
+	char name[160];
+	size_t n = strlen(title);
+	if (n > 120)
+		n = utf8_prev(title, 121);
+	memcpy(name, title, n);
+	memcpy(name + n, " - NetSurf", 11);
+	myos_win_title(myos_surface_window(), n > 0 ? name : "NetSurf", n > 0 ? n + 10 : 7);
 }
 
 static void
@@ -2156,6 +2179,7 @@ static struct gui_window_table framebuffer_window_table = {
 	.get_dimensions = gui_window_get_dimensions,
 	.event = gui_window_event,
 
+	.set_title = gui_window_set_title,
 	.set_url = gui_window_set_url,
 	.set_status = gui_window_set_status,
 	.set_pointer = gui_window_set_pointer,
@@ -2256,7 +2280,9 @@ main(int argc, char** argv)
 
 	NSLOG(netsurf, INFO, "calling browser_window_create");
 
-	ret = nsurl_create(feurl, &url);
+	char *address = myos_address(feurl); /* myos */
+	ret = nsurl_create(address != NULL ? address : feurl, &url);
+	free(address);
 	if (ret == NSERROR_OK) {
 		ret = browser_window_create(BW_CREATE_HISTORY,
 					      url,

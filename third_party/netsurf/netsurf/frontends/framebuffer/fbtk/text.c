@@ -28,6 +28,7 @@
 #include <libnsfb_event.h>
 
 #include "utils/log.h"
+#include "utils/utf8.h"
 #include "netsurf/browser_window.h"
 #include "netsurf/plotters.h"
 
@@ -298,6 +299,25 @@ fb_text_input_remove_caret_cb(fbtk_widget_t *widget)
 	}
 }
 
+/* myos: the caret one letter to the right / left, never between a Thai letter and its marks */
+static int after(fbtk_widget_t *widget)
+{
+	const char *s = widget->u.text.text;
+	size_t len = widget->u.text.len, i = utf8_next(s, len, widget->u.text.idx);
+	while (i < len && thai_mark(utf8_to_ucs4(s + i, len - i)))
+		i = utf8_next(s, len, i);
+	return (int)i;
+}
+
+static int before(fbtk_widget_t *widget)
+{
+	const char *s = widget->u.text.text;
+	size_t len = widget->u.text.len, i = utf8_prev(s, widget->u.text.idx);
+	while (i > 0 && thai_mark(utf8_to_ucs4(s + i, len - i)))
+		i = utf8_prev(s, i);
+	return (int)i;
+}
+
 /** Routine called when text events occour in writeable widget.
  *
  * @param widget The widget reciving input events.
@@ -314,6 +334,8 @@ text_input(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 	int fh;
 	int border;
 	bool caret_moved = false;
+	char typed[8]; /* myos: one character in UTF-8 */
+	int size;
 
 	fb_text_font_style(widget, &fh, &border, &font_style);
 
@@ -359,7 +381,7 @@ text_input(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 		if (!modifier_key) {
 			widget->u.text.selected = false;
 			if (value == NSFB_KEY_BACKSPACE || value == NSFB_KEY_DELETE ||
-					(!ctrl && value >= 32 && value < 127)) {
+					(!ctrl && value >= 32 && value < 127) || value >= 0x10000) {
 				widget->u.text.idx = 0;
 				widget->u.text.len = 0;
 				widget->u.text.text[0] = '\0';
@@ -380,16 +402,32 @@ text_input(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 	case NSFB_KEY_BACKSPACE:
 		if (widget->u.text.idx <= 0)
 			break;
-		memmove(widget->u.text.text + widget->u.text.idx - 1,
+		/* myos: a character can be several bytes */
+		size = widget->u.text.idx - utf8_prev(widget->u.text.text, widget->u.text.idx);
+		memmove(widget->u.text.text + widget->u.text.idx - size,
 				widget->u.text.text + widget->u.text.idx,
 				widget->u.text.len - widget->u.text.idx);
-		widget->u.text.idx--;
-		widget->u.text.len--;
+		widget->u.text.idx -= size;
+		widget->u.text.len -= size;
 		widget->u.text.text[widget->u.text.len] = 0;
 
 		fb_font_width(&font_style, widget->u.text.text,
 				widget->u.text.len, &widget->u.text.width);
 
+		caret_moved = true;
+		break;
+
+	case NSFB_KEY_DELETE: /* myos: the character after the caret, with the marks on it */
+		if (widget->u.text.idx >= widget->u.text.len)
+			break;
+		size = after(widget) - widget->u.text.idx;
+		memmove(widget->u.text.text + widget->u.text.idx,
+				widget->u.text.text + widget->u.text.idx + size,
+				widget->u.text.len - widget->u.text.idx - size);
+		widget->u.text.len -= size;
+		widget->u.text.text[widget->u.text.len] = 0;
+		fb_font_width(&font_style, widget->u.text.text,
+				widget->u.text.len, &widget->u.text.width);
 		caret_moved = true;
 		break;
 
@@ -400,7 +438,7 @@ text_input(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 	case NSFB_KEY_RIGHT:
 		if (widget->u.text.idx < widget->u.text.len) {
 			if (modifier == FBTK_MOD_CLEAR)
-				widget->u.text.idx++;
+				widget->u.text.idx = after(widget);
 			else
 				widget->u.text.idx = widget->u.text.len;
 
@@ -411,7 +449,7 @@ text_input(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 	case NSFB_KEY_LEFT:
 		if (widget->u.text.idx > 0) {
 			if (modifier == FBTK_MOD_CLEAR)
-				widget->u.text.idx--;
+				widget->u.text.idx = before(widget);
 			else
 				widget->u.text.idx = 0;
 
@@ -473,20 +511,24 @@ text_input(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 			break;
 		}
 
+		value = fbtk_keycode_to_ucs4(value, modifier);
+		if (value < 32)
+			break; /* myos: not a character */
+		size = utf8_from_ucs4(value, typed);
+
 		/* allow for new character and null */
-		temp = realloc(widget->u.text.text, widget->u.text.len + 2);
+		temp = realloc(widget->u.text.text, widget->u.text.len + size + 1);
 		if (temp == NULL) {
 			break;
 		}
 
 		widget->u.text.text = temp;
-		memmove(widget->u.text.text + widget->u.text.idx + 1,
+		memmove(widget->u.text.text + widget->u.text.idx + size,
 				widget->u.text.text + widget->u.text.idx,
 				widget->u.text.len - widget->u.text.idx);
-		widget->u.text.text[widget->u.text.idx] =
-				fbtk_keycode_to_ucs4(value, modifier);
-		widget->u.text.idx++;
-		widget->u.text.len++;
+		memcpy(widget->u.text.text + widget->u.text.idx, typed, size);
+		widget->u.text.idx += size;
+		widget->u.text.len += size;
 		widget->u.text.text[widget->u.text.len] = '\0';
 
 		fb_font_width(&font_style, widget->u.text.text,

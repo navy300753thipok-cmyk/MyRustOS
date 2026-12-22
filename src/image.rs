@@ -10,8 +10,6 @@
 //   แบบ progressive ส่งรูปหยาบก่อนแล้วค่อยเติมรายละเอียดทีละรอบ (scan) จึงต้องเก็บค่าความถี่ทั้งรูปไว้ก่อน
 // - พิกเซลเก็บเป็น u32 แบบ 0x00RRGGBB รูปโปร่งใสผสมกับพื้นขาวไว้เลย (หน้าเว็บพื้นขาว)
 
-use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -1035,32 +1033,4 @@ impl Jpeg {
         }
         Image { width: w, height: h, pixels }
     }
-}
-
-// ======================= ที่เก็บรูปของหน้าเว็บ =======================
-
-// รูปที่โหลดมาแล้วจาก URL ไหน (None = โหลด/ถอดไม่ได้ ไม่ต้องลองซ้ำ) ใช้ร่วมทุกหน้าต่าง browser
-static CACHE: crate::spin::SpinLock<Vec<(String, Option<Arc<Image>>)>> = crate::spin::SpinLock::new(Vec::new());
-static GENERATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-const CACHE_PIXELS: usize = 6_000_000; // รวมไม่เกิน ~24 MB เกินแล้วทิ้งรูปเก่าสุด
-
-// Some(Some(รูป)) = มีแล้ว, Some(None) = เคยลองแล้วไม่ได้, None = ยังไม่เคยโหลด
-pub fn cached(url: &str) -> Option<Option<Arc<Image>>> {
-    CACHE.lock().iter().find(|(u, _)| u == url).map(|(_, image)| image.clone())
-}
-
-pub fn remember(url: String, image: Option<Image>) {
-    let mut cache = CACHE.lock();
-    cache.retain(|(u, _)| *u != url);
-    cache.push((url, image.map(Arc::new)));
-    // เกินโควตา: ทิ้งตัวเก่าสุด (ตัวที่หน้าเว็บยังใช้อยู่ไม่หาย เพราะ Arc นับคนใช้)
-    while cache.iter().map(|(_, i)| i.as_ref().map_or(0, |i| i.width * i.height)).sum::<usize>() > CACHE_PIXELS && cache.len() > 1 {
-        cache.remove(0);
-    }
-    GENERATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-}
-
-// เพิ่มขึ้นทุกครั้งที่มีรูปใหม่ (browser ดูค่านี้เพื่อรู้ว่าควรจัดหน้าใหม่)
-pub fn generation() -> u32 {
-    GENERATION.load(core::sync::atomic::Ordering::Relaxed)
 }

@@ -8,7 +8,6 @@
 // - ทุกครั้งที่มีอะไรเปลี่ยน จดพื้นที่ที่ต้องวาดใหม่ไว้ใน dirty แล้วค่อยวาดทีเดียวตอน present()
 //   และวาดเฉพาะในกรอบ dirty (Canvas clip) ส่วนอื่นของจอไม่แตะ = ลื่น
 
-use crate::browser::{self, Browser};
 use crate::apps::{self, AppInfo};
 use crate::appstore::{self, Store};
 use crate::viewer::{self, Viewer};
@@ -82,7 +81,6 @@ enum App {
     Editor(Editor),
     Store(Store),
     TaskManager(TaskManager),
-    Browser(Browser),
     Settings(Settings),
     Viewer(Viewer),
     Player(Player),
@@ -98,7 +96,7 @@ enum AppKind {
     Store,
     App(u16), // แอปที่ติดตั้งจาก App Store (ลำดับใน apps::LOOKS)
     TaskManager,
-    Browser,
+    NetSurf, // เว็บเบราว์เซอร์: โปรแกรม ring 3 จาก programs.pak
     Settings,
     Viewer,
     Player,
@@ -110,7 +108,7 @@ impl AppKind {
     // แอปที่ปรับขนาดได้ (วาดตามขนาดหน้าต่าง) ตัวอื่นขนาดตายตัว เช่นเกม เครื่องคิดเลข
     // ปุ่มขยายของแอปขนาดตายตัวเป็นสีเทากดไม่ได้ เหมือนกล่องโต้ตอบใน Windows
     fn resizable(self) -> bool {
-        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::Browser | AppKind::Viewer | AppKind::Player | AppKind::Web | AppKind::User | AppKind::TaskManager | AppKind::Settings | AppKind::Store | AppKind::App(_))
+        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::NetSurf | AppKind::Viewer | AppKind::Player | AppKind::Web | AppKind::User | AppKind::TaskManager | AppKind::Settings | AppKind::Store | AppKind::App(_))
     }
 
     fn name(self) -> &'static str {
@@ -121,7 +119,7 @@ impl AppKind {
             AppKind::Store => "App Store",
             AppKind::App(i) => apps::look(i).name,
             AppKind::TaskManager => "Task Manager",
-            AppKind::Browser => "Browser",
+            AppKind::NetSurf => "NetSurf",
             AppKind::Settings => "Settings",
             AppKind::Viewer => "Image Viewer",
             AppKind::Player => "Music",
@@ -134,7 +132,7 @@ impl AppKind {
     fn icon(self) -> (Rgb, char) {
         match self {
             AppKind::Terminal => (Rgb(44, 44, 52), '>'),
-            AppKind::Browser => (Rgb(0, 120, 212), '@'),
+            AppKind::NetSurf => (Rgb(0, 120, 212), 'N'),
             AppKind::Files => (Rgb(226, 168, 40), 'F'),
             AppKind::Editor => (Rgb(70, 140, 230), 'T'),
             AppKind::Store => (Rgb(92, 96, 240), 'A'),
@@ -161,7 +159,7 @@ enum MenuAction {
 // รายการในเมนู Start (ชื่อสั้นให้พอดีช่องในตาราง)
 const START_APPS: [(&str, MenuAction); 8] = [
     ("Terminal", MenuAction::Open(AppKind::Terminal)),
-    ("Browser", MenuAction::Open(AppKind::Browser)),
+    ("NetSurf", MenuAction::Open(AppKind::NetSurf)),
     ("Files", MenuAction::Open(AppKind::Files)),
     ("Editor", MenuAction::Open(AppKind::Editor)),
     ("App Store", MenuAction::Open(AppKind::Store)),
@@ -272,7 +270,6 @@ impl Window {
         match &mut self.app {
             App::Terminal(t) => t.resize(c.w, c.h),
             App::Editor(e) => e.resize(c.w, c.h),
-            App::Browser(b) => b.resize(c.w, c.h),
             App::TaskManager(t) => t.resize(c.w, c.h),
             App::Store(s) => s.resize(c.w, c.h),
             App::Settings(s) => s.resize(c.w, c.h),
@@ -362,7 +359,7 @@ const DOCK_APPS: [AppKind; 8] = [
     AppKind::Files,
     AppKind::Terminal,
     AppKind::Web,
-    AppKind::Browser,
+    AppKind::NetSurf,
     AppKind::Editor,
     AppKind::Store,
     AppKind::TaskManager,
@@ -454,7 +451,7 @@ pub struct Desktop {
     user: String,         // ชื่อคนที่ล็อกอินอยู่
     home: String,         // บ้านของเขา (path เต็ม): ไอคอนบน desktop = ของในนี้
     apps: Vec<(u16, AppInfo)>,   // แอปที่ผู้ใช้คนนี้ติดตั้งไว้ (อยู่ใน Dock และเมนู)
-    launched: Vec<(u32, u16)>,   // แอปที่เปิดจาก desktop และยังรันอยู่: (pid, แอปไหน)
+    launched: Vec<(u32, AppKind)>, // แอปที่เปิดจาก desktop และยังรันอยู่: (pid, แอปไหน)
     windows: Vec<Option<Window>>, // ช่องที่ปิดไปแล้วเป็น None (เอากลับมาใช้ใหม่ได้ เลข slot ของบานอื่นจึงไม่เปลี่ยน)
     order: Vec<usize>,            // ลำดับซ้อน: order[0] ล่างสุด, ตัวสุดท้ายบนสุด
     width: i32,
@@ -734,7 +731,7 @@ impl Desktop {
                 }
             }
             AppKind::Settings => self.open_settings(Page::Personalization),
-            AppKind::Browser => self.open_browser(None),
+            AppKind::NetSurf => self.open_browser(None),
             AppKind::Web => self.open_web(None),
             AppKind::User => self.open_terminal_app(),
             AppKind::Viewer | AppKind::Player => self.open(AppKind::Files), // เลือกรูปจาก Files ก่อน
@@ -782,9 +779,14 @@ impl Desktop {
                 return;
             }
         };
+        self.start_task(AppKind::App(index), look.id, String::from(look.id), move || elf);
+    }
+
+    // โปรแกรมที่มีหน้าต่างของตัวเอง: load เตรียมไฟล์โปรแกรมในงานใหม่ (desktop ไม่ต้องรอ)
+    fn start_task(&mut self, kind: AppKind, id: &'static str, args: String, load: impl FnOnce() -> Vec<u8> + Send + 'static) {
         let cwd = self.home.clone();
-        match crate::tasks::spawn(look.id, true, move || crate::process::run(elf, String::from(look.id), cwd, String::from(look.id), (22, 72))) {
-            Some(pid) => self.launched.push((pid, index)),
+        match crate::tasks::spawn(id, true, move || crate::process::run(load(), String::from(id), cwd, args, (22, 72))) {
+            Some(pid) => self.launched.push((pid, kind)),
             None => self.show_toast(String::from("Too many tasks running")),
         }
         self.start_open = false;
@@ -795,7 +797,7 @@ impl Desktop {
     fn reap_apps(&mut self) {
         let mut i = 0;
         while i < self.launched.len() {
-            let (pid, index) = self.launched[i];
+            let (pid, kind) = self.launched[i];
             let _ = crate::process::take_output(pid); // ไม่มี terminal ให้พิมพ์ออก
             match crate::tasks::collect(pid) {
                 crate::tasks::Outcome::Running => i += 1,
@@ -803,7 +805,7 @@ impl Desktop {
                     self.launched.remove(i);
                     crate::process::forget(pid);
                     if let crate::tasks::Outcome::Ended { exit: crate::tasks::Exit::Crashed, .. } = outcome {
-                        self.show_toast(alloc::format!("{} stopped working (the rest is fine)", apps::look(index).name));
+                        self.show_toast(alloc::format!("{} stopped working (the rest is fine)", kind.name()));
                     }
                 }
             }
@@ -816,8 +818,8 @@ impl Desktop {
             Some(appstore::Action::Toast(text)) => self.show_toast(text),
             Some(appstore::Action::Remove(id)) => {
                 // ปิดหน้าต่างของมันก่อน แล้วค่อยลบไฟล์
-                for (pid, index) in self.launched.clone() {
-                    if apps::look(index).id == id {
+                for (pid, kind) in self.launched.clone() {
+                    if matches!(kind, AppKind::App(index) if apps::look(index).id == id) {
                         let _ = crate::tasks::stop(pid);
                     }
                 }
@@ -880,10 +882,10 @@ impl Desktop {
         self.open_window(AppKind::Files, &title, App::Files(f), files::PIXEL_WIDTH, files::PIXEL_HEIGHT);
     }
 
-    // เปิดไฟล์ด้วยแอปที่เหมาะ: หน้าเว็บ → Browser, ที่เหลือ → Text Editor
+    // เปิดไฟล์ด้วยแอปที่เหมาะ: หน้าเว็บ → NetSurf, ที่เหลือ → Text Editor
     fn open_path(&mut self, path: &str) {
         if path.ends_with(".html") || path.ends_with(".htm") {
-            self.open_browser(Some(alloc::format!("file:{}", path)));
+            self.open_browser(Some(file_url(path)));
         } else if crate::image::is_image_name(path) {
             let v = Viewer::open(path);
             let title = v.title();
@@ -918,9 +920,18 @@ impl Desktop {
         }
     }
 
+    // address: ที่อยู่เว็บ คำค้น หรือ file:///... (NetSurf แยกเอง ดู address_myos.c) None = หน้าแรก
     fn open_browser(&mut self, address: Option<String>) {
-        let app = App::Browser(Browser::new(address));
-        self.open_window(AppKind::Browser, "Web Browser", app, browser::PIXEL_WIDTH, browser::PIXEL_HEIGHT);
+        let Some(elf) = crate::programs::find("netsurf") else {
+            self.show_toast(String::from("NetSurf is not in this copy of the OS"));
+            return;
+        };
+        // ครอบด้วย "..." ให้เป็น argument เดียวแม้มีช่องว่าง
+        let args = match address {
+            Some(a) => alloc::format!("netsurf \"{}\"", a.replace('"', "%22")),
+            None => String::from("netsurf"),
+        };
+        self.start_task(AppKind::NetSurf, "netsurf", args, move || elf.to_vec());
     }
 
     // แอป Web: หน้าเว็บวาดโดย Edge บนเครื่องที่รัน tools/webhost.py (ดู webview.rs)
@@ -935,7 +946,7 @@ impl Desktop {
         for new in usergfx::take_new() {
             let title = if new.title.is_empty() { String::from("Program") } else { new.title };
             // หน้าต่างของแอปที่ติดตั้ง ได้ไอคอนและที่ใน Dock ของแอปนั้น
-            let kind = self.launched.iter().find(|(pid, _)| *pid == new.pid).map_or(AppKind::User, |(_, i)| AppKind::App(*i));
+            let kind = self.launched.iter().find(|(pid, _)| *pid == new.pid).map_or(AppKind::User, |(_, kind)| *kind);
             self.open_window(kind, &title, App::User(UserWin::new(new.id, new.w, new.h)), new.w, new.h);
             if let Some(Some(win)) = self.order.last().map(|&slot| &mut self.windows[slot]) {
                 win.fixed = new.fixed;
@@ -1308,7 +1319,6 @@ impl Desktop {
                 match &mut win.app {
                     App::Editor(e) => e.drag_to(px - c.x, py - c.y),
                     App::Terminal(t) => t.drag_to(px - c.x, py - c.y),
-                    App::Browser(b) => b.drag_to(px - c.x, py - c.y),
                     App::Web(w) => w.drag_to(px - c.x, py - c.y),
                     App::User(u) => u.mouse(usergfx::MOVE, px - c.x, py - c.y, 1),
                     _ => {}
@@ -1639,11 +1649,6 @@ impl Desktop {
                                 }
                             }
                             App::Store(s) => store_action = s.click(cx, cy),
-                            App::Browser(b) => {
-                                select = b.click(cx, cy); // กดบนเนื้อหน้าเว็บ = เริ่มลากเลือกข้อความ
-                                win.title = browser_title(b);
-                                title_changed = true;
-                            }
                             App::Settings(s) => settings_action = s.click(cx, cy, crate::pic::ticks()),
                             App::TaskManager(t) => task_action = t.click(cx, cy),
                             App::Web(w) => select = w.click(cx, cy), // กดบนหน้าเว็บ = ส่งการลากต่อ
@@ -1750,10 +1755,6 @@ impl Desktop {
             App::User(u) => {
                 push_wheel(u, wx, wy, lines);
                 false
-            }
-            App::Browser(b) => {
-                b.wheel(lines as isize);
-                true
             }
             App::Editor(e) => {
                 e.scroll(lines);
@@ -1912,7 +1913,7 @@ impl Desktop {
         let items = match hit {
             Some(i) => vec![
                 item("Open", "Enter", MenuCmd::Open(i), true),
-                item("Open in Browser", "", MenuCmd::OpenInBrowser(i), !hit_dir),
+                item("Open in NetSurf", "", MenuCmd::OpenInBrowser(i), !hit_dir),
                 separator(),
                 item("Copy", "", MenuCmd::Copy(i), true),
                 item("Cut", "", MenuCmd::Cut(i), true),
@@ -2092,14 +2093,6 @@ impl Desktop {
                 }
                 App::Web(w) => w.key(key),
                 App::User(u) => u.key(key),
-                App::Browser(b) => {
-                    b.key(key);
-                    let title = browser_title(b);
-                    if title != win.title {
-                        win.title = title;
-                        title_changed = true;
-                    }
-                }
                 App::Settings(s) => s.key(key),
                 App::TaskManager(t) => task_action = t.key(key),
                 App::Files(f) => {
@@ -2190,7 +2183,7 @@ impl Desktop {
         let mut news = None;
         if self.windows.iter().flatten().any(|w| matches!(&w.app, App::TaskManager(t) if t.due(now))) {
             for (slot, w) in self.windows.iter().enumerate() {
-                if let Some(w) = w.as_ref().filter(|w| !matches!(w.kind, AppKind::User | AppKind::App(_))) {
+                if let Some(w) = w.as_ref().filter(|w| !matches!(w.kind, AppKind::User | AppKind::App(_) | AppKind::NetSurf)) {
                     open_windows.push(WindowInfo { slot, title: w.title.clone(), icon: w.kind.icon() });
                 }
             }
@@ -2226,18 +2219,6 @@ impl Desktop {
                     if changed && w.title() != win.title {
                         win.title = w.title();
                         title_changed = true;
-                    }
-                    changed
-                }
-                App::Browser(b) => {
-                    let changed = b.update(now);
-                    if changed {
-                        // ชื่อหน้าต่าง = ชื่อหน้าเว็บ (title bar และปุ่มบน taskbar วาดใหม่ด้วย)
-                        let title = browser_title(b);
-                        if title != win.title {
-                            win.title = title;
-                            title_changed = true;
-                        }
                     }
                     changed
                 }
@@ -3134,7 +3115,7 @@ impl Desktop {
         self.drag = Some(Drag::Icon { index: i, offset_x: x - r.x, offset_y: y - r.y, start_x: x, start_y: y, ghost: NO_RECT });
     }
 
-    // เปิดไฟล์: หน้าเว็บ (.html) เปิดใน Browser ที่เหลือเปิดใน Text Editor
+    // เปิดไฟล์: หน้าเว็บ (.html) เปิดใน NetSurf ที่เหลือเปิดใน Text Editor
     fn open_icon(&mut self, i: usize) {
         let Some(path) = self.icon_path(i) else { return };
         if self.icons[i].is_dir {
@@ -3476,7 +3457,7 @@ impl Desktop {
             MenuCmd::Open(i) => self.open_icon(i),
             MenuCmd::OpenInBrowser(i) => {
                 if let Some(path) = self.icon_path(i) {
-                    self.open_browser(Some(alloc::format!("file:{}", path)));
+                    self.open_browser(Some(file_url(&path)));
                 }
             }
             MenuCmd::Rename(i) => self.start_rename(i),
@@ -3894,7 +3875,6 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
             App::Store(s) => s.draw(c, content.x, content.y),
             App::TaskManager(t) => t.draw(c, content.x, content.y),
             App::Settings(s) => s.draw(c, content.x, content.y),
-            App::Browser(b) => b.draw(c, content.x, content.y, focused),
             App::Viewer(v) => v.draw(c, content.x, content.y),
             App::Player(p) => p.draw(c, content.x, content.y),
             App::Web(w) => w.draw(c, content.x, content.y),
@@ -3981,13 +3961,13 @@ fn cursor_bitmap(c: Cursor) -> (&'static [&'static str], i32, i32, i32, i32) {
     }
 }
 
-// ชื่อหน้าต่าง browser = ชื่อหน้าเว็บ (ตัดให้สั้นพอใส่แถบชื่อ)
 // ล้อเมาส์ → โปรแกรมผู้ใช้ (button = จำนวนบรรทัด บวก = ลง)
 fn push_wheel(u: &UserWin, x: i32, y: i32, lines: i32) {
     usergfx::push(u.id, usergfx::Event { kind: usergfx::WHEEL, x, y, button: lines, ..usergfx::Event::default() });
 }
 
-fn browser_title(b: &Browser) -> String {
-    let title: String = b.title().chars().take(60).collect();
-    alloc::format!("{} - Web Browser", title)
+// path ในเครื่อง → ที่อยู่แบบ file:// (ตัวที่มีความหมายใน URL ต้องเข้ารหัส)
+fn file_url(path: &str) -> String {
+    let path = path.replace('%', "%25").replace('#', "%23").replace('?', "%3F").replace(' ', "%20");
+    alloc::format!("file:///{}", path)
 }

@@ -42,25 +42,6 @@ pub fn is_combining_char(c: char) -> bool {
     matches!(c as u32, 0xE31 | 0xE34..=0xE3A | 0xE47..=0xE4E)
 }
 
-// นับช่องที่ข้อความใช้บนจอ (ตัวซ้อนไม่นับ)
-pub fn cells(glyphs: &[Glyph]) -> usize {
-    glyphs.iter().filter(|&&g| !is_combining(g)).count()
-}
-
-// ตำแหน่งใน glyphs ที่ตัดได้เมื่อเอา n ช่องแรก (ไม่ตัดตัวซ้อนออกจากพยัญชนะของมัน)
-pub fn split_at_cells(glyphs: &[Glyph], n: usize) -> usize {
-    let mut seen = 0;
-    for (i, &g) in glyphs.iter().enumerate() {
-        if !is_combining(g) {
-            if seen == n {
-                return i;
-            }
-            seen += 1;
-        }
-    }
-    glyphs.len()
-}
-
 // สีแบบ RGB: tuple struct = struct ที่ช่องไม่มีชื่อ เรียกด้วยลำดับ .0 .1 .2
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -418,21 +399,6 @@ impl<'a> Canvas<'a> {
             }
             self.draw_glyph(cx, y, g, fg, None);
             cx += GLYPH_WIDTH as i32;
-        }
-        cx - x
-    }
-
-    // วาด glyph ที่แปลงแล้ว (เช่นจาก browser) ตัวซ้อนวาดทับช่องก่อนหน้า คืนความกว้างที่ใช้ไป
-    pub fn draw_glyphs(&mut self, x: i32, y: i32, glyphs: &[Glyph], fg: Rgb, scale: i32) -> i32 {
-        let step = GLYPH_WIDTH as i32 * scale;
-        let mut cx = x;
-        for &g in glyphs {
-            if is_combining(g) && cx > x {
-                self.draw_glyph_scaled(cx - step, y, g, fg, scale);
-                continue;
-            }
-            self.draw_glyph_scaled(cx, y, g, fg, scale);
-            cx += step;
         }
         cx - x
     }

@@ -41,10 +41,13 @@ The kernel is a separate program; it only runs netsurf.elf, like Linux runs a GP
 - `main_myos.c` — installs the embedded resources to `$HOME/.netsurf/res`, then starts NetSurf with `-f myos`.
 - `zlib_myos.c`, `include/zlib.h`, `include/curl/curl.h` — tiny stand-ins (no compression; only a type name for curl).
 - `relayout_myos.c` — lays the page out again after a script changed the DOM (upstream NetSurf lays out once, so nothing a script did later was visible). Keeps form controls, focus and fetched images; several changes share one relayout; the pause between two grows with their cost.
+- `thai_myos.c`, `thai_myos.h` — Thai text: marks take no width, and where a line of Thai may end (rules, no dictionary).
+- `address_myos.c` — address bar: words become a web search (FrogFind), Thai addresses are shown in Thai.
+- `welcome.html` — our home page (replaces `res/welcome.html`).
 - `host/` — getopt/unistd shims to build `convert_font` and nsgenbind on Windows; `nsgenbind_lexers.c` + `*-lexer.h` = hand-written scanners that replace flex.
 - `tools/minibison.py` — our small LALR(1) parser generator, replaces bison for nsgenbind's two grammars.
 
-Generated at build time (in `user/obj/netsurf/gen`): font tables (`convert_font`), images (pure-Python PNG decoder), `resources.inc`, Messages, `testament.h`, `duktape/` (JavaScript bindings written by nsgenbind from the `.bnd` and WebIDL files).
+Generated at build time (in `user/obj/netsurf/gen`): font tables (`convert_font`), `font-thai.inc` (from `src/font_thai.rs`, GNU Unifont), images (pure-Python PNG decoder), `resources.inc`, Messages, `testament.h`, `duktape/` (JavaScript bindings written by nsgenbind from the `.bnd` and WebIDL files).
 
 ## Changes to upstream files
 
@@ -52,6 +55,15 @@ Generated at build time (in `user/obj/netsurf/gen`): font tables (`convert_font`
 - `netsurf/utils/utf8.c` — `utf8_prev`/`utf8_next` clamp instead of `assert` (bad offset from textarea crashed on some Wikipedia pages).
 - `netsurf/frontends/framebuffer/fbtk/widget.h` + `fbtk/text.c` — click on the address bar selects all text (highlighted); typing replaces it.
 - `netsurf/frontends/framebuffer/schedule.c` — timer is due when `now >= due` (was `>`): our clock moves in 10 ms steps, and `>` made the main loop spin at 100% CPU.
+
+Thai (2026-12-22), all marked `myos` in the source:
+
+- `netsurf/frontends/framebuffer/font_internal.c/.h`, `framebuffer.c` — Thai glyphs, marks drawn over the letter before them, line breaks.
+- `netsurf/content/handlers/html/layout.c`, `netsurf/desktop/textarea.c` — break Thai text without spaces.
+- `netsurf/frontends/framebuffer/fbtk/event.c`, `fbtk/text.c` — typed characters arrive as code points (0x10000 + character); the address bar edits UTF-8, Delete works.
+- `netsurf/frontends/framebuffer/gui.c` — window title = page title, `address_myos.c` hooks.
+- `libhubbub/src/charset/detect.c` — a page that names no charset but is valid UTF-8 is read as UTF-8 (was Windows-1252).
+- `libparserutils/src/charset/codecs/codec_ext8.c`, `build/Aliases` — Windows-874 / TIS-620.
 
 JavaScript (2026-12-22), all marked `myos` in the source:
 

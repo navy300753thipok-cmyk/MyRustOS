@@ -59,6 +59,7 @@
 #include "desktop/scrollbar.h"
 #include "desktop/textarea.h"
 
+#include "myos/thai_myos.h" /* myos */
 #include "html/html.h"
 #include "html/html_save.h"
 #include "html/private.h"
@@ -651,13 +652,15 @@ layout_minmax_line(struct box *first,
 				i = 0;
 				do {
 					for (j = i; j != b->length &&
-							b->text[j] != ' '; j++)
+							b->text[j] != ' ' &&
+							!(j > i && thai_break(b->text, b->length, j)); j++)
 						;
 					font_func->width(&fstyle, b->text + i,
 							 j - i, &width);
 					if (min < width)
 						min = width;
-					i = j + 1;
+					/* myos: a Thai break has no space to skip */
+					i = (j != b->length && b->text[j] != ' ') ? j : j + 1;
 				} while (j != b->length);
 			}
 

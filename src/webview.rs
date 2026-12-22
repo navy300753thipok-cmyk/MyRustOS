@@ -145,7 +145,7 @@ impl WebView {
     }
 
     fn open(&mut self, address: &str) {
-        self.push(Command::Other(format!("/open?u={}", crate::browser::url_encode(address))));
+        self.push(Command::Other(format!("/open?u={}", crate::http::url_encode(address))));
         self.url = String::from(address);
     }
 
@@ -444,7 +444,7 @@ fn input_loop(shared: &Shared) {
             queue.remove(0)
         };
         let path = match command {
-            Command::Text(t) => format!("/text?t={}", crate::browser::url_encode(&t)),
+            Command::Text(t) => format!("/text?t={}", crate::http::url_encode(&t)),
             Command::Move(x, y, held) => format!("/move?x={}&y={}{}", x, y, if held { "&b=1" } else { "" }),
             Command::Other(p) => p,
         };

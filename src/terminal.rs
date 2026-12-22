@@ -112,7 +112,7 @@ User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  ./FILE [ARGS]  (Ctrl+C stops)
 Linux programs (64-bit, PIE): ./FILE works too, linuxtest checks the support
 Apps: store (App Store), tools (commands from Linux Tools), cal [M Y], wallpaper [NAME]
-Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], browser [URL], web [URL]
+Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], netsurf [URL or words], web [URL]
 Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears
 Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 ";
@@ -122,7 +122,7 @@ const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
     "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
-    "ifconfig", "ping", "nslookup", "wget", "browser", "web",
+    "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf", "web",
 ];
 
 // บรรทัดนี้ต้องให้ shell จริงทำไหม: มีท่อ | (นอกเครื่องหมายคำพูด) หรือใช้ > < && ; กับคำสั่งจากชุดเครื่องมือ
@@ -1604,7 +1604,7 @@ impl Terminal {
                 let command = alloc::format!("nslookup {}", host);
                 self.start_job(&command, move || net_jobs::nslookup(&host));
             }
-            "browser" => {
+            "browser" | "netsurf" => {
                 let address = if args.is_empty() { None } else { Some(String::from(args)) };
                 self.request = Some(Request::Browser(address));
             }

@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<title>หน้าแรก</title>
+<style type="text/css">
+body { margin: 0 auto; max-width: 46em; padding: 1em; font-family: sans-serif; color: #222; background: #fff }
+h1 { font-size: 200%; margin: 1em 0 0.2em; text-align: center }
+p { color: #555 }
+.center { text-align: center }
+.search { margin: 1.5em 0; padding: 1.2em 0.5em; background: #eef2ff; border: 1px solid #c5d3ff; text-align: center }
+h2 { font-size: 110%; border-bottom: 1px solid #ccc; padding-bottom: 0.2em; margin-top: 1.6em }
+li { margin: 0.35em 0 }
+a:link, a:visited { color: #1a4fc4 }
+.footer { margin-top: 3em; font-size: 85%; color: #777; text-align: center }
+</style>
+</head>
+<body>
+<h1>My Rust OS</h1>
+<p class="center">พิมพ์ที่อยู่เว็บหรือคำที่อยากค้นในช่องด้านบนได้เลย ปุ่ม ` สลับแป้นไทย/อังกฤษ</p>
+
+<form class="search" method="get" action="http://frogfind.com/" accept-charset="utf-8">
+<input type="text" name="q" size="40" maxlength="255">
+<input type="submit" value="ค้นหา">
+</form>
+
+<h2>เว็บที่ใช้ได้ดีในเบราว์เซอร์นี้</h2>
+<ul>
+<li><a href="https://th.wikipedia.org/">วิกิพีเดียภาษาไทย</a></li>
+<li><a href="https://en.wikipedia.org/">Wikipedia (English)</a></li>
+<li><a href="https://news.ycombinator.com/">Hacker News</a></li>
+<li><a href="https://lite.cnn.com/">CNN Lite</a></li>
+<li><a href="https://text.npr.org/">NPR Text</a></li>
+</ul>
+
+<h2>ในเครื่องนี้</h2>
+<ul>
+<li><a href="http://localhost:8080/">เว็บ server ของคุณ</a> (เปิด Terminal แล้วพิมพ์ webserver ก่อน)</li>
+</ul>
+
+<p>เว็บที่เป็นแอป เช่น YouTube, Facebook และ Gmail ยังเปิดในเบราว์เซอร์นี้ไม่ได้</p>
+
+<p class="footer">ทำงานด้วย <a href="https://www.netsurf-browser.org/">NetSurf</a> (GPL v2) &nbsp; <a href="about:licence">licence</a> &nbsp; <a href="about:credits">credits</a></p>
+</body>
+</html>

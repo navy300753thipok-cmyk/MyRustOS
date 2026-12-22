@@ -37,6 +37,7 @@
 #include "netsurf/layout.h"
 #include "css/utils.h"
 
+#include "myos/thai_myos.h" /* myos */
 #include "desktop/textarea.h"
 #include "desktop/scrollbar.h"
 #include "desktop/gui_internal.h"
@@ -1087,7 +1088,7 @@ static bool textarea_reflow_multiline(struct textarea *ta,
 
 				continue;
 
-			} else if (len - b_off > 0) {
+			} else if (len - b_off > 0 && !thai_break(text, len, b_off)) {
 				/* soft wrapped, find last space (if any) */
 				for (space = text + b_off; space > text;
 						space--) {

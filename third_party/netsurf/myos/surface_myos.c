@@ -148,7 +148,10 @@ static void translate(const myos_event *ev)
 		case MYOS_KEY_PAGEUP: code = NSFB_KEY_PAGEUP; break;
 		case MYOS_KEY_PAGEDOWN: code = NSFB_KEY_PAGEDOWN; break;
 		default:
-			if (ev->key < 128) code = unshift((int)ev->key, &shift);
+			/* typed text goes through as the character itself (0x10000 + code point, see fbtk/event.c);
+			 * keys for Ctrl+letter stay key codes */
+			if (ev->key >= 32 && ev->key != 127 && ev->key < 0x10000 && !ctrl) push_key(0x10000 + (int)ev->key);
+			else if (ev->key < 128) code = unshift((int)ev->key, &shift);
 			break;
 		}
 		if (!code) break;

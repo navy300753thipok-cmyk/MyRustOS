@@ -27,6 +27,27 @@ static bool hubbub_charset_get_attribute(const uint8_t **data,
 		const uint8_t **name, uint32_t *namelen,
 		const uint8_t **value, uint32_t *valuelen);
 
+/* myos: does this look like UTF-8? (valid, and with at least one character beyond ASCII) */
+static bool looks_like_utf8(const uint8_t *data, size_t len)
+{
+	bool found = false;
+	size_t i = 0;
+	while (i < len) {
+		uint8_t c = data[i++];
+		int more = c < 0x80 ? 0 : c >= 0xc2 && c < 0xe0 ? 1 : (c & 0xf0) == 0xe0 ? 2 : c >= 0xf0 && c < 0xf5 ? 3 : -1;
+		if (more < 0)
+			return false;
+		while (more-- > 0) {
+			if (i == len)
+				return true; /* the rest has not arrived yet */
+			if ((data[i++] & 0xc0) != 0x80)
+				return false;
+			found = true;
+		}
+	}
+	return found;
+}
+
 /**
  * Extract a charset from a chunk of data
  *
@@ -135,6 +156,13 @@ parserutils_error hubbub_charset_extract(const uint8_t *data, size_t len,
 
 	/* We failed to autodetect a charset, so use the default fallback */
 default_encoding:
+
+	/* myos: pages (and files on this computer) that forgot to say they are UTF-8 */
+	if (looks_like_utf8(data, len)) {
+		*mibenum = parserutils_charset_mibenum_from_name("UTF-8", SLEN("UTF-8"));
+		*source = HUBBUB_CHARSET_TENTATIVE;
+		return PARSERUTILS_OK;
+	}
 
 	/* 7. */
 

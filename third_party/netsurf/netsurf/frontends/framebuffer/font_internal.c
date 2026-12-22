@@ -32,6 +32,7 @@
 #include "framebuffer/font.h"
 
 #include <font-ns-sans.h>
+#include <font-thai.inc> /* myos: static const uint8_t thai_font[128][16], U+0E00.. */
 
 #define GLYPH_LEN		16
 
@@ -245,6 +246,25 @@ glyph_scale_2(const uint8_t *glyph_data)
 	return glyph_x2;
 }
 
+/* myos: the same Thai letters as the rest of the OS; bold and italic are made from the regular ones */
+static const uint8_t *
+thai_glyph(uint32_t ucs4, enum fb_font_style style)
+{
+	static uint8_t made[GLYPH_LEN];
+	const uint8_t *g = thai_font[ucs4 - 0x0e00];
+	if (style == FB_REGULAR)
+		return g;
+	for (int i = 0; i < GLYPH_LEN; i++) {
+		uint8_t row = g[i];
+		if (style & FB_BOLD)
+			row |= row >> 1;
+		if ((style & FB_ITALIC) && i < 9)
+			row >>= 1;
+		made[i] = row;
+	}
+	return made;
+}
+
 const uint8_t *
 fb_get_glyph(uint32_t ucs4, enum fb_font_style style, int scale)
 {
@@ -258,6 +278,11 @@ fb_get_glyph(uint32_t ucs4, enum fb_font_style style, int scale)
 	 * character. */
 	if (ucs4 > 0xffff)
 		ucs4 = 0xfffd;
+
+	if (ucs4 >= 0x0e00 && ucs4 <= 0x0e7f) {
+		glyph_data = thai_glyph(ucs4, style);
+		return scale == 2 ? glyph_scale_2(glyph_data) : glyph_data;
+	}
 
 	switch (style) {
 	case FB_BOLD_ITALIC:
@@ -361,7 +386,7 @@ fb_font_width(const plot_font_style_t *fstyle,
         while (nxtchr < length) {
 		uint32_t ucs4;
 		ucs4 = utf8_to_ucs4(string + nxtchr, length - nxtchr);
-		if (codepoint_displayable(ucs4)) {
+		if (codepoint_displayable(ucs4) && !thai_mark(ucs4)) {
 			*width += FB_FONT_WIDTH;
 		}
 
@@ -388,11 +413,11 @@ fb_font_position(const plot_font_style_t *fstyle,
 
         while (nxtchr < length) {
 		uint32_t ucs4;
-                if (abs(x_pos - x) <= (width / 2))
+		ucs4 = utf8_to_ucs4(string + nxtchr, length - nxtchr);
+                if (abs(x_pos - x) <= (width / 2) && !thai_mark(ucs4))
                         break;
 
-		ucs4 = utf8_to_ucs4(string + nxtchr, length - nxtchr);
-		if (codepoint_displayable(ucs4)) {
+		if (codepoint_displayable(ucs4) && !thai_mark(ucs4)) {
 			x_pos += width;
 		}
 
@@ -440,6 +465,8 @@ fb_font_split(const plot_font_style_t *fstyle,
         size_t nxtchr = 0;
         int last_space_x = 0;
         int last_space_idx = 0;
+        int last_cluster_x = 0; /* myos: Thai without a good place to break */
+        size_t last_cluster_idx = 0;
 
         *actual_x = 0;
         while (nxtchr < length) {
@@ -448,12 +475,26 @@ fb_font_split(const plot_font_style_t *fstyle,
                 if (string[nxtchr] == ' ') {
                         last_space_x = *actual_x;
                         last_space_idx = nxtchr;
+                } else if (thai_break(string, length, nxtchr)) {
+                        last_space_x = *actual_x;
+                        last_space_idx = nxtchr;
+                } else if (thai_cluster(string, length, nxtchr)) {
+                        last_cluster_x = *actual_x;
+                        last_cluster_idx = nxtchr;
                 }
 
 		ucs4 = utf8_to_ucs4(string + nxtchr, length - nxtchr);
-		if (codepoint_displayable(ucs4)) {
+		if (codepoint_displayable(ucs4) && !thai_mark(ucs4)) {
 			*actual_x += width;
 		}
+
+                if (*actual_x > x && last_space_idx == 0 && last_cluster_idx != 0 && x >= 12 * width) {
+                        /* a line full of Thai with no break we know of: cut between two letters
+                         * (not when little room is left: the text can start on the next line) */
+                        *actual_x = last_cluster_x;
+                        *char_offset = last_cluster_idx;
+                        return NSERROR_OK;
+                }
 
                 if (*actual_x > x && last_space_idx != 0) {
                         /* string has exceeded available width and we've

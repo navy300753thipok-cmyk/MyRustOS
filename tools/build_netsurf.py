@@ -284,7 +284,7 @@ RESOURCES = {
     "Choices": None,   # our default options
     "adblock.css": "res/adblock.css", "default.css": "res/default.css", "internal.css": "res/internal.css",
     "quirks.css": "res/quirks.css", "credits.html": "res/credits.html", "licence.html": "res/licence.html",
-    "welcome.html": "res/welcome.html", "netsurf.png": "res/netsurf.png", "favicon.png": "res/favicon.png",
+    "welcome.html": "../../../myos/welcome.html", "netsurf.png": "res/netsurf.png", "favicon.png": "res/favicon.png",
     **{f"icons/{n}": f"../../resources/icons/{n}" for n in
        ("arrow-l.png", "content.png", "directory.png", "directory2.png", "hotlist-add.png", "hotlist-rmv.png",
         "search.png")},
@@ -341,6 +341,12 @@ def generate_netsurf():
         run([CLANG, "-O1", "-D_CRT_SECURE_NO_WARNINGS", "-w", f"-I{shim}",
              p("netsurf", "tools", "convert_font.c"), os.path.join(shim, "getopt.c"), "-o", tool])
         run([tool, "-H", font_h, glyphs, font_c])
+    # Thai letters: the kernel's own font table as C
+    with open(os.path.join(ROOT, "src", "font_thai.rs"), encoding="utf-8") as f:
+        rows = re.findall(r"^\s*\[(0x[^\]]*)\],", f.read(), re.M)
+    assert len(rows) == 128
+    with open(os.path.join(GEN, "font-thai.inc"), "w") as f:
+        f.write("static const uint8_t thai_font[128][16] = {\n" + "".join(f"\t{{{x}}},\n" for x in rows) + "};\n")
     # resources.inc for main_myos.c
     inc = os.path.join(GEN, "resources.inc")
     with open(inc + ".tmp", "w") as f:
@@ -442,7 +448,8 @@ def netsurf_sources():
     src += [n("frontends", "framebuffer", "fbtk", f) for f in fbtk]
     src += [os.path.join(GEN, f"image-{name}.c") for name in FB_IMAGES]
     src += [os.path.join(GEN, "font-ns-sans.c")]
-    src += [p("myos", f) for f in ("fetch_myos.c", "main_myos.c", "zlib_myos.c", "image_myos.c", "relayout_myos.c")]
+    src += [p("myos", f) for f in ("fetch_myos.c", "main_myos.c", "zlib_myos.c", "image_myos.c", "relayout_myos.c",
+                                       "thai_myos.c", "address_myos.c")]
     return src
 
 
@@ -469,7 +476,7 @@ NETSURF_DEFINES = [
 
 
 def netsurf_flags(src):
-    incs = [p("netsurf"), p("netsurf", "include"), p("netsurf", "frontends"), p("netsurf", "content", "handlers"), GEN]
+    incs = [p("netsurf"), p("netsurf", "include"), p("netsurf", "frontends"), p("netsurf", "content", "handlers"), NS, GEN]
     extra = []
     if src.endswith(os.path.join("content", "fetch.c")):
         extra.append("-DWITH_CURL")  # makes fetcher_init() call fetch_curl_register(), which is ours
