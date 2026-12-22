@@ -11,7 +11,8 @@ enum {
     /* threads: use pthread.h */
     SYS_THREAD_CREATE = 32, SYS_THREAD_EXIT = 33, SYS_FUTEX_WAIT = 34, SYS_FUTEX_WAKE = 35, SYS_SET_TLS = 36,
     SYS_GETTID = 37, SYS_THREAD_COUNT = 38, SYS_YIELD = 39, SYS_CORES = 40,
-    SYS_GETUID = 41, SYS_CHMOD = 42, SYS_CHOWN = 43, SYS_STAT_FULL = 44, SYS_USER = 45
+    SYS_GETUID = 41, SYS_CHMOD = 42, SYS_CHOWN = 43, SYS_STAT_FULL = 44, SYS_USER = 45,
+    SYS_AUDIO_OPEN = 46, SYS_AUDIO_WRITE = 47, SYS_AUDIO_CONTROL = 48
 };
 
 static inline long __syscall(long n, long a, long b, long c, long d) {
@@ -36,6 +37,15 @@ void myos_sleep_ms(unsigned long ms);
 #define O_CREAT 0x40
 #define O_TRUNC 0x200
 #define O_APPEND 0x400
+/* ---- sound (kernel: src/audio.rs) ----
+   Samples are signed 16-bit, left then right. The kernel mixes all programs together. */
+static inline int myos_audio_open(int rate, int channels) { return (int)__syscall(SYS_AUDIO_OPEN, rate, channels, 0, 0); }
+static inline long myos_audio_write(int stream, const short *samples, size_t bytes) { return __syscall(SYS_AUDIO_WRITE, stream, (long)samples, (long)bytes, 0); }
+static inline long myos_audio_drain(int stream) { return __syscall(SYS_AUDIO_CONTROL, stream, 1, 0, 0); } /* play the rest, then close */
+static inline long myos_audio_close(int stream) { return __syscall(SYS_AUDIO_CONTROL, stream, 0, 0, 0); }
+static inline long myos_audio_pause(int stream, int on) { return __syscall(SYS_AUDIO_CONTROL, stream, 2, on, 0); }
+static inline long myos_audio_volume(int stream, int percent) { return __syscall(SYS_AUDIO_CONTROL, stream, 3, percent, 0); }
+static inline long myos_audio_queued(int stream) { return __syscall(SYS_AUDIO_CONTROL, stream, 4, 0, 0); } /* frames */
 /* ---- windows (kernel: src/usergfx.rs) ----
    The program draws into its own pixel buffer (0x00RRGGBB, width * height) and calls myos_win_present
    with the part that changed. Events come back one at a time. */

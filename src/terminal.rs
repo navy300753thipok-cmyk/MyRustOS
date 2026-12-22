@@ -98,9 +98,9 @@ Background jobs (run while you keep working):
   chmod MODE FILE, chown USER[:GROUP] FILE   who may use a file (ls -l shows it)
   ps, kill PID, top  list tasks / stop one / open Task Manager
 Disks: mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
-Sound (PC speaker): beep [HZ] [MS], play [NOTES]  e.g. play C D E F G:2 - C5
+Sound: play FILE.wav/.flac, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
 User programs (ring 3, own memory, talk to the kernel by system calls):
-  hello, count, segv, loop, chello, threads, paint (C), lua [FILE]  or  run FILE [ARGS]  (Ctrl+C stops)
+  hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  run FILE [ARGS]  (Ctrl+C stops)
 Apps: store (App Store), cal [M Y], wallpaper [NAME]
 Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], browser [URL], web [URL]
 Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears
@@ -110,7 +110,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "mount",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
@@ -1243,6 +1243,41 @@ impl Terminal {
                     (Some(Ok(hz)), None) if (20..=20000).contains(&hz) => crate::sound::beep(hz as u32, 200),
                     (Some(Ok(hz)), Some(Ok(ms))) if (20..=20000).contains(&hz) && ms <= 10_000 => crate::sound::beep(hz as u32, ms),
                     _ => self.error("usage: beep [HZ 20-20000] [MS]   e.g. beep 440 500"),
+                }
+            }
+            "volume" => {
+                match args {
+                    "" => {}
+                    "mute" => crate::audio::set_muted(!crate::audio::muted()),
+                    _ => match args.trim_end_matches('%').parse::<u8>() {
+                        Ok(v) if v <= 100 => crate::audio::set_volume(v),
+                        _ => {
+                            self.error("usage: volume [0-100 | mute]");
+                            return;
+                        }
+                    },
+                }
+                if !args.is_empty() {
+                    crate::audio::save_settings();
+                }
+                let s = crate::audio::info();
+                let card = if s.card.is_empty() { "no sound card" } else { &s.card };
+                let _ = writeln!(self, "volume {}%{}  ({})", s.volume, if s.muted { " (muted)" } else { "" }, card);
+                let late = crate::audio::LATE.load(core::sync::atomic::Ordering::Relaxed);
+                if late > 0 {
+                    let _ = writeln!(self, "  sound was interrupted {} time(s) because the computer was too busy", late);
+                }
+                for (name, plugged, on) in &s.outputs {
+                    let state = match plugged { Some(true) => "plugged in", Some(false) => "nothing plugged in", None => "always on" };
+                    let _ = writeln!(self, "  {} {} - {}", if *on { "*" } else { " " }, name, state);
+                }
+            }
+            "play" if crate::music::is_music_name(args) => {
+                let path = self.path(args);
+                if crate::fs::FS.lock().exists(&path) {
+                    self.request = Some(Request::View(path));
+                } else {
+                    self.error("play: no such file");
                 }
             }
             "play" => {

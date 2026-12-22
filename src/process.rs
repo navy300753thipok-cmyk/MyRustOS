@@ -201,6 +201,7 @@ pub fn send_input(pid: u32, text: &str) {
 }
 
 pub fn forget(pid: u32) {
+    crate::audio::forget(pid);
     crate::usergfx::forget(pid);
     // โปรแกรมจบ = เลิกทุกงานโหลดของมัน (หยุดงานเบื้องหลังด้วย ไม่ให้โหลดต่อเปล่า ๆ)
     let running: Vec<u32> = {
@@ -247,6 +248,7 @@ const ENOENT: i64 = 2;
 const EBADF: i64 = 9;
 const ENOMEM: i64 = 12;
 const EACCES: i64 = 13;
+const ENODEV: i64 = 19;
 const EEXIST: i64 = 17;
 const EISDIR: i64 = 21;
 const EINVAL: i64 = 22;
@@ -801,6 +803,56 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             }
             out[..text.len()].copy_from_slice(text.as_bytes());
             text.len() as i64
+        }
+        // ---------- เสียง (audio.rs) ----------
+        // 46 audio_open(rate, channels) คืนหมายเลขสาย
+        46 => {
+            let name = with_proc(pid, |p| String::from(p.args.split_whitespace().next().map_or("program", crate::fs::base_name))).unwrap_or_default();
+            match crate::audio::open(&name, a.min(u32::MAX as u64) as u32, b.min(9) as usize, pid) {
+                Some(id) => id as i64,
+                None if !crate::audio::ready() => -ENODEV,
+                None => -EINVAL,
+            }
+        }
+        // 47 audio_write(สาย, ตัวเลข i16, กี่ไบต์) รอจนใส่ได้หมด
+        47 => {
+            if !crate::audio::owned(a as u32, pid) {
+                return -EBADF;
+            }
+            let Some(bytes) = user_slice(b, c) else { return -EINVAL };
+            let mut block = [0i16; 2048]; // ก๊อปออกมาก่อน: ห้ามแตะหน่วยความจำโปรแกรมขณะถือกุญแจของตัวผสมเสียง
+            for part in bytes[..bytes.len() & !1].chunks(4096) {
+                for (s, b) in block.iter_mut().zip(part.chunks_exact(2)) {
+                    *s = i16::from_le_bytes([b[0], b[1]]);
+                }
+                if !crate::audio::write_all(a as u32, &block[..part.len() / 2]) {
+                    return -EINTR;
+                }
+            }
+            c as i64
+        }
+        // 48 audio_control(สาย, คำสั่ง, ค่า): 0 ปิดทันที, 1 เล่นที่ค้างให้หมดแล้วปิด, 2 หยุด/เล่นต่อ, 3 ความดัง 0-100,
+        //    4 เหลือกี่เฟรมที่ยังไม่ได้เล่น, 5 ทิ้งที่ค้าง
+        48 => {
+            let id = a as u32;
+            if !crate::audio::owned(id, pid) {
+                return -EBADF;
+            }
+            match b {
+                0 => crate::audio::close(id),
+                1 => {
+                    crate::audio::finish(id);
+                    while crate::audio::exists(id) && !tasks::should_stop() {
+                        tasks::sleep(2);
+                    }
+                }
+                2 => crate::audio::set_paused(id, c != 0),
+                3 => crate::audio::set_stream_volume(id, c.min(100) as u8),
+                4 => return crate::audio::queued(id) as i64,
+                5 => crate::audio::flush(id),
+                _ => return -EINVAL,
+            }
+            0
         }
         _ => -1, // ไม่รู้จักบริการนี้
     }

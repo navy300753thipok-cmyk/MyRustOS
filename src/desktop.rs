@@ -12,6 +12,8 @@ use crate::browser::{self, Browser};
 use crate::apps::{self, AppInfo};
 use crate::appstore::{self, Store};
 use crate::viewer::{self, Viewer};
+use crate::audio;
+use crate::player::{self, Player};
 use crate::webview::{self, WebView};
 use crate::login::Login;
 use crate::users::{self, User};
@@ -83,6 +85,7 @@ enum App {
     Browser(Browser),
     Settings(Settings),
     Viewer(Viewer),
+    Player(Player),
     Web(WebView),
     User(UserWin), // หน้าต่างของโปรแกรมผู้ใช้ (ring 3) ภาพมาจาก usergfx
 }
@@ -98,6 +101,7 @@ enum AppKind {
     Browser,
     Settings,
     Viewer,
+    Player,
     Web,
     User,
 }
@@ -106,7 +110,7 @@ impl AppKind {
     // แอปที่ปรับขนาดได้ (วาดตามขนาดหน้าต่าง) ตัวอื่นขนาดตายตัว เช่นเกม เครื่องคิดเลข
     // ปุ่มขยายของแอปขนาดตายตัวเป็นสีเทากดไม่ได้ เหมือนกล่องโต้ตอบใน Windows
     fn resizable(self) -> bool {
-        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::Browser | AppKind::Viewer | AppKind::Web | AppKind::User | AppKind::TaskManager | AppKind::Settings | AppKind::Store | AppKind::App(_))
+        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::Browser | AppKind::Viewer | AppKind::Player | AppKind::Web | AppKind::User | AppKind::TaskManager | AppKind::Settings | AppKind::Store | AppKind::App(_))
     }
 
     fn name(self) -> &'static str {
@@ -120,6 +124,7 @@ impl AppKind {
             AppKind::Browser => "Browser",
             AppKind::Settings => "Settings",
             AppKind::Viewer => "Image Viewer",
+            AppKind::Player => "Music",
             AppKind::Web => "Web",
             AppKind::User => "Program",
         }
@@ -137,6 +142,7 @@ impl AppKind {
             AppKind::TaskManager => (Rgb(60, 160, 90), '%'),
             AppKind::Settings => (Rgb(96, 104, 122), '#'),
             AppKind::Viewer => (Rgb(190, 70, 150), 'P'),
+            AppKind::Player => (Rgb(236, 92, 134), '♪'),
             AppKind::Web => (Rgb(16, 140, 120), 'W'),
             AppKind::User => (Rgb(110, 90, 200), 'C'),
         }
@@ -272,6 +278,7 @@ impl Window {
             App::Settings(s) => s.resize(c.w, c.h),
             App::Files(f) => f.resize(c.w, c.h),
             App::Viewer(v) => v.resize(c.w, c.h),
+            App::Player(p) => p.resize(c.w, c.h),
             App::Web(w) => w.resize(c.w, c.h),
             App::User(u) => u.resize(c.w, c.h),
         }
@@ -292,6 +299,8 @@ enum Drag {
     Band { start_x: i32, start_y: i32, rect: Rect },
     // ลากเลือกข้อความใน Text Editor / Terminal
     Select { slot: usize },
+    // ลากแถบความดังในเมนูเสียง
+    Volume,
 }
 
 // สิ่งที่คลิกได้บน taskbar
@@ -299,6 +308,7 @@ enum Drag {
 enum Target {
     Start, // โลโก้ซ้ายบน: เปิดเมนูแอป
     Language,
+    Sound,
     Net,
     Clock,
     Dock(AppKind), // ไอคอนแอปใน Dock
@@ -464,6 +474,8 @@ pub struct Desktop {
     wallpaper: usize, // ลำดับใน wallpaper::WALLPAPERS
     net_status: net::Status, // สถานะเน็ตที่วาดไอคอนไว้ (เปลี่ยนเมื่อไรวาดไอคอนใหม่)
     net_menu_open: bool,
+    sound: audio::Info,    // สถานะเสียงที่วาดอยู่ (อ่านจาก audio.rs ใน tick)
+    sound_menu_open: bool,
     toast: Option<(String, u64)>, // แจ้งเตือนมุมขวาล่าง: (ข้อความ, หายไปตอน tick ที่เท่าไร)
     hot: Option<Rect>,            // ปุ่มที่เมาส์ชี้อยู่ (วาดไฮไลต์)
     switcher: Option<(Vec<usize>, usize)>, // Alt+Tab: (รายการหน้าต่าง, ตัวที่เลือก)
@@ -512,6 +524,8 @@ impl Desktop {
             wallpaper: 0,
             net_status: net::Status::Starting,
             net_menu_open: false,
+            sound: audio::Info { card: String::new(), outputs: Vec::new(), choice: 0, volume: 60, muted: false, streams: Vec::new() },
+            sound_menu_open: false,
             toast: None,
             hot: None,
             switcher: None,
@@ -549,6 +563,7 @@ impl Desktop {
         self.user = user.name;
         self.home = user.home;
         self.wallpaper = wallpaper::load();
+        audio::load_settings();
         self.sync_icons();
         self.open(AppKind::Terminal);
         self.mark_all();
@@ -556,6 +571,7 @@ impl Desktop {
 
     // ออกจากระบบ: ปิดทุกหน้าต่าง (terminal ปิด = โปรแกรมและงานที่สั่งจากมันหยุดด้วย) แล้วกลับไปหน้าล็อกอิน
     fn log_out(&mut self) {
+        self.sound_menu_open = false;
         let unsaved = self.windows.iter().flatten().any(|w| matches!(&w.app, App::Editor(e) if e.is_modified()));
         if unsaved {
             self.show_toast(String::from("Save or close your open text files first"));
@@ -688,7 +704,7 @@ impl Desktop {
             AppKind::Browser => self.open_browser(None),
             AppKind::Web => self.open_web(None),
             AppKind::User => self.open_terminal_app(),
-            AppKind::Viewer => self.open(AppKind::Files), // เลือกรูปจาก Files ก่อน
+            AppKind::Viewer | AppKind::Player => self.open(AppKind::Files), // เลือกรูปจาก Files ก่อน
         }
     }
 
@@ -834,6 +850,23 @@ impl Desktop {
             let v = Viewer::open(path);
             let title = v.title();
             self.open_window(AppKind::Viewer, &title, App::Viewer(v), viewer::PIXEL_WIDTH, viewer::PIXEL_HEIGHT);
+        } else if crate::music::is_music_name(path) {
+            // เครื่องเล่นเดียวพอ (สองเพลงดังพร้อมกันไม่มีใครอยากได้)
+            match self.windows_of(AppKind::Player).first().copied() {
+                Some(slot) => {
+                    if let Some(Some(Window { app: App::Player(p), title, .. })) = self.windows.get_mut(slot) {
+                        p.play(path);
+                        *title = p.title();
+                    }
+                    self.bring_to_front(slot);
+                    self.mark_all();
+                }
+                None => {
+                    let p = Player::open(path);
+                    let title = p.title();
+                    self.open_window(AppKind::Player, &title, App::Player(p), player::PIXEL_WIDTH, player::PIXEL_HEIGHT);
+                }
+            }
         } else {
             self.open_editor(path);
         }
@@ -1133,6 +1166,9 @@ impl Desktop {
         if self.net_menu_open && self.net_menu_rect().contains(x, y) {
             return self.net_menu_items().into_iter().find(|r| r.contains(x, y));
         }
+        if self.sound_menu_open && self.sound_menu_rect().contains(x, y) {
+            return self.sound_menu_items().into_iter().find(|r| r.contains(x, y));
+        }
         if self.on_bars(x, y) {
             return self.taskbar_targets().into_iter().map(|(r, _)| r).find(|r| r.contains(x, y));
         }
@@ -1153,6 +1189,10 @@ impl Desktop {
         let mut new_drag = None;
         let mut snap = None;
         match drag {
+            Drag::Volume => {
+                self.slide_volume();
+                return;
+            }
             Drag::Move { slot, offset_x, offset_y, start_x, start_y } => {
                 let Some(win) = &mut self.windows[slot] else { return };
                 let old = win.area();
@@ -1289,6 +1329,12 @@ impl Desktop {
     }
 
     fn release(&mut self) {
+        if let Some(Drag::Volume) = self.drag {
+            self.drag = None;
+            audio::save_settings();
+            audio::blip();
+            return;
+        }
         let (px, py) = (self.pointer_x, self.pointer_y);
         // ปล่อยปุ่มหลังกดบนหน้าเว็บของแอป Web = ส่ง "ปล่อยเมาส์" ไปให้ Edge
         if let Some(Drag::Select { slot }) = self.drag {
@@ -1458,6 +1504,29 @@ impl Desktop {
             }
         }
 
+        // เมนูเสียง: ลากแถบ, ปิดเสียง, เปิดหน้าตั้งค่า ที่อื่น = ปิดเมนู
+        if self.sound_menu_open {
+            let menu = self.sound_menu_rect();
+            let slider = self.volume_slider();
+            if Rect::new(slider.x - 6, slider.y - 10, slider.w + 12, slider.h + 20).contains(x, y) {
+                self.drag = Some(Drag::Volume);
+                self.slide_volume();
+                return;
+            }
+            let items = self.sound_menu_items();
+            if items[0].contains(x, y) {
+                self.change_volume(0, true);
+                return;
+            }
+            self.close_sound_menu();
+            if items[1].contains(x, y) {
+                self.open_settings(Page::Sound);
+            }
+            if menu.contains(x, y) || self.target_rect(Target::Sound).contains(x, y) {
+                return;
+            }
+        }
+
         if self.on_bars(x, y) {
             self.click_taskbar(x, y);
             return;
@@ -1544,6 +1613,11 @@ impl Desktop {
                                 u.mouse(usergfx::DOWN, cx, cy, 1);
                                 select = true; // ลากต่อ = MOVE กดค้าง, ปล่อย = UP (ใน release)
                             }
+                            App::Player(p) => {
+                                p.click(cx, cy);
+                                win.title = p.title();
+                                title_changed = true;
+                            }
                             App::Viewer(v) => {
                                 v.click(cx, cy);
                                 win.title = v.title();
@@ -1585,6 +1659,11 @@ impl Desktop {
                 crate::keyboard::toggle_thai();
                 self.mark(self.target_rect(Target::Language));
             }
+            Target::Sound => {
+                self.sound = audio::info();
+                self.sound_menu_open = true;
+                self.mark(shadowed(self.sound_menu_rect()).union(self.target_rect(Target::Sound)));
+            }
             Target::Net => {
                 self.net_menu_open = true;
                 self.mark(shadowed(self.net_menu_rect()).union(self.target_rect(Target::Net)));
@@ -1614,6 +1693,12 @@ impl Desktop {
     // ล้อเมาส์: เลื่อนหน้าต่างที่อยู่ใต้ลูกศร (ไม่ต้องคลิกให้มาอยู่บนสุดก่อน แบบ Windows สมัยใหม่)
     // หมุนหนึ่งคลิก = 3 บรรทัด
     fn wheel(&mut self, notches: i32) {
+        // หมุนล้อบนไอคอนลำโพงหรือในเมนูเสียง = ปรับความดัง
+        let (px, py) = (self.pointer_x, self.pointer_y);
+        if self.target_rect(Target::Sound).contains(px, py) || (self.sound_menu_open && self.sound_menu_rect().contains(px, py)) {
+            self.change_volume(-notches * 4, false);
+            return;
+        }
         let Some(slot) = self.window_at(self.pointer_x, self.pointer_y) else { return };
         let Some(win) = &mut self.windows[slot] else { return };
         let lines = notches * 3;
@@ -1663,7 +1748,8 @@ impl Desktop {
             return;
         }
         self.close_menu();
-        if self.start_open || self.net_menu_open {
+        if self.start_open || self.net_menu_open || self.sound_menu_open {
+            self.close_sound_menu();
             self.start_open = false;
             self.net_menu_open = false;
             self.mark_all();
@@ -1845,6 +1931,17 @@ impl Desktop {
                 self.mark(self.target_rect(Target::Language)); // วาดป้ายภาษาใหม่ แอปไม่ต้องรู้
                 return;
             }
+            Key::VolumeUp | Key::VolumeDown | Key::VolumeMute => {
+                match key {
+                    Key::VolumeUp => self.change_volume(5, false),
+                    Key::VolumeDown => self.change_volume(-5, false),
+                    _ => self.change_volume(0, true),
+                }
+                audio::blip();
+                let text = if audio::muted() { String::from("Sound is muted") } else { alloc::format!("Volume {}%", audio::volume()) };
+                self.show_toast(text);
+                return;
+            }
             Key::Super => {
                 self.start_open = !self.start_open;
                 self.net_menu_open = false;
@@ -1884,7 +1981,8 @@ impl Desktop {
                 }
                 return;
             }
-            Key::Escape if self.start_open || self.net_menu_open => {
+            Key::Escape if self.start_open || self.net_menu_open || self.sound_menu_open => {
+                self.sound_menu_open = false;
                 self.start_open = false;
                 self.net_menu_open = false;
                 self.mark_all();
@@ -1941,6 +2039,11 @@ impl Desktop {
                     files_changed = core::mem::take(&mut e.saved);
                 }
                 App::Store(s) => s.key(key),
+                App::Player(p) => {
+                    p.key(key);
+                    win.title = p.title();
+                    title_changed = true;
+                }
                 App::Viewer(v) => {
                     v.key(key);
                     let title = v.title();
@@ -2072,6 +2175,14 @@ impl Desktop {
                 }
                 App::Settings(s) => s.update(now),
                 App::Viewer(v) => v.update(now),
+                App::Player(p) => {
+                    let changed = p.update(now);
+                    if changed && p.title() != win.title {
+                        win.title = p.title();
+                        title_changed = true;
+                    }
+                    changed
+                }
                 App::Web(w) => {
                     let changed = w.update(now);
                     if changed && w.title() != win.title {
@@ -2150,6 +2261,15 @@ impl Desktop {
                 self.mark(shadowed(self.net_menu_rect()));
             }
         }
+        // เสียง: ความดัง/รูเสียบเปลี่ยน = วาดไอคอนและเมนูใหม่
+        let sound = audio::info();
+        if (sound.volume, sound.muted, &sound.card, &sound.outputs) != (self.sound.volume, self.sound.muted, &self.sound.card, &self.sound.outputs) {
+            self.mark(self.target_rect(Target::Sound));
+            if self.sound_menu_open {
+                self.mark(shadowed(self.sound_menu_rect()));
+            }
+            self.sound = sound;
+        }
         let ticks = crate::pic::ticks();
         if let Some(text) = net::take_events().pop() {
             // pop = เอาตัวท้าย (ข่าวล่าสุด) ข่าวเก่ากว่าที่ค้างไม่ต้องโชว์
@@ -2210,9 +2330,9 @@ impl Desktop {
     fn cursor_shape(&self) -> Cursor {
         let edges = match self.drag {
             Some(Drag::Resize { edges, .. }) => edges,
-            Some(Drag::Move { .. }) | Some(Drag::Icon { .. }) | Some(Drag::Row { .. }) | Some(Drag::Band { .. }) | Some(Drag::Select { .. }) => 0,
+            Some(Drag::Volume) | Some(Drag::Move { .. }) | Some(Drag::Icon { .. }) | Some(Drag::Row { .. }) | Some(Drag::Band { .. }) | Some(Drag::Select { .. }) => 0,
             None if self.login.is_some() => 0,
-            None if self.start_open || self.net_menu_open || self.menu.is_some() || self.taskbar().contains(self.pointer_x, self.pointer_y) => 0,
+            None if self.start_open || self.net_menu_open || self.sound_menu_open || self.menu.is_some() || self.taskbar().contains(self.pointer_x, self.pointer_y) => 0,
             None => {
                 let (x, y) = (self.pointer_x, self.pointer_y);
                 // หน้าต่างบนสุดที่ตำแหน่งนี้อยู่ในกรอบ (รวมขอบนอก)
@@ -2274,6 +2394,9 @@ impl Desktop {
         }
         if self.net_menu_open {
             self.draw_net_menu(c);
+        }
+        if self.sound_menu_open {
+            self.draw_sound_menu(c);
         }
         if let Some((text, _)) = &self.toast {
             let r = self.toast_rect();
@@ -2350,7 +2473,9 @@ impl Desktop {
         // ขวาบน: ภาษา, เน็ต, วันเวลา
         let clock = Rect::new(self.width - 6 - 144, y, 144, h);
         let net = Rect::new(clock.x - 4 - 30, y, 30, h);
-        let lang = Rect::new(net.x - 4 - 44, y, 44, h);
+        let sound = Rect::new(net.x - 4 - 30, y, 30, h);
+        let lang = Rect::new(sound.x - 4 - 44, y, 44, h);
+        out.push((sound, Target::Sound));
         out.push((lang, Target::Language));
         out.push((net, Target::Net));
         out.push((clock, Target::Clock));
@@ -2427,6 +2552,12 @@ impl Desktop {
                         }
                         let label = if crate::keyboard::thai_mode() { "ไทย" } else { "ENG" };
                         c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 4, label, TASKBAR_TEXT);
+                    }
+                    Target::Sound => {
+                        if hover || self.sound_menu_open {
+                            c.blend_rect(r, HOVER_DARK, 24);
+                        }
+                        draw_speaker(c, r.x + 5, r.y + 4, &self.sound);
                     }
                     Target::Net => {
                         if hover || self.net_menu_open {
@@ -2609,6 +2740,81 @@ impl Desktop {
             }
             c.draw_text(item.x + 10, item.y + 7, label, TASKBAR_TEXT);
         }
+    }
+
+    // ---------- เมนูเสียง ----------
+
+    fn sound_menu_rect(&self) -> Rect {
+        let icon = self.target_rect(Target::Sound);
+        Rect::new((icon.right() - 270).max(0), BAR_H + 4, 270, 146)
+    }
+
+    fn volume_slider(&self) -> Rect {
+        let m = self.sound_menu_rect();
+        Rect::new(m.x + 46, m.y + 62, 160, 8)
+    }
+
+    // 0 = ปุ่มลำโพง (ปิด/เปิดเสียง), 1 = เปิดหน้าตั้งค่า
+    fn sound_menu_items(&self) -> [Rect; 2] {
+        let m = self.sound_menu_rect();
+        [Rect::new(m.x + 8, m.y + 52, 28, 28), Rect::new(m.x + 4, m.y + 108, m.w - 8, MENU_ITEM_HEIGHT)]
+    }
+
+    fn close_sound_menu(&mut self) {
+        if self.sound_menu_open {
+            self.sound_menu_open = false;
+            self.mark(shadowed(self.sound_menu_rect()).union(self.target_rect(Target::Sound)));
+        }
+    }
+
+    fn slide_volume(&mut self) {
+        let s = self.volume_slider();
+        let volume = ((self.pointer_x - s.x).clamp(0, s.w) * 100 / s.w) as u8;
+        if volume != self.sound.volume || self.sound.muted {
+            audio::set_volume(volume);
+            self.sound_changed();
+        }
+    }
+
+    fn change_volume(&mut self, by: i32, toggle_mute: bool) {
+        if toggle_mute {
+            audio::set_muted(!audio::muted());
+        } else {
+            audio::set_volume((audio::volume() as i32 + by).clamp(0, 100) as u8);
+        }
+        audio::save_settings();
+        self.sound_changed();
+    }
+
+    fn sound_changed(&mut self) {
+        self.sound = audio::info();
+        self.mark(self.target_rect(Target::Sound));
+        if self.sound_menu_open {
+            self.mark(shadowed(self.sound_menu_rect()));
+        }
+    }
+
+    fn draw_sound_menu(&self, c: &mut Canvas) {
+        let menu = self.sound_menu_rect();
+        draw_panel(c, menu);
+        let card = if self.sound.card.is_empty() { "No sound card" } else { &self.sound.card };
+        c.draw_text(menu.x + 14, menu.y + 9, &fit_text(card, menu.w - 28), TASKBAR_TEXT);
+        let outputs: Vec<&str> = self.sound.outputs.iter().filter(|o| o.2).map(|o| o.0).collect();
+        c.draw_text(menu.x + 14, menu.y + 29, &fit_text(&outputs.join(" + "), menu.w - 28), TASKBAR_DIM);
+        let [mute, settings] = self.sound_menu_items();
+        if self.hot == Some(mute) {
+            c.blend_rect(mute, HOVER_DARK, 24);
+        }
+        draw_speaker(c, mute.x + 4, mute.y + 6, &self.sound);
+        let s = self.volume_slider();
+        draw_slider(c, s, self.sound.volume, self.sound.muted);
+        let text = alloc::format!("{}%", self.sound.volume);
+        c.draw_text(menu.right() - 14 - text_width(&text), s.y - 4, &text, TASKBAR_TEXT);
+        c.fill_rect(Rect::new(menu.x + 8, settings.y - 6, menu.w - 16, 1), PANEL_EDGE);
+        if self.hot == Some(settings) {
+            c.blend_rect(settings, HOVER_DARK, 24);
+        }
+        c.draw_text(settings.x + 10, settings.y + 7, "Sound settings", TASKBAR_TEXT);
     }
 
     fn toast_rect(&self) -> Rect {
@@ -3476,6 +3682,31 @@ fn blend_round(c: &mut Canvas, r: Rect, color: Rgb, alpha: u32) {
     c.blend_rect(Rect::new(r.x, r.y + 4, r.w, r.h - 8), color, alpha);
 }
 
+// ลำโพง 20x16 + คลื่นเสียงตามความดัง (ปิดเสียง/ไม่มีการ์ด = กากบาท)
+fn draw_speaker(c: &mut Canvas, x: i32, y: i32, sound: &audio::Info) {
+    let off = sound.muted || sound.volume == 0 || sound.card.is_empty();
+    let color = if off { TASKBAR_DIM } else { TASKBAR_TEXT };
+    c.fill_rect(Rect::new(x, y + 5, 4, 6), color);
+    for i in 0..5 {
+        c.fill_rect(Rect::new(x + 4 + i, y + 5 - i, 1, 6 + 2 * i), color);
+    }
+    if off {
+        c.draw_char(x + 11, y, b'x', Rgb(235, 90, 80), None);
+        return;
+    }
+    for wave in 0..1 + (sound.volume as i32 > 33) as i32 + (sound.volume as i32 > 66) as i32 {
+        c.fill_rect(Rect::new(x + 11 + wave * 3, y + 5 - wave * 2, 1, 6 + wave * 4), color);
+    }
+}
+
+pub(crate) fn draw_slider(c: &mut Canvas, r: Rect, percent: u8, dim: bool) {
+    let at = r.w * percent.min(100) as i32 / 100;
+    c.fill_rect(r, Rgb(150, 154, 166));
+    c.fill_rect(Rect::new(r.x, r.y, at, r.h), if dim { Rgb(110, 114, 126) } else { ACCENT });
+    c.fill_rect(Rect::new(r.x + at - 4, r.y - 5, 8, r.h + 10), BLACK);
+    c.fill_rect(Rect::new(r.x + at - 3, r.y - 4, 6, r.h + 8), WHITE);
+}
+
 const NET_MENU_ACTIONS_TOP: i32 = 54; // รายการกดได้ในเมนูเน็ตเริ่มที่ y นี้ (เหนือขึ้นไปเป็นสถานะ)
 
 fn net_color(s: net::Status) -> Rgb {
@@ -3626,6 +3857,7 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
             App::Settings(s) => s.draw(c, content.x, content.y),
             App::Browser(b) => b.draw(c, content.x, content.y, focused),
             App::Viewer(v) => v.draw(c, content.x, content.y),
+            App::Player(p) => p.draw(c, content.x, content.y),
             App::Web(w) => w.draw(c, content.x, content.y),
             App::User(u) => u.draw(c, content.x, content.y),
         }

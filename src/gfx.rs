@@ -602,6 +602,7 @@ pub fn glyph_char(g: Glyph) -> char {
 pub fn to_font_byte(c: char) -> u8 {
     match c {
         c if (c as u32) < 0x80 => c as u8,
+        '♪' => 0x0D,
         '÷' => 0xF6,
         '±' => 0xF1,
         '√' => 0xFB,

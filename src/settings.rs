@@ -5,6 +5,7 @@
 // - แอปนี้ทำงานในนามของคนที่ล็อกอิน ไม่ใช่ root: เปลี่ยนรหัสต้องใส่รหัสเดิม เพิ่มบัญชีต้องเป็นผู้ดูแลและใส่รหัสตัวเอง
 //   (เหมือน sudo) การตรวจทำในงานเบื้องหลัง "accounts" เพราะคำนวณรหัสช้าโดยตั้งใจ
 
+use crate::audio;
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
 use crate::keyboard::{self, Key};
 use crate::netsettings::{self, NetSettings};
@@ -38,6 +39,7 @@ const BAD: Rgb = Rgb(190, 40, 30);
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
     Network,
+    Sound,
     Personalization,
     Language,
     Storage,
@@ -45,8 +47,9 @@ pub enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, Rgb, char); 6] = [
+const PAGES: [(Page, &str, Rgb, char); 7] = [
     (Page::Network, "Network", Rgb(80, 110, 220), 'N'),
+    (Page::Sound, "Sound", Rgb(236, 92, 134), '♪'),
     (Page::Personalization, "Personalization", Rgb(130, 90, 200), 'P'),
     (Page::Language, "Keyboard & Language", Rgb(60, 140, 160), 'K'),
     (Page::Storage, "Storage", Rgb(77, 150, 40), 'S'),
@@ -86,6 +89,7 @@ pub struct Settings {
     message: Option<(bool, String)>, // (สำเร็จไหม, ข้อความ)
     sample: String,                  // ช่องลองพิมพ์ในหน้าภาษา
     wallpaper: usize,
+    sound: audio::Info,
     up: u64, // วินาทีที่เปิดเครื่องมา (หน้า About)
     width: i32,
     height: i32,
@@ -104,6 +108,7 @@ impl Settings {
             message: None,
             sample: String::new(),
             wallpaper: wallpaper::load(),
+            sound: audio::info(),
             up: 0,
             width: PIXEL_WIDTH,
             height: PIXEL_HEIGHT,
@@ -134,7 +139,12 @@ impl Settings {
     pub fn update(&mut self, now: u64) -> bool {
         let up = now / crate::pic::TIMER_HZ;
         let clock = core::mem::replace(&mut self.up, up) != up && self.page == Page::About;
-        let network = (self.network.update(now) && self.page == Page::Network) || clock;
+        let mut network = (self.network.update(now) && self.page == Page::Network) || clock;
+        if self.page == Page::Sound && now % 10 < 2 {
+            let sound = audio::info();
+            network |= sound != self.sound;
+            self.sound = sound;
+        }
         let Some(result) = self.waiting.as_ref().and_then(|a| a.lock().take()) else { return network };
         self.waiting = None;
         match result {
@@ -175,6 +185,88 @@ impl Settings {
         Rect::new(b.x, b.y + 190, b.w.min(400), 30)
     }
 
+    // หน้า Sound: แถบความดังรวม, ปุ่ม Mute/Test, ตัวเลือกช่องเสียง (0 = อัตโนมัติ), แถบของแต่ละโปรแกรม
+    fn volume_rect(&self) -> Rect {
+        let b = self.body();
+        Rect::new(b.x, b.y + 72, 260, 8)
+    }
+
+    fn sound_button(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.x + i as i32 * 130, b.y + 98, 120, 30)
+    }
+
+    fn output_rect(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.x, b.y + 166 + i as i32 * 26, 300, 24)
+    }
+
+    fn stream_rect(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.x + 150, b.y + 236 + self.sound.outputs.len().min(4) as i32 * 26 + i as i32 * 28, 160, 8)
+    }
+
+    fn click_sound(&mut self, x: i32, y: i32) {
+        // คืนเปอร์เซ็นต์ถ้าคลิกโดนแถบ (เผื่อขอบบนล่างให้กดง่าย)
+        let hit = |r: Rect| Rect::new(r.x - 4, r.y - 8, r.w + 8, r.h + 16).contains(x, y).then(|| ((x - r.x).clamp(0, r.w) * 100 / r.w) as u8);
+        if let Some(volume) = hit(self.volume_rect()) {
+            audio::set_volume(volume);
+            audio::blip();
+        } else if self.sound_button(0).contains(x, y) {
+            audio::set_muted(!audio::muted());
+        } else if self.sound_button(1).contains(x, y) {
+            if let Some(task) = tasks::spawn("soundtest", true, audio::test_speakers) {
+                tasks::release(task);
+            }
+        } else if let Some(i) = (0..=self.sound.outputs.len().min(4)).find(|&i| self.output_rect(i).contains(x, y)) {
+            audio::set_output(i as u8);
+        } else if let Some((id, volume)) = (0..self.sound.streams.len().min(4)).find_map(|i| hit(self.stream_rect(i)).map(|v| (self.sound.streams[i].0, v))) {
+            audio::set_stream_volume(id, volume);
+        } else {
+            return;
+        }
+        audio::save_settings();
+        self.sound = audio::info();
+    }
+
+    fn draw_sound(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
+        let at = |r: Rect| Rect::new(r.x + x, r.y + y, r.w, r.h);
+        let s = &self.sound;
+        let card = if s.card.is_empty() { "No sound card found (beep uses the PC speaker)" } else { &s.card };
+        c.draw_text(b.x, b.y + 40, card, DIM);
+        let v = at(self.volume_rect());
+        crate::desktop::draw_slider(c, v, s.volume, s.muted);
+        c.draw_text(v.right() + 14, v.y - 4, &if s.muted { String::from("Muted") } else { format!("{}%", s.volume) }, TEXT);
+        for (i, label) in [if s.muted { "Unmute" } else { "Mute" }, "Test speakers"].into_iter().enumerate() {
+            let r = at(self.sound_button(i));
+            c.fill_rect(r, BUTTON);
+            c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 7, label, TEXT);
+        }
+        c.draw_text(b.x, b.y + 144, "Play through", TEXT);
+        for i in 0..=s.outputs.len().min(4) {
+            let r = at(self.output_rect(i));
+            c.fill_circle(r.x + 8, r.y + 12, 6, LINE);
+            c.fill_circle(r.x + 8, r.y + 12, 4, if s.choice as usize == i { ACCENT } else { WHITE });
+            let text = match i.checked_sub(1).map(|i| &s.outputs[i]) {
+                None => String::from("Automatic (headphones first)"),
+                Some((name, plugged, on)) => format!("{}{}{}", name, match plugged { Some(true) => " - plugged in", Some(false) => " - nothing plugged in", None => "" }, if *on { "  (in use)" } else { "" }),
+            };
+            c.draw_text(r.x + 24, r.y + 4, &text, TEXT);
+        }
+        let top = at(self.stream_rect(0)).y - 26;
+        c.draw_text(b.x, top, "Programs playing now", TEXT);
+        if s.streams.is_empty() {
+            c.draw_text(b.x, top + 22, "None", DIM);
+        }
+        for (i, (_, name, volume, level)) in s.streams.iter().take(4).enumerate() {
+            let r = at(self.stream_rect(i));
+            c.draw_text(b.x, r.y - 4, &crate::desktop::fit_text(name, 140), TEXT);
+            crate::desktop::draw_slider(c, r, *volume, false);
+            c.fill_rect(Rect::new(r.right() + 16, r.y, 80, r.h), BUTTON);
+            c.fill_rect(Rect::new(r.right() + 16, r.y, 80 * *level as i32 / 100, r.h), GOOD);
+        }
+    }
+
     // ปุ่มใต้รายชื่อบัญชี: 0 = เปลี่ยนรหัส, 1 = เพิ่มบัญชี
     fn account_button(&self, i: usize) -> Rect {
         let b = self.body();
@@ -207,6 +299,7 @@ impl Settings {
         }
         match self.page {
             Page::Network => self.network.click(x - SIDE_W, y, now),
+            Page::Sound => self.click_sound(x, y),
             Page::Personalization => {
                 if let Some(i) = (0..WALLPAPERS.len()).find(|&i| self.paper_rect(i).contains(x, y)) {
                     self.wallpaper = i;
@@ -356,7 +449,7 @@ impl Settings {
                 c.fill_rect(Rect::new(r.x, r.y + 8, 3, r.h - 16), ACCENT);
             }
             c.fill_rect(Rect::new(r.x + 8, r.y + 8, 18, 18), color);
-            c.draw_char(r.x + 13, r.y + 9, letter as u8, WHITE, None);
+            c.draw_char(r.x + 13, r.y + 9, crate::gfx::to_font_byte(letter), WHITE, None);
             c.draw_text(r.x + 34, r.y + 9, name, TEXT);
         }
         if self.page == Page::Network {
@@ -368,6 +461,7 @@ impl Settings {
         let title = PAGES.iter().find(|p| p.0 == self.page).map_or("", |p| p.1);
         c.draw_text_scaled(b.x, b.y, title, TEXT, 2);
         match self.page {
+            Page::Sound => self.draw_sound(c, x, y, b),
             Page::Personalization => self.draw_papers(c, x, y, b),
             Page::Language => self.draw_language(c, x, y, b),
             Page::Storage => self.draw_storage(c, b),

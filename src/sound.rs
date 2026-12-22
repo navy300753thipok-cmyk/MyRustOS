@@ -1,4 +1,4 @@
-// sound.rs — เสียงจาก PC speaker (ลำโพงเล็กบนเมนบอร์ด มีมาตั้งแต่ IBM PC ปี 1981)
+// sound.rs — เสียง beep และโน้ต: ออกการ์ดเสียงถ้ามี (audio.rs) ไม่มีก็ใช้ PC speaker (ลำโพงเล็กบนเมนบอร์ด มีมาตั้งแต่ IBM PC ปี 1981)
 //
 // แนวคิด:
 // - ชิปนับเวลา PIT มี 3 ช่อง: ช่อง 0 = timer interrupt ของเรา (pic.rs), ช่อง 2 = ต่อกับลำโพง
@@ -37,9 +37,32 @@ fn tone_off() {
 
 // ดังความถี่ hz นาน ms มิลลิวินาที (กลับทันที ไม่รอ)
 pub fn beep(hz: u32, ms: u64) {
+    if crate::audio::ready() && crate::audio::play_once("Beep", &tone(hz, ms, false)) {
+        return;
+    }
     let mut stop = STOP_AT.lock();
     tone_on(hz);
     *stop = crate::pic::ticks() + (ms * crate::pic::TIMER_HZ / 1000).max(1);
+}
+
+// คลื่นเสียงสำหรับการ์ดเสียง 48 kHz ช่องเดียว bell = ค่อย ๆ เบาลงแบบเคาะระฆัง
+fn tone(hz: u32, ms: u64, bell: bool) -> Vec<i16> {
+    let rate = crate::audio::RATE as u64;
+    let n = (rate * ms / 1000) as usize;
+    let step = 2.0 * core::f64::consts::PI * hz as f64 / rate as f64;
+    let mut fade = 1.0;
+    (0..n)
+        .map(|i| {
+            // ขึ้นและลงนุ่ม ๆ 5 ms หัวท้าย ไม่งั้นได้ยินเสียง "แป๊ก"
+            let edge = (i.min(n - 1 - i) as f64 / 240.0).min(1.0);
+            if bell {
+                fade *= 0.99992;
+            }
+            let t = i as f64 * step;
+            let wave = if bell { crate::audio::sin(t) * 0.8 + crate::audio::sin(t * 2.0) * 0.2 } else { crate::audio::sin(t) };
+            (wave * edge * fade * 14000.0) as i16
+        })
+        .collect()
 }
 
 // desktop เรียกทุกรอบ: ถึงเวลาแล้วปิดเสียง
@@ -92,6 +115,22 @@ pub const DEMO: &str = "C5 E5 G5 C6:2 - G5 E5 C5:2 - C5 D5 E5 F5 G5:3";
 
 // เล่นทำนอง (เรียกจากงานเบื้องหลัง: หลับระหว่างโน้ต CPU ว่างให้งานอื่น) หนึ่งจังหวะ = beat_ms
 pub fn play(notes: &[(u32, u32)], beat_ms: u64) -> String {
+    if let Some(stream) = crate::audio::open("Melody", crate::audio::RATE, 1, 0) {
+        for (i, &(hz, beats)) in notes.iter().enumerate() {
+            let ms = beat_ms * beats as u64;
+            let samples = if hz > 0 { tone(hz, ms, true) } else { alloc::vec![0; (crate::audio::RATE as u64 * ms / 1000) as usize] };
+            if !crate::audio::write_all(stream, &samples) {
+                crate::audio::close(stream);
+                return alloc::format!("stopped after {} notes", i);
+            }
+        }
+        crate::audio::finish(stream);
+        while crate::audio::exists(stream) && !crate::tasks::should_stop() {
+            crate::tasks::sleep(5);
+        }
+        crate::audio::close(stream);
+        return alloc::format!("played {} notes", notes.len());
+    }
     for (i, &(hz, beats)) in notes.iter().enumerate() {
         if crate::tasks::should_stop() {
             tone_off();

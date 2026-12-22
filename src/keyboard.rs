@@ -26,6 +26,9 @@ pub enum Key {
     PageDown,
     Escape,
     Ctrl(char), // Ctrl + ตัวอักษร (เก็บเป็นตัวเล็ก) เช่น Ctrl+C = Ctrl('c')
+    VolumeUp, // แป้นปรับเสียงบนคีย์บอร์ดแบบมัลติมีเดีย
+    VolumeDown,
+    VolumeMute,
     LanguageChanged, // กด ` สลับภาษา (desktop วาดป้าย EN/TH ใหม่ แอปไม่ต้องทำอะไร)
     // แป้นของตัวจัดการหน้าต่าง (desktop รับเอง ไม่ส่งให้แอป)
     AltTab(bool),    // Alt+Tab (true = กด Shift ด้วย ถอยหลัง)
@@ -175,6 +178,9 @@ impl Keyboard {
                 0x53 => Some(Key::Delete),
                 0x49 => Some(Key::PageUp),
                 0x51 => Some(Key::PageDown),
+                0x30 => Some(Key::VolumeUp),
+                0x2E => Some(Key::VolumeDown),
+                0x20 => Some(Key::VolumeMute),
                 0x1C => Some(Key::Char('\n')), // Enter บนแป้นตัวเลข
                 _ => None, // แป้นอื่น (เช่น Shift ปลอมที่ Print Screen ส่งมา) ไม่สนใจ
             };

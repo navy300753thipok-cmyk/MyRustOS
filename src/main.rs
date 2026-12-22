@@ -76,6 +76,10 @@ mod port;
 mod ps2;
 mod rtc;
 mod sound;
+mod audio;
+mod hda;
+mod music;
+mod player;
 mod storage;
 mod tasks;
 mod spin;
@@ -178,6 +182,8 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     });
     // งานระบบ "net": หาการ์ดแลน ขอ IP (DHCP) แล้วคอยรับข้อมูลจากเครือข่ายไปตลอด
     tasks::spawn("net", false, net::run);
+    // งานระบบ "audio": หาการ์ดเสียงแล้วคอยผสมเสียงของทุกโปรแกรมส่งให้การ์ด
+    tasks::spawn("audio", false, audio::run);
     // งาน "smp": ปลุกคอร์อื่นของ CPU (เลือกเมนู "one core" ตอนบูตเพื่อข้าม ถ้าเครื่องไหนมีปัญหา)
     let cores = if multiboot::has_option(multiboot_info, "cores=1") { alloc::vec::Vec::new() } else { acpi::cpus(multiboot_info) };
     serial_println!("smp: firmware lists {} core(s)", cores.len());

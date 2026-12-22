@@ -12,6 +12,9 @@ use core::arch::asm;
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
 
+// ถามหนึ่งครั้งต้องแตะสองพอร์ต: งานสองงานบนคนละคอร์แทรกกันแล้วจะได้คำตอบของอุปกรณ์ผิดตัว จึงต้องมีกุญแจ
+static PORTS: crate::spin::SpinLock<()> = crate::spin::SpinLock::new(());
+
 fn outl(port: u16, value: u32) {
     unsafe { asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags)) }
 }
@@ -41,11 +44,13 @@ impl Device {
     }
 
     pub fn read32(&self, offset: u8) -> u32 {
+        let _guard = PORTS.lock();
         outl(CONFIG_ADDRESS, self.address(offset));
         inl(CONFIG_DATA)
     }
 
     pub fn write32(&self, offset: u8, value: u32) {
+        let _guard = PORTS.lock();
         outl(CONFIG_ADDRESS, self.address(offset));
         outl(CONFIG_DATA, value);
     }

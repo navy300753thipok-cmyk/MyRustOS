@@ -27,6 +27,12 @@ pub struct SpinLock<T> {
 // T: Send = ข้อมูลข้างในต้องย้ายข้ามเธรดได้ (เงื่อนไขมาตรฐานของ lock ทุกแบบ)
 unsafe impl<T: Send> Sync for SpinLock<T> {}
 
+impl<T: Default> Default for SpinLock<T> {
+    fn default() -> SpinLock<T> {
+        SpinLock::new(T::default())
+    }
+}
+
 impl<T> SpinLock<T> {
     // const fn ทำให้สร้างใน static ได้ (static ต้องรู้ค่าตั้งแต่ตอนคอมไพล์)
     pub const fn new(data: T) -> SpinLock<T> {

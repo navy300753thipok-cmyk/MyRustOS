@@ -26,6 +26,7 @@ PROGRAMS = {
     "chello": (["chello/hello.c"], [], "-O2"),
     "threads": (["threads/threads.c"], [], "-O2"),
     "paint": (["paint/paint.c"], [], "-O2"),
+    "tone": (["tone/tone.c"], [], "-O2"),
     "fetch": (["fetch/fetch.c"], [], "-O2"),
     "lua": ([f for f in sorted(glob.glob(os.path.join(USER, "lua", "src", "*.c")))], ["-DLUA_COMPAT_5_3"], "-Os"),
 }

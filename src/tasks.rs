@@ -128,6 +128,7 @@ struct Slot {
     futex_woken: bool,              // ตื่นเพราะมีคนปลุก (ไม่ใช่หมดเวลา)
     group_end: Option<GroupEnd>,
     on_core: bool,
+    realtime: bool, // งานที่ช้าไม่ได้ (เสียง): ตื่นแล้วได้ CPU ก่อนงานเบื้องหลังอื่น
     urgent: bool, // ทำงานที่ desktop รอผลอยู่: timer ไม่แย่ง CPU ไปให้งานอื่น
     user_context: Context,          // รีจิสเตอร์ของโปรแกรมตอนเรียก system call
 }
@@ -160,6 +161,7 @@ impl Slot {
         futex_woken: false,
         group_end: None,
         on_core: false,
+        realtime: false,
         urgent: false,
         user_context: unsafe { core::mem::zeroed() },
     };
@@ -434,6 +436,7 @@ pub fn spawn(name: &str, killable: bool, job: impl FnOnce() -> String + Send + '
         slot.context = context;
         slot.stack = stack;
         slot.killable = killable;
+        slot.realtime = false;
         slot.urgent = false;
         slot.stop = false;
         slot.detached = false;
@@ -605,6 +608,7 @@ pub fn spawn_thread(new: NewThread) -> Result<u32, ThreadError> {
         slot.context = context;
         slot.stack = stack;
         slot.killable = true;
+        slot.realtime = false;
         slot.urgent = false;
         slot.stop = false;
         slot.detached = true; // ไม่มีใครเรียก collect: คนรอใช้ futex ที่ clear_tid แทน
@@ -888,6 +892,14 @@ pub fn idle_cores() -> usize {
         let me = cpu_id();
         (0..MAX_CPUS).filter(|&c| c != me && s.cores[c].online && s.cores[c].current == IDLE + c).count()
     })
+}
+
+// งานนี้มีเส้นตาย (เหมือน SCHED_FIFO ของ Linux) ใช้กับงานที่ทำนิดเดียวแล้วหลับเท่านั้น ไม่งั้นงานอื่นอด CPU
+pub fn set_realtime() {
+    with(|s| {
+        let me = s.current();
+        s.slots[me].realtime = true;
+    });
 }
 
 pub fn set_urgent(on: bool) {
@@ -1177,6 +1189,10 @@ fn pick_round_robin(s: &Scheduler, cpu: usize) -> usize {
     if desktop_ready && me != DESKTOP {
         return DESKTOP;
     }
+    // ไม่เลือกตัวเองซ้ำ: ถ้ามันยก CPU เพราะรอกุญแจ เจ้าของกุญแจต้องได้ทำต่อ
+    if let Some(i) = (1..MAX_TASKS).find(|&i| i != me && s.slots[i].realtime && s.slots[i].state == State::Ready && !s.slots[i].on_core) {
+        return i;
+    }
     for step in 1..=MAX_TASKS {
         let i = (s.last + step) % MAX_TASKS;
         // on_core: คอร์อื่นทำอยู่ (ถ้าเป็นงานของเราเอง ทำต่อได้)
@@ -1202,7 +1218,8 @@ fn switch_to(s: &mut Scheduler, cpu: usize, next: usize, frame: &mut InterruptFr
         core::ptr::copy_nonoverlapping(new.fx.as_ptr(), fx, 512);
     }
     s.cores[cpu].current = next;
-    if next != DESKTOP && next < MAX_TASKS {
+    if next != DESKTOP && next < MAX_TASKS && !s.slots[next].realtime {
+        // งาน realtime ไม่นับเป็นคิว ไม่งั้นงานช่องถัดจากมันได้ CPU ซ้ำทุกรอบ
         s.last = next;
     }
     s.switches += 1;

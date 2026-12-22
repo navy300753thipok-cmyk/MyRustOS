@@ -55,7 +55,7 @@ pub fn poll(out: &mut Vec<Input>) {
 // ---------- รอเวลาแบบไม่ใช้ timer (ตอนบูต interrupt ยังไม่เปิด) ----------
 
 // อ่านพอร์ต 0x80 (พอร์ตเปล่าสำหรับหน่วงเวลา) ครั้งละ ~1 ไมโครวินาที
-fn delay_us(us: u32) {
+pub fn delay_us(us: u32) {
     for _ in 0..us {
         inb(0x80);
     }
