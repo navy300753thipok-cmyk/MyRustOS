@@ -25,13 +25,12 @@ pub const PIXEL_WIDTH: i32 = 920;
 pub const PIXEL_HEIGHT: i32 = 560;
 const BAR: i32 = 32; // แถบปุ่ม + ช่องที่อยู่ด้านบน
 const DEFAULT_HOST: &str = "10.0.2.2:8765"; // QEMU: 10.0.2.2 = เครื่อง Windows ที่รัน QEMU
-const BAR_BG: Rgb = Rgb(243, 243, 243);
-const FIELD_BG: Rgb = Rgb(255, 255, 255);
-const FIELD_LINE: Rgb = Rgb(200, 200, 206);
-const FOCUS_LINE: Rgb = Rgb(0, 120, 212);
-const TEXT: Rgb = Rgb(30, 30, 30);
-const DIM: Rgb = Rgb(120, 120, 128);
-const PAGE_BG: Rgb = Rgb(255, 255, 255);
+const BAR_BG: Rgb = crate::theme::BAR;
+const FIELD_BG: Rgb = crate::theme::FIELD;
+const FIELD_LINE: Rgb = crate::theme::LINE;
+const FOCUS_LINE: Rgb = crate::theme::ACCENT;
+const TEXT: Rgb = crate::theme::TEXT;
+const DIM: Rgb = crate::theme::DIM;
 
 // คำสั่งที่รอส่ง (เก็บเป็นโครงสร้าง ไม่ใช่ข้อความ: จะได้รวมคำสั่งที่ต่อกันได้ เช่น ตัวอักษรหลายตัว → ส่งครั้งเดียว)
 enum Command {
@@ -317,7 +316,7 @@ impl WebView {
         for (i, label) in ["<", ">", "R"].iter().enumerate() {
             let b = WebView::button(i as i32);
             let b = Rect::new(x + b.x, y + b.y, b.w, b.h);
-            c.fill_rect(b, Rgb(232, 232, 236));
+            c.fill_rect(b, crate::theme::BUTTON);
             c.draw_text(b.x + (b.w - 8) / 2, b.y + 4, label, TEXT);
         }
         let f = self.field();
@@ -356,7 +355,7 @@ impl WebView {
             // ปกติภาพขนาดเท่าหน้าต่างพอดี (1:1) ถ้าเพิ่งปรับหน้าต่าง draw_image ยืด/หดให้เต็มชั่วคราวจนภาพใหม่มา
             Some(img) => c.draw_image(page, img.width, img.height, &img.pixels),
             None => {
-                c.fill_rect(page, PAGE_BG);
+                c.fill_rect(page, crate::theme::PAGE);
                 let lines = [
                     format!("Web: pages are drawn by Edge on a helper PC ({})", self.shared.host),
                     String::new(),

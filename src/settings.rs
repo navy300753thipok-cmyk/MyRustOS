@@ -5,6 +5,7 @@
 // - แอปนี้ทำงานในนามของคนที่ล็อกอิน ไม่ใช่ root: เปลี่ยนรหัสต้องใส่รหัสเดิม เพิ่มบัญชีต้องเป็นผู้ดูแลและใส่รหัสตัวเอง
 //   (เหมือน sudo) การตรวจทำในงานเบื้องหลัง "accounts" เพราะคำนวณรหัสช้าโดยตั้งใจ
 
+use crate::art::Icon;
 use crate::audio;
 use crate::bluetooth;
 use crate::display;
@@ -20,26 +21,29 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-pub const PIXEL_WIDTH: i32 = 700;
-pub const PIXEL_HEIGHT: i32 = 470;
+pub const PIXEL_WIDTH: i32 = 686;
+pub const PIXEL_HEIGHT: i32 = 540;
 
-const SIDE_W: i32 = 200;
-const ITEM_H: i32 = 34;
+const SIDE_W: i32 = 70; // เนื้อหาของหน้าเริ่มที่ x นี้ (ซ้ายเป็นปุ่มย้อนกลับ)
+const TOP_H: i32 = 52; // แถบค้นหาของหน้าแรก
+const TILE: i32 = 142;
+const TILE_GAP: i32 = 16;
 
-const PAGE: Rgb = Rgb(250, 250, 252);
-const SIDE: Rgb = Rgb(240, 241, 245);
-const LINE: Rgb = Rgb(214, 216, 222);
-const TEXT: Rgb = Rgb(30, 30, 36);
-const DIM: Rgb = Rgb(120, 120, 130);
-const SELECT: Rgb = Rgb(206, 224, 250);
-const ACCENT: Rgb = Rgb(0, 120, 212);
-const BUTTON: Rgb = Rgb(222, 224, 230);
-const WHITE: Rgb = Rgb(255, 255, 255);
-const GOOD: Rgb = Rgb(20, 130, 60);
-const BAD: Rgb = Rgb(190, 40, 30);
+const PAGE: Rgb = crate::theme::PAGE;
+const SIDE: Rgb = crate::theme::SIDE;
+const LINE: Rgb = crate::theme::LINE;
+const TEXT: Rgb = crate::theme::TEXT;
+const DIM: Rgb = crate::theme::DIM;
+const SELECT: Rgb = crate::theme::SELECT;
+const ACCENT: Rgb = crate::theme::ACCENT;
+const BUTTON: Rgb = crate::theme::BUTTON;
+const WHITE: Rgb = crate::theme::WHITE;
+const GOOD: Rgb = crate::theme::GOOD;
+const BAD: Rgb = crate::theme::BAD;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
+    Home, // ตารางไอคอนของทุกหน้า + ช่องค้นหา
     Network,
     Sound,
     Bluetooth,
@@ -51,17 +55,20 @@ pub enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, Rgb, char); 9] = [
-    (Page::Network, "Network", Rgb(80, 110, 220), 'N'),
-    (Page::Sound, "Sound", Rgb(236, 92, 134), '♪'),
-    (Page::Bluetooth, "Bluetooth", Rgb(0, 110, 220), 'B'),
-    (Page::Display, "Display", Rgb(40, 130, 200), 'D'),
-    (Page::Personalization, "Personalization", Rgb(130, 90, 200), 'P'),
-    (Page::Language, "Keyboard & Language", Rgb(60, 140, 160), 'K'),
-    (Page::Storage, "Storage", Rgb(77, 150, 40), 'S'),
-    (Page::Accounts, "Accounts", Rgb(222, 99, 52), 'U'),
-    (Page::About, "About", Rgb(110, 116, 128), 'i'),
+const PAGES: [(Page, &str, Icon, &str); 9] = [
+    // หน้า, ชื่อ, ไอคอน, คำอื่นที่คนอาจพิมพ์ค้น
+    (Page::Accounts, "Accounts", Icon::Accounts, "user password login"),
+    (Page::Display, "Display", Icon::Display, "screen resolution monitor"),
+    (Page::Personalization, "Personalization", Icon::Palette, "wallpaper background theme"),
+    (Page::Network, "Network", Icon::Network, "internet dns ip lan wifi"),
+    (Page::Sound, "Sound", Icon::Sound, "volume speaker audio mute"),
+    (Page::Bluetooth, "Bluetooth", Icon::Bluetooth, "wireless mouse headphones"),
+    (Page::Language, "Keyboard & Language", Icon::Keyboard, "thai english typing"),
+    (Page::Storage, "Storage", Icon::Storage, "disk usb space"),
+    (Page::About, "About", Icon::About, "system memory processor version"),
 ];
+
+const BACK: usize = usize::MAX;
 
 // หน้าที่คำในคำสั่ง `settings NAME` หมายถึง
 pub fn find_page(name: &str) -> Option<Page> {
@@ -95,6 +102,9 @@ pub struct Settings {
     message: Option<(bool, String)>, // (สำเร็จไหม, ข้อความ)
     sample: String,                  // ช่องลองพิมพ์ในหน้าภาษา
     wallpaper: usize,
+    search: String,       // ที่พิมพ์ในช่องค้นหาของหน้าแรก
+    picked: usize,        // การ์ดที่เลือกด้วยลูกศร
+    hot: Option<usize>,   // การ์ดที่เมาส์ชี้ (BACK = ปุ่มย้อนกลับ)
     sound: audio::Info,
     bluetooth: bluetooth::Info,
     up: u64, // วินาทีที่เปิดเครื่องมา (หน้า About)
@@ -115,6 +125,9 @@ impl Settings {
             message: None,
             sample: String::new(),
             wallpaper: wallpaper::load(),
+            search: String::new(),
+            picked: 0,
+            hot: None,
             sound: audio::info(),
             bluetooth: bluetooth::info(),
             up: 0,
@@ -132,6 +145,9 @@ impl Settings {
 
     pub fn show(&mut self, page: Page) {
         self.page = page;
+        self.search.clear();
+        self.picked = 0;
+        self.hot = None;
         self.form = None;
         self.message = None;
         self.wallpaper = wallpaper::load();
@@ -173,12 +189,46 @@ impl Settings {
 
     // ---------- ตำแหน่ง (นับจากมุมแอป) ----------
 
-    fn item_rect(&self, i: usize) -> Rect {
-        Rect::new(6, 48 + i as i32 * (ITEM_H + 2), SIDE_W - 12, ITEM_H)
+    // การ์ดใบที่ i ของหน้าแรก: กี่คอลัมน์แล้วแต่ความกว้างหน้าต่าง จัดกลาง
+    fn columns(&self) -> i32 {
+        ((self.width - 24 + TILE_GAP) / (TILE + TILE_GAP)).clamp(1, PAGES.len() as i32)
+    }
+
+    fn tile(&self, i: usize) -> Rect {
+        let n = self.columns();
+        let left = (self.width - n * (TILE + TILE_GAP) + TILE_GAP) / 2;
+        Rect::new(left + i as i32 % n * (TILE + TILE_GAP), TOP_H + 8 + i as i32 / n * (TILE + TILE_GAP), TILE, TILE)
+    }
+
+    fn search_box(&self) -> Rect {
+        let w = 290.min(self.width - 40);
+        Rect::new((self.width - w) / 2, 12, w, 30)
+    }
+
+    // หน้าที่ตรงกับคำค้น (ว่าง = ทุกหน้า)
+    fn found(&self) -> Vec<usize> {
+        let word = self.search.trim().to_ascii_lowercase();
+        (0..PAGES.len()).filter(|&i| PAGES[i].1.to_ascii_lowercase().contains(&word) || PAGES[i].3.contains(word.as_str())).collect()
+    }
+
+    fn back_button(&self) -> Rect {
+        Rect::new(16, 18, 38, 34)
+    }
+
+    // เมาส์อยู่ตรงไหนของแอป (None = ออกไปแล้ว) คืน true = ต้องวาดใหม่
+    pub fn hover(&mut self, at: Option<(i32, i32)>) -> bool {
+        let hot = at.and_then(|(x, y)| {
+            if self.page == Page::Home {
+                (0..self.found().len()).find(|&i| self.tile(i).contains(x, y))
+            } else {
+                self.back_button().contains(x, y).then_some(BACK)
+            }
+        });
+        core::mem::replace(&mut self.hot, hot) != hot
     }
 
     fn body(&self) -> Rect {
-        Rect::new(SIDE_W + 24, 20, self.width - SIDE_W - 48, self.height - 40)
+        Rect::new(SIDE_W, 20, self.width - SIDE_W - 30, self.height - 40)
     }
 
     fn paper_rect(&self, i: usize) -> Rect {
@@ -237,10 +287,7 @@ impl Settings {
             let r = self.mode_rect(i);
             let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
             let on = mode == now;
-            c.fill_rect(r, if on { SELECT } else { BUTTON });
-            if on {
-                c.stroke_rect(r, ACCENT);
-            }
+            c.blend_round(r, 6, if on { ACCENT } else { BUTTON }, 255);
             let note = if mode == display::RECOMMENDED { "  (Recommended)" } else { "" };
             c.draw_text(r.x + 12, r.y + 8, &format!("{} x {}{}", mode.0, mode.1, note), TEXT);
         }
@@ -260,7 +307,7 @@ impl Settings {
         let r = self.search_rect();
         let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
         let label = if s.searching { "Searching..." } else { "Search again" };
-        c.fill_rect(r, if s.searching { SELECT } else { BUTTON });
+        c.blend_round(r, 6, if s.searching { SELECT } else { BUTTON }, 255);
         c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 7, label, TEXT);
         c.draw_text(b.x, b.y + 110, &format!("Devices nearby ({})", s.devices.len()), TEXT);
         let rows = ((b.h - 170) / 36).max(1) as usize;
@@ -313,14 +360,14 @@ impl Settings {
         c.draw_text(v.right() + 14, v.y - 4, &if s.muted { String::from("Muted") } else { format!("{}%", s.volume) }, TEXT);
         for (i, label) in [if s.muted { "Unmute" } else { "Mute" }, "Test speakers"].into_iter().enumerate() {
             let r = at(self.sound_button(i));
-            c.fill_rect(r, BUTTON);
+            c.blend_round(r, 6, BUTTON, 255);
             c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 7, label, TEXT);
         }
         c.draw_text(b.x, b.y + 144, "Play through", TEXT);
         for i in 0..=s.outputs.len().min(4) {
             let r = at(self.output_rect(i));
             c.fill_circle(r.x + 8, r.y + 12, 6, LINE);
-            c.fill_circle(r.x + 8, r.y + 12, 4, if s.choice as usize == i { ACCENT } else { WHITE });
+            c.fill_circle(r.x + 8, r.y + 12, 4, if s.choice as usize == i { ACCENT } else { PAGE });
             let text = match i.checked_sub(1).map(|i| &s.outputs[i]) {
                 None => String::from("Automatic (headphones first)"),
                 Some((name, plugged, on)) => format!("{}{}{}", name, match plugged { Some(true) => " - plugged in", Some(false) => " - nothing plugged in", None => "" }, if *on { "  (in use)" } else { "" }),
@@ -367,8 +414,15 @@ impl Settings {
     // ---------- เมาส์และแป้นพิมพ์ ----------
 
     pub fn click(&mut self, x: i32, y: i32, now: u64) -> Option<Action> {
-        if let Some(i) = (0..PAGES.len()).find(|&i| self.item_rect(i).contains(x, y)) {
-            self.show(PAGES[i].0);
+        if self.page == Page::Home {
+            let found = self.found();
+            if let Some(i) = (0..found.len()).find(|&i| self.tile(i).contains(x, y)) {
+                self.show(PAGES[found[i]].0);
+            }
+            return None;
+        }
+        if self.back_button().contains(x, y) {
+            self.show(Page::Home);
             return None;
         }
         match self.page {
@@ -470,17 +524,40 @@ impl Settings {
             }
             return;
         }
+        if self.page == Page::Home {
+            let found = self.found();
+            let last = found.len().saturating_sub(1);
+            let n = self.columns() as usize;
+            match key {
+                Key::Char('\n') => {
+                    if let Some(&i) = found.get(self.picked) {
+                        self.show(PAGES[i].0);
+                    }
+                }
+                Key::Right | Key::Char('\t') => self.picked = (self.picked + 1).min(last),
+                Key::Left => self.picked = self.picked.saturating_sub(1),
+                Key::Down => self.picked = (self.picked + n).min(last),
+                Key::Up => self.picked = self.picked.saturating_sub(n),
+                Key::Escape => self.show(Page::Home),
+                Key::Char('\u{8}') => {
+                    self.search.pop();
+                    self.picked = 0;
+                }
+                Key::Char(c) if !c.is_control() && self.search.len() < 60 => {
+                    self.search.push(c);
+                    self.picked = 0;
+                }
+                _ => {}
+            }
+            return;
+        }
         match (self.page, key) {
+            (_, Key::Escape) => self.show(Page::Home),
             (Page::Language, Key::Char('\u{8}')) => {
                 self.sample.pop();
             }
             (Page::Language, Key::Char(c)) if !c.is_control() && self.sample.len() < 90 => self.sample.push(c),
             (Page::Network, Key::Char(c)) if c != '\n' && c != '\t' => self.network.key(c),
-            (_, Key::Up | Key::Down) => {
-                let at = PAGES.iter().position(|p| p.0 == self.page).unwrap_or(0);
-                let step = if key == Key::Up { PAGES.len() - 1 } else { 1 };
-                self.show(PAGES[(at + step) % PAGES.len()].0);
-            }
             _ => {}
         }
     }
@@ -523,19 +600,18 @@ impl Settings {
 
     pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
         c.fill_rect(Rect::new(x, y, self.width, self.height), PAGE);
-        c.fill_rect(Rect::new(x, y, SIDE_W, self.height), SIDE);
-        c.fill_rect(Rect::new(x + SIDE_W - 1, y, 1, self.height), LINE);
-        c.draw_text_scaled(x + 14, y + 10, "Settings", TEXT, 2);
-        for (i, &(page, name, color, letter)) in PAGES.iter().enumerate() {
-            let r = self.item_rect(i);
-            let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
-            if page == self.page {
-                c.fill_rect(r, SELECT);
-                c.fill_rect(Rect::new(r.x, r.y + 8, 3, r.h - 16), ACCENT);
-            }
-            c.fill_rect(Rect::new(r.x + 8, r.y + 8, 18, 18), color);
-            c.draw_char(r.x + 13, r.y + 9, crate::gfx::to_font_byte(letter), WHITE, None);
-            c.draw_text(r.x + 34, r.y + 9, name, TEXT);
+        if self.page == Page::Home {
+            self.draw_home(c, x, y);
+            return;
+        }
+        c.fill_rect(Rect::new(x, y, SIDE_W - 14, self.height), SIDE);
+        let back = self.back_button();
+        let back = Rect::new(back.x + x, back.y + y, back.w, back.h);
+        c.blend_round(Rect::new(back.x - 7, back.y, back.w, back.h), 8, if self.hot == Some(BACK) { crate::theme::CARD_HOVER } else { crate::theme::CARD }, 255);
+        for i in 0..7 {
+            // ลูกศรย้อนกลับ
+            c.fill_rect(Rect::new(back.x + 8 + i, back.y + 16 - i, 2, 2), TEXT);
+            c.fill_rect(Rect::new(back.x + 8 + i, back.y + 16 + i, 2, 2), TEXT);
         }
         if self.page == Page::Network {
             self.network.draw(c, x + SIDE_W, y);
@@ -554,6 +630,40 @@ impl Settings {
             Page::Storage => self.draw_storage(c, b),
             Page::Accounts => self.draw_accounts(c, x, y, b),
             _ => self.draw_about(c, b),
+        }
+    }
+
+    fn draw_home(&self, c: &mut Canvas, x: i32, y: i32) {
+        let s = self.search_box();
+        let s = Rect::new(s.x + x, s.y + y, s.w, s.h);
+        c.blend_round(s, 8, crate::theme::BUTTON, 255);
+        if self.search.is_empty() {
+            let left = s.x + (s.w - text_width("Search") - 24) / 2;
+            // แว่นขยาย: วงแหวน + ด้าม
+            c.blend_round(Rect::new(left, s.y + 8, 12, 12), 6, DIM, 255);
+            c.blend_round(Rect::new(left + 2, s.y + 10, 8, 8), 4, crate::theme::BUTTON, 255);
+            for i in 0..5 {
+                c.fill_rect(Rect::new(left + 9 + i, s.y + 17 + i, 2, 2), DIM);
+            }
+            c.draw_text(left + 24, s.y + 7, "Search", DIM);
+        } else {
+            let n = c.draw_text(s.x + 14, s.y + 7, &crate::desktop::fit_text(&self.search, s.w - 30), TEXT);
+            c.fill_rect(Rect::new(s.x + 15 + n, s.y + 7, 1, 16), TEXT);
+        }
+        let found = self.found();
+        for (i, &page) in found.iter().enumerate() {
+            let r = self.tile(i);
+            let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
+            let picked = self.hot.map_or(self.picked == i && (self.picked > 0 || !self.search.is_empty()), |h| h == i);
+            c.blend_round(r, 10, if picked { crate::theme::CARD_HOVER } else { crate::theme::CARD }, 255);
+            let (_, name, icon, _) = PAGES[page];
+            icon.draw(c, r.x + (r.w - 56) / 2, r.y + 32, 56);
+            let name = crate::desktop::fit_text(name, r.w - 10);
+            c.draw_text(r.x + (r.w - text_width(&name)) / 2, r.bottom() - 28, &name, TEXT);
+        }
+        if found.is_empty() {
+            let text = "Nothing found";
+            c.draw_text(x + (self.width - text_width(text)) / 2, y + 120, text, DIM);
         }
     }
 
@@ -635,7 +745,7 @@ impl Settings {
             if form.add {
                 let r = at(self.admin_rect());
                 let square = Rect::new(r.x, r.y + 3, 16, 16);
-                c.fill_rect(square, if form.admin { ACCENT } else { WHITE });
+                c.fill_rect(square, if form.admin { ACCENT } else { crate::theme::FIELD });
                 c.stroke_rect(square, ACCENT);
                 if form.admin {
                     c.draw_char(square.x + 4, square.y, b'x', WHITE, None);
@@ -692,12 +802,12 @@ fn size(bytes: usize) -> String {
 }
 
 fn button(c: &mut Canvas, r: Rect, label: &str, primary: bool) {
-    c.fill_rect(r, if primary { ACCENT } else { BUTTON });
+    c.blend_round(r, 6, if primary { ACCENT } else { BUTTON }, 255);
     c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + (r.h - 16) / 2, label, if primary { WHITE } else { TEXT });
 }
 
 fn field(c: &mut Canvas, r: Rect, text: &str, focused: bool) {
-    c.fill_rect(r, WHITE);
+    c.fill_rect(r, crate::theme::FIELD);
     c.stroke_rect(r, if focused { ACCENT } else { LINE });
     // ยาวเกินช่อง = แสดงแค่ท้าย ๆ
     let mut shown = text;
@@ -718,7 +828,7 @@ fn radio(c: &mut Canvas, r: Rect, label: &str, on: bool) {
     }
     let (cx, cy) = (r.x + 16, r.y + r.h / 2);
     c.fill_circle(cx, cy, 8, if on { ACCENT } else { DIM });
-    c.fill_circle(cx, cy, if on { 3 } else { 6 }, WHITE);
+    c.fill_circle(cx, cy, if on { 3 } else { 6 }, if on { WHITE } else { PAGE });
     c.draw_text(r.x + 34, r.y + (r.h - 16) / 2, label, TEXT);
 }
 

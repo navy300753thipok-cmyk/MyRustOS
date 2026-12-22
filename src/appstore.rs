@@ -506,7 +506,9 @@ impl Store {
         let (ix, iy) = (r.x + 14, r.y + if self.list { 10 } else { 16 });
         round_rect(c, Rect::new(ix, iy, icon, icon), app.color);
         let (_, letter) = apps::icon(apps::register(app));
-        apps::draw_art(c, ix, iy, icon, letter);
+        if !crate::art::draw(c, ix, iy, icon, letter) {
+            apps::draw_art(c, ix, iy, icon, letter);
+        }
 
         let tx = ix + icon + 14;
         let room = r.right() - tx - 48;

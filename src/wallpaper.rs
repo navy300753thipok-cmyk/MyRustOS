@@ -11,7 +11,9 @@ pub struct Wallpaper {
     stars: bool,
 }
 
-pub const WALLPAPERS: [Wallpaper; 5] = [
+// ตัวแรก = ค่าเริ่มต้น เป็นภาพ (art.rs) สีที่ให้ไว้ใช้ระหว่างรอถอดภาพ
+pub const WALLPAPERS: [Wallpaper; 6] = [
+    Wallpaper { name: "lake", top: Rgb(58, 92, 158), bottom: Rgb(46, 74, 122), stars: false },
     Wallpaper { name: "ocean", top: Rgb(28, 42, 74), bottom: Rgb(70, 110, 160), stars: false },
     Wallpaper { name: "sunset", top: Rgb(60, 30, 90), bottom: Rgb(235, 130, 80), stars: false },
     Wallpaper { name: "forest", top: Rgb(16, 40, 30), bottom: Rgb(70, 130, 80), stars: false },
@@ -46,6 +48,9 @@ pub fn save(index: usize) {
 // ตัวอย่างย่อในหน้า Settings
 pub fn preview(c: &mut Canvas, index: usize, r: Rect) {
     let w = &WALLPAPERS[index % WALLPAPERS.len()];
+    if index == 0 && crate::art::draw_lake(c, r) {
+        return;
+    }
     c.fill_gradient(r, w.top, w.bottom);
     if w.stars {
         for i in 0..24 {
@@ -56,6 +61,9 @@ pub fn preview(c: &mut Canvas, index: usize, r: Rect) {
 
 pub fn draw(c: &mut Canvas, index: usize, width: i32, height: i32) {
     let w = &WALLPAPERS[index % WALLPAPERS.len()];
+    if index == 0 && crate::art::draw_lake(c, Rect::new(0, 0, width, height)) {
+        return;
+    }
     c.fill_gradient(Rect::new(0, 0, width, height), w.top, w.bottom);
     if w.stars {
         // ดาว: ตำแหน่ง "สุ่ม" ที่ได้เท่าเดิมทุกครั้ง (คำนวณจากเลขลำดับ) วาดใหม่กี่รอบดาวก็ไม่ขยับ

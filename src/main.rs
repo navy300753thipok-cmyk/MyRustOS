@@ -50,6 +50,8 @@ mod files;
 mod fs;
 mod gdt;
 mod gfx;
+mod art;
+mod theme;
 mod heap;
 mod image;
 mod http;
@@ -122,6 +124,7 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     let memory = heap::stats();
     serial_println!("heap: {} MB at {:#x}", memory.size >> 20, memory.start);
     serial_println!("heap: self-test {}", if heap::self_test() { "passed" } else { "FAILED" });
+    art::init();
     programs::init(multiboot_info); // ชุดโปรแกรมที่ GRUB โหลดมาให้ (programs.pak)
     serial_println!("programs: pak {} bytes", programs::pak_size());
 

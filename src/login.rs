@@ -15,13 +15,13 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-const PANEL: Rgb = Rgb(36, 38, 44);
-const EDGE: Rgb = Rgb(70, 72, 82);
+const PANEL: Rgb = Rgb(30, 34, 46);
+const EDGE: Rgb = Rgb(86, 92, 108);
 const TEXT: Rgb = Rgb(240, 240, 244);
 const DIM: Rgb = Rgb(160, 162, 170);
-const FIELD: Rgb = Rgb(250, 250, 252);
-const INK: Rgb = Rgb(30, 30, 36);
-const ACCENT: Rgb = Rgb(0, 120, 212);
+const FIELD: Rgb = Rgb(20, 22, 30);
+const INK: Rgb = crate::theme::TEXT;
+const ACCENT: Rgb = crate::theme::ACCENT;
 const ERROR: Rgb = Rgb(255, 150, 140);
 const RETRY_TICKS: u64 = 100;
 
@@ -195,9 +195,8 @@ impl Login {
 
     pub fn draw(&self, c: &mut Canvas, w: i32, h: i32) {
         let p = self.panel(w, h);
-        c.blend_rect(Rect::new(p.x + 4, p.y + 6, p.w, p.h), Rgb(0, 0, 0), 80);
-        c.blend_rect(p, PANEL, 240);
-        c.stroke_rect(p, EDGE);
+        c.blend_round(Rect::new(p.x - 4, p.y + 2, p.w + 8, p.h + 8), 20, Rgb(0, 0, 0), 60);
+        c.blend_round(p, 16, PANEL, 222);
         let middle = |c: &mut Canvas, y: i32, text: &str, color: Rgb| {
             c.draw_text(p.x + (p.w - text_width(text)) / 2, p.y + y, text, color);
         };
@@ -207,7 +206,7 @@ impl Login {
         } else {
             let name = self.users.get(self.chosen).map_or("", |u| u.name.as_str());
             // รูปแทนตัว: วงกลม + ตัวอักษรแรกของชื่อ
-            c.fill_circle(p.x + p.w / 2, p.y + 68, 38, Rgb(222, 99, 52));
+            c.blend_round(Rect::new(p.x + p.w / 2 - 38, p.y + 30, 76, 76), 38, Rgb(240, 120, 60), 255);
             if let Some(first) = name.chars().next() {
                 let mut buffer = [0u8; 4];
                 let letter = first.to_ascii_uppercase();
@@ -223,9 +222,11 @@ impl Login {
         }
         for (i, label, r) in self.boxes(p) {
             c.draw_text(r.x, r.y - 20, label, DIM);
-            c.fill_rect(r, FIELD);
+            c.blend_round(r, 6, FIELD, 255);
             let active = self.focus == i && self.waiting.is_none();
-            c.stroke_rect(r, if active { ACCENT } else { EDGE });
+            if active {
+                c.blend_round(Rect::new(r.x + 6, r.bottom() - 2, r.w - 12, 2), 1, ACCENT, 255);
+            }
             // รหัสผ่านแสดงเป็น * และยาวเกินช่องแสดงแค่ท้าย ๆ
             let shown = if i == 0 { self.fields[0].clone() } else { "*".repeat(self.fields[i].chars().count().min(34)) };
             c.draw_text(r.x + 8, r.y + 7, &shown, INK);
@@ -234,7 +235,7 @@ impl Login {
             }
         }
         let b = self.button(p);
-        c.fill_rect(b, if self.waiting.is_some() { EDGE } else { ACCENT });
+        c.blend_round(b, 8, if self.waiting.is_some() { EDGE } else { ACCENT }, 255);
         let label = if self.setup { "Create account" } else { "Log in" };
         c.draw_text(b.x + (b.w - text_width(label)) / 2, b.y + 9, label, TEXT);
         let (note, color) = if !self.message.is_empty() {

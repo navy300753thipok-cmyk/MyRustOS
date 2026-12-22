@@ -309,7 +309,17 @@ pub fn look(index: u16) -> Look {
 }
 
 pub fn icon(index: u16) -> (Rgb, char) {
-    (look(index).color, char::from_u32(ICON_BASE + index as u32).unwrap_or('?'))
+    let look = look(index);
+    // แอปของเราเองมีไอคอนภาพใน art.rs แอปอื่นใช้ภาพพิกเซลจากร้าน
+    use crate::art::Icon;
+    match look.id {
+        "calculator" => return Icon::Calculator.look(),
+        "calendar" => return Icon::Calendar.look(),
+        "clock" => return Icon::Clock.look(),
+        "linux-tools" => return Icon::Terminal.look(),
+        _ => {}
+    }
+    (look.color, char::from_u32(ICON_BASE + index as u32).unwrap_or('?'))
 }
 
 // ไอคอนของงานชื่อนี้ (Task Manager: ชื่องานของแอป = id)

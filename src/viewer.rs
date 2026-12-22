@@ -19,10 +19,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub const PIXEL_WIDTH: i32 = 640;
 pub const PIXEL_HEIGHT: i32 = 480;
 const BAR: i32 = 26;
-const BACKGROUND: Rgb = Rgb(28, 28, 32);
-const BAR_BG: Rgb = Rgb(44, 44, 50);
-const TEXT: Rgb = Rgb(230, 230, 236);
-const DIM: Rgb = Rgb(150, 150, 160);
+const BACKGROUND: Rgb = Rgb(26, 26, 29);
+const BAR_BG: Rgb = crate::theme::BAR;
+const TEXT: Rgb = crate::theme::TEXT;
+const DIM: Rgb = crate::theme::DIM;
 const ERROR: Rgb = Rgb(240, 110, 100);
 
 enum State {

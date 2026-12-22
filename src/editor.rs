@@ -22,16 +22,16 @@ const MAX_FILE: usize = 1 << 20; // ไม่ให้บันทึกไฟ�
 pub const PIXEL_WIDTH: i32 = ((GUTTER + VIEW_COLS) * GLYPH_WIDTH) as i32 + 2 * PADDING;
 pub const PIXEL_HEIGHT: i32 = (VIEW_ROWS * GLYPH_HEIGHT) as i32 + 2 * PADDING + STATUS_HEIGHT;
 
-const PAGE: Rgb = Rgb(250, 250, 252);
-const TEXT: Rgb = Rgb(30, 30, 36);
-const GUTTER_BG: Rgb = Rgb(236, 236, 240);
-const GUTTER_TEXT: Rgb = Rgb(150, 150, 160);
-const CURRENT_LINE: Rgb = Rgb(232, 240, 252);
-const CURSOR: Rgb = Rgb(20, 90, 200);
-const STATUS_BG: Rgb = Rgb(52, 52, 60);
+const PAGE: Rgb = Rgb(30, 30, 33);
+const TEXT: Rgb = crate::theme::TEXT;
+const GUTTER_BG: Rgb = crate::theme::PAGE;
+const GUTTER_TEXT: Rgb = Rgb(110, 112, 124);
+const CURRENT_LINE: Rgb = Rgb(42, 44, 52);
+const CURSOR: Rgb = Rgb(120, 180, 255);
+const STATUS_BG: Rgb = crate::theme::BAR;
 const STATUS_TEXT: Rgb = Rgb(235, 235, 240);
 const STATUS_DIM: Rgb = Rgb(160, 160, 170);
-const SELECTION: Rgb = Rgb(186, 212, 250);
+const SELECTION: Rgb = crate::theme::SELECT;
 
 type Pos = (usize, usize); // (บรรทัด, ไบต์ในบรรทัด)
 

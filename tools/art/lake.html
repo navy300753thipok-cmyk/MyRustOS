@@ -1,0 +1,90 @@
+<!doctype html><meta charset="utf-8"><canvas id="c" width="1920" height="1080"></canvas><pre id="out"></pre>
+<!-- The wallpaper "lake": mountains, a forest and their reflection, computed by this shader (no photo is used). -->
+<script id="f" type="x-shader">
+precision highp float;
+uniform vec2 size; uniform vec2 offset;
+float hash(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*f*(f*(f*6.-15.)+10.);
+  return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y); }
+float fbm(vec2 p){ float a=.5, s=0.; for(int i=0;i<6;i++){ s+=a*noise(p); p=mat2(1.6,1.2,-1.2,1.6)*p; a*=.5; } return s; }
+float ridge(vec2 p){ float a=.55, s=0., w=1.; for(int i=0;i<9;i++){ float n=1.-abs(2.*noise(p)-1.); n*=n; s+=a*n*w; w=clamp(n*1.6,0.,1.); p=mat2(1.6,1.2,-1.2,1.6)*p; a*=.5; } return s; }
+float ground(vec2 p){                                   // height of the land, the lake is at 0
+  float far = smoothstep(9., 26., p.y);
+  float h = ridge(p*.085+vec2(3.7,1.3)) * 11.5 * far;
+  h *= .55 + .75*exp(-pow((p.x-4.)/9.,2.)) + .35*exp(-pow((p.x+13.)/6.,2.));
+  float bank = smoothstep(1.,7., abs(p.x+1.5) - 4.2 - 1.6*noise(p*.35)) ;
+  h += bank * (.9 + 1.2*fbm(p*.5)) * smoothstep(-2.,4.,p.y);
+  return h - .35 + .5*fbm(p*.4)*far;
+}
+vec3 sun = normalize(vec3(-.75,.26,-.15));
+vec3 sky(vec3 d){
+  float t = clamp(d.y*1.9,0.,1.);
+  vec3 c = mix(vec3(.98,.72,.52), vec3(.62,.66,.80), smoothstep(0.,.35,t));
+  c = mix(c, vec3(.17,.30,.55), smoothstep(.25,1.,t));
+  vec2 p = d.xz/(d.y+.16);
+  float n = fbm(p*vec2(.55,.9)+vec2(1.7,4.)), cloud = smoothstep(.46,.78,n), thick = smoothstep(.55,.9,n);
+  vec3 lit = mix(vec3(1.,.66,.52), vec3(.95,.86,.86), t), shade = mix(vec3(.55,.40,.48), vec3(.33,.40,.55), t);
+  return mix(c, mix(lit, shade, thick), cloud*.85*smoothstep(0.,.08,d.y));
+}
+float march(vec3 o, vec3 d){ float t=.4; for(int i=0;i<420;i++){ vec3 p=o+d*t; if(p.y>13.||t>75.) return -1.; float h=p.y-ground(p.xz); if(h<.0012*t) return t; t+=max(h*.28,.004*t); } return t; }
+vec3 land(vec3 o, vec3 d, float t){
+  vec3 p=o+d*t; float e=.0025*t+.004;
+  vec3 n=normalize(vec3(ground(p.xz-vec2(e,0))-ground(p.xz+vec2(e,0)),2.*e,ground(p.xz-vec2(0,e))-ground(p.xz+vec2(0,e))));
+  float light=max(dot(n,sun),0.), shadow=1.; float s=.25;
+  for(int i=0;i<40;i++){ vec3 q=p+sun*s; float h=q.y-ground(q.xz); shadow=min(shadow,9.*h/s); s+=clamp(h*.6,.12,1.2); if(shadow<.01||q.y>13.) break; }
+  shadow=clamp(shadow,0.,1.);
+  vec3 rock=mix(vec3(.17,.16,.18),vec3(.36,.31,.30),fbm(p.xz*2.5+p.y));
+  float snow=smoothstep(3.2,4.8,p.y+1.6*fbm(p.xz*1.3))*smoothstep(.45,.72,n.y+.16*noise(p.xz*9.));
+  vec3 c=mix(rock,vec3(.88,.90,.97),snow);
+  float grass=smoothstep(2.8,1.2,p.y+.8*fbm(p.xz*2.));
+  c=mix(c,vec3(.07,.12,.07)+.05*noise(p.xz*14.),grass);
+  vec3 r=c*(vec3(1.9,1.02,.58)*light*shadow*1.55+vec3(.33,.40,.56)*(.55+.45*n.y));
+  return mix(r,mix(vec3(.80,.62,.58),vec3(.55,.60,.74),clamp(d.y*4.,0.,1.)),1.-exp(-t*.0125));
+}
+// one row of fir trees standing at distance z; returns coverage
+float trees(vec2 p, float seed, float scale, float base, float tall){
+  float v=0.; 
+  for(int k=0;k<2;k++){ float x=p.x*scale+float(k)*.5, id=floor(x), h=hash(vec2(id,seed+float(k)*7.)); 
+    float u=fract(x)-.5-(h-.5)*.35, top=base+tall*(.45+.75*h), y=(top-p.y)/(tall*(.45+.75*h));
+    float jag=.10*abs(fract(y*(9.+5.*h)+h)-.5)+.03*noise(vec2(y*60.,id));
+    if(y>0.) v=max(v, smoothstep(.02,-.02, abs(u)-y*(.24+.1*h)-jag*min(1.,y*4.)+.045)); }
+  return v; }
+vec4 forest(vec3 d){                                    // trees as flat rows, in view direction
+  vec2 p=d.xy/d.z; vec4 c=vec4(0.);
+  float side=smoothstep(.16,.62,abs(p.x+.03)), left=smoothstep(-.42,-.98,p.x), right=smoothstep(.52,1.05,p.x);
+  float a=trees(p,3.,34.,.004+.01*side,.025+.050*side)*smoothstep(.1,.2,abs(p.x+.03)); c=mix(c,vec4(.15,.20,.22,1.),a);
+  a=trees(p,11.,21.,.0,.035+.115*side)*smoothstep(.25,.34,abs(p.x+.03)); c=mix(c,vec4(.075,.115,.105,1.),a);
+  a=trees(p,29.,11.5,-.02,.05+.42*left+.30*right)*max(step(p.x,-.44),step(.56,p.x)); c=mix(c,vec4(.028,.047,.045,1.),a);
+  float glow=max(0.,1.-abs(p.x+.75)*1.6); c.rgb+=c.a*vec3(.10,.05,.02)*glow*smoothstep(0.,.3,p.y);
+  return c; }
+vec3 scene(vec3 o, vec3 d){ vec3 c=sky(d); float t=march(o,d); if(t>0.) c=land(o,d,t); vec4 f=forest(d); return mix(c,f.rgb,f.a); }
+void main(){
+  vec2 u=((gl_FragCoord.xy+offset)-size*vec2(.5,.47))/size.y; 
+  vec3 o=vec3(-1.5,.55,-6.), d=normalize(vec3(u*1.02,1.));
+  vec3 c;
+  if(d.y>=0.) c=scene(o,d);
+  else { float t=-o.y/d.y; vec3 p=o+d*t; float near=exp(-t*.10);
+    vec2 w=vec2(noise(p.xz*vec2(3.,16.)),noise(p.xz*vec2(3.,16.)+9.))-.5; 
+    vec3 r=normalize(vec3(d.x+w.x*.010*near,-d.y+.002+abs(w.y)*.030*near,d.z));
+    c=scene(vec3(o.x,.02,o.z),r); float f=mix(.62,.92,pow(1.-abs(d.y),6.)); c=c*f*vec3(.86,.93,1.)+vec3(.010,.022,.035);
+    c*=1.-.10*smoothstep(.55,.75,noise(p.xz*vec2(1.2,22.)))*near; }
+  c=c*(1.+c*.12)/(1.+c*.42)*1.22; c=pow(c,vec3(.86)); c=mix(vec3(dot(c,vec3(.3,.59,.11))),c,1.16);
+  vec2 q=gl_FragCoord.xy/size; c*=.80+.20*pow(16.*q.x*q.y*(1.-q.x)*(1.-q.y),.22);
+  c+=(hash(gl_FragCoord.xy)-.5)/255.;
+  gl_FragColor=vec4(c,1.);
+}</script>
+<script>
+const c=document.getElementById('c'), g=c.getContext('webgl',{preserveDrawingBuffer:true}), S=2;
+const make=(t,s)=>{const x=g.createShader(t);g.shaderSource(x,s);g.compileShader(x);if(!g.getShaderParameter(x,g.COMPILE_STATUS))document.getElementById('out').textContent='ERROR '+g.getShaderInfoLog(x);return x};
+const p=g.createProgram();g.attachShader(p,make(g.VERTEX_SHADER,'attribute vec2 a;void main(){gl_Position=vec4(a,0,1);}'));g.attachShader(p,make(g.FRAGMENT_SHADER,document.getElementById('f').textContent));
+g.linkProgram(p);g.useProgram(p);g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),g.STATIC_DRAW);g.enableVertexAttribArray(0);g.vertexAttribPointer(0,2,g.FLOAT,false,0,0);
+g.uniform2f(g.getUniformLocation(p,'size'),1920,1080);
+// four shifted pictures averaged = smooth edges
+const sum=new Float32Array(1920*1080*4), one=new Uint8Array(1920*1080*4);
+for(const o of [[.25,.25],[-.25,.25],[.25,-.25],[-.25,-.25]]){g.uniform2fv(g.getUniformLocation(p,'offset'),o);g.enable(g.SCISSOR_TEST);
+ for(let y=0;y<1080;y+=60){g.scissor(0,y,1920,60);g.drawArrays(g.TRIANGLES,0,3);g.finish();}
+ g.readPixels(0,0,1920,1080,g.RGBA,g.UNSIGNED_BYTE,one);for(let i=0;i<one.length;i++)sum[i]+=one[i];}
+const e=document.createElement('canvas');e.width=1920;e.height=1080;const x=e.getContext('2d'),im=x.createImageData(1920,1080);
+for(let y=0;y<1080;y++)for(let i=0;i<1920*4;i++)im.data[(1079-y)*7680+i]=sum[y*7680+i]/4;x.putImageData(im,0,0);
+if(!document.getElementById('out').textContent)document.getElementById('out').textContent='JPEG '+e.toDataURL('image/jpeg',.88).split(',')[1]+'\nEND\n';
+</script>

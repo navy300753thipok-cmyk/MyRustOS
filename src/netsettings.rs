@@ -17,17 +17,17 @@ pub const PIXEL_HEIGHT: i32 = 420;
 const SAMPLES: usize = 60;
 const GRAPH: Rect = Rect::new(12, 230, 456, 64);
 
-const BACKGROUND: Rgb = Rgb(250, 250, 252);
-const PANEL: Rgb = Rgb(255, 255, 255);
-const GRID: Rgb = Rgb(226, 230, 236);
-const TEXT: Rgb = Rgb(30, 30, 36);
-const DIM: Rgb = Rgb(120, 120, 130);
-const HEADER: Rgb = Rgb(0, 120, 212);
-const GREEN: Rgb = Rgb(30, 150, 70);
-const ORANGE: Rgb = Rgb(220, 130, 30);
-const RED: Rgb = Rgb(200, 50, 40);
-const BUTTON: Rgb = Rgb(222, 224, 230);
-const BUTTON_ON: Rgb = Rgb(150, 196, 240);
+const BACKGROUND: Rgb = crate::theme::PAGE;
+const PANEL: Rgb = crate::theme::FIELD;
+const GRID: Rgb = crate::theme::LINE;
+const TEXT: Rgb = crate::theme::TEXT;
+const DIM: Rgb = crate::theme::DIM;
+const HEADER: Rgb = Rgb(110, 176, 255);
+const GREEN: Rgb = crate::theme::GOOD;
+const ORANGE: Rgb = Rgb(255, 166, 77);
+const RED: Rgb = crate::theme::BAD;
+const BUTTON: Rgb = crate::theme::BUTTON;
+const BUTTON_ON: Rgb = crate::theme::ACCENT;
 
 // ปุ่มทั้งหมด (ตำแหน่งนับจากมุมแอป) ใช้ทั้งวาดและตรวจคลิก ต้องตรงกัน
 #[derive(Clone, Copy, PartialEq)]
@@ -253,7 +253,7 @@ impl NetSettings {
             };
             let lit = selected || self.pressed.map(|(b, _)| b) == Some(button);
             let r = Rect::new(x + r.x, y + r.y, r.w, r.h);
-            c.fill_rect(r, if lit { BUTTON_ON } else { BUTTON });
+            c.blend_round(r, 6, if lit { BUTTON_ON } else { BUTTON }, 255);
             c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + (r.h - 16) / 2, label, TEXT);
         }
 

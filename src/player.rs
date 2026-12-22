@@ -23,10 +23,10 @@ pub const PIXEL_HEIGHT: i32 = 250;
 const BARS: usize = 53;
 const LATENCY: u64 = 120; // ms ที่ค้างในบัฟเฟอร์ของการ์ด
 
-const BACK: Rgb = Rgb(24, 24, 32);
-const PANEL: Rgb = Rgb(38, 38, 50);
-const TEXT: Rgb = Rgb(240, 240, 246);
-const DIM: Rgb = Rgb(150, 150, 166);
+const BACK: Rgb = crate::theme::PAGE;
+const PANEL: Rgb = crate::theme::CARD;
+const TEXT: Rgb = crate::theme::TEXT;
+const DIM: Rgb = crate::theme::DIM;
 const ACCENT: Rgb = Rgb(236, 92, 134);
 const ERROR: Rgb = Rgb(240, 110, 100);
 

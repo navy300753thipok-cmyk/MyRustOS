@@ -28,18 +28,18 @@ const FOOT_H: i32 = 46;
 const CARD_W: i32 = 180;
 const CARD_H: i32 = 62;
 
-const PAGE: Rgb = Rgb(250, 250, 252);
-const BAR: Rgb = Rgb(236, 237, 241);
-const LINE: Rgb = Rgb(214, 216, 222);
-const TEXT: Rgb = Rgb(30, 30, 36);
-const DIM: Rgb = Rgb(120, 120, 130);
-const SELECT: Rgb = Rgb(206, 224, 250);
-const ACCENT: Rgb = Rgb(0, 120, 212);
-const WHITE: Rgb = Rgb(255, 255, 255);
-const BLUE: Rgb = Rgb(17, 125, 187);
-const PURPLE: Rgb = Rgb(139, 18, 174);
-const GREEN: Rgb = Rgb(77, 166, 12);
-const ORANGE: Rgb = Rgb(167, 79, 1);
+const PAGE: Rgb = crate::theme::PAGE;
+const BAR: Rgb = crate::theme::BAR;
+const LINE: Rgb = crate::theme::LINE;
+const TEXT: Rgb = crate::theme::TEXT;
+const DIM: Rgb = crate::theme::DIM;
+const SELECT: Rgb = crate::theme::SELECT;
+const ACCENT: Rgb = crate::theme::ACCENT;
+const WHITE: Rgb = crate::theme::WHITE;
+const BLUE: Rgb = Rgb(64, 156, 255);
+const PURPLE: Rgb = Rgb(196, 120, 255);
+const GREEN: Rgb = Rgb(108, 210, 96);
+const ORANGE: Rgb = Rgb(255, 160, 72);
 
 const TABS: [&str; 3] = ["Processes", "Performance", "Details"];
 
@@ -212,7 +212,7 @@ impl TaskManager {
             .map(|w| Row { id: Some(Id::Window(w.slot)), icon: Some(w.icon), name: w.title.clone(), state: String::from("open"), cpu: None, memory: None })
             .collect();
         let alive = |t: &&TaskInfo| !matches!(t.state, State::Done(_));
-        apps.extend(self.tasks.iter().filter(|t| t.user).filter(alive).map(|t| Row { icon: Some(crate::apps::icon_of(t.name.as_str()).unwrap_or((Rgb(110, 90, 200), 'C'))), ..task_row(t) }));
+        apps.extend(self.tasks.iter().filter(|t| t.user).filter(alive).map(|t| Row { icon: Some(crate::apps::icon_of(t.name.as_str()).unwrap_or(crate::art::Icon::Program.look())), ..task_row(t) }));
         let mut background: Vec<Row> = self.tasks.iter().filter(|t| !t.user && t.name.as_str() != "idle").filter(alive).map(task_row).collect();
         self.sort_rows(&mut apps);
         self.sort_rows(&mut background);
@@ -438,14 +438,14 @@ impl TaskManager {
             // ช่อง CPU/หน่วยความจำเข้มขึ้นตามการใช้งาน (heat map แบบ Windows)
             let heat = |c: &mut Canvas, cx: i32, w: i32, percent: u32| {
                 if percent > 0 && self.selected != Some(id) {
-                    c.blend_rect(Rect::new(x + cx - 6, ry, w, ROW_H), Rgb(255, 190, 60), 20 + percent.min(100) * 130 / 100);
+                    c.blend_rect(Rect::new(x + cx - 6, ry, w, ROW_H), Rgb(255, 150, 40), 16 + percent.min(100) * 130 / 100);
                 }
             };
             if self.tab == Tab::Processes {
                 heat(c, columns[2].2, 86, row.cpu.unwrap_or(0));
                 heat(c, columns[3].2, 126, (row.memory.unwrap_or(0) as u64 * 100 / self.memory.size.max(1) as u64) as u32);
                 if let Some(icon) = row.icon {
-                    crate::desktop::draw_icon(c, x + 20, ry + 3, 16, icon);
+                    crate::desktop::draw_icon(c, x + 19, ry + 2, 18, icon);
                 }
                 let room = columns[1].2 - 60;
                 c.draw_text(x + 44, ry + 3, &crate::desktop::fit_text(&row.name, room), TEXT);
@@ -465,7 +465,7 @@ impl TaskManager {
         if total > self.visible_rows() {
             let h = (table.h * self.visible_rows() as i32 / total as i32).max(16);
             let top = (table.h - h) * self.scroll as i32 / (total - self.visible_rows()).max(1) as i32;
-            c.fill_rect(Rect::new(x + self.width - 5, y + table.y + top, 3, h), Rgb(180, 182, 190));
+            c.fill_rect(Rect::new(x + self.width - 5, y + table.y + top, 3, h), crate::theme::FAINT);
         }
 
         // แถบล่าง
@@ -476,19 +476,19 @@ impl TaskManager {
         let b = self.end_button();
         let b = Rect::new(b.x + x, b.y + y, b.w, b.h);
         let on = self.can_end();
-        c.fill_rect(b, if on { ACCENT } else { BAR });
-        c.draw_text(b.x + (b.w - text_width("End task")) / 2, b.y + 6, "End task", if on { WHITE } else { Rgb(170, 170, 178) });
+        c.blend_round(b, 6, if on { ACCENT } else { BAR }, 255);
+        c.draw_text(b.x + (b.w - text_width("End task")) / 2, b.y + 6, "End task", if on { WHITE } else { crate::theme::FAINT });
     }
 
     // กราฟเส้นทึบ: values = 0..=1000 (พันส่วนของความสูง)
     fn plot(&self, c: &mut Canvas, g: Rect, color: Rgb, values: impl Iterator<Item = u32>, detail: bool) {
-        c.fill_rect(g, WHITE);
+        c.fill_rect(g, crate::theme::FIELD);
         if detail {
             for i in 1..10 {
-                c.fill_rect(Rect::new(g.x + g.w * i / 10, g.y, 1, g.h), Rgb(232, 238, 244));
+                c.fill_rect(Rect::new(g.x + g.w * i / 10, g.y, 1, g.h), Rgb(44, 46, 52));
             }
             for i in 1..4 {
-                c.fill_rect(Rect::new(g.x, g.y + g.h * i / 4, g.w, 1), Rgb(232, 238, 244));
+                c.fill_rect(Rect::new(g.x, g.y + g.h * i / 4, g.w, 1), Rgb(44, 46, 52));
             }
         }
         let n = self.history.len() as i32;

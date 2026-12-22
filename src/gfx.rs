@@ -117,6 +117,33 @@ impl Rect {
 }
 
 // 'a = lifetime: Canvas ยืมก้อนพิกเซลมา จึงมีอายุได้ไม่เกินเจ้าของก้อนนั้น
+pub const ROUND: i32 = 10; // รัศมีมุมหน้าต่าง
+pub type Corners = [u32; (ROUND * ROUND * 4) as usize];
+
+pub fn corners(r: Rect) -> [Rect; 4] {
+    let (x, y) = (r.right() - ROUND, r.bottom() - ROUND);
+    [(r.x, r.y), (x, r.y), (r.x, y), (x, y)].map(|(x, y)| Rect::new(x, y, ROUND, ROUND))
+}
+
+// จุดที่ห่างจากมุม (dx, dy) ของมุมทั้งสี่
+fn corner_points(r: Rect, dx: i32, dy: i32) -> [(i32, i32); 4] {
+    let (x1, y1) = (r.right() - 1 - dx, r.bottom() - 1 - dy);
+    [(r.x + dx, r.y + dy), (x1, r.y + dy), (r.x + dx, y1), (x1, y1)]
+}
+
+// จุดนี้อยู่ในวงโค้งรัศมี radius กี่ส่วนจาก 256 (ลองดู 4 x 4 ตำแหน่งในจุดเดียว)
+fn corner_cover(radius: i32, dx: i32, dy: i32) -> u32 {
+    let mut hit = 0;
+    for i in 0..4 {
+        for j in 0..4 {
+            // หน่วย 1/8 จุด จะได้ใช้เลขจำนวนเต็ม
+            let (x, y) = (radius * 8 - (dx * 8 + i * 2 + 1), radius * 8 - (dy * 8 + j * 2 + 1));
+            hit += (x * x + y * y <= radius * radius * 64) as u32;
+        }
+    }
+    hit * 16
+}
+
 pub struct Canvas<'a> {
     pixels: &'a mut [u32],
     stride: usize,
@@ -296,6 +323,94 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
+    }
+
+    // ภาพโปร่งแสง side x side: จุดละ 4 ไบต์ B G R A สีคูณ alpha มาแล้ว  ผล = ภาพ + พื้นเดิม x (255 - alpha) / 255
+    pub fn draw_rgba(&mut self, x: i32, y: i32, side: i32, pixels: &[u8]) {
+        let r = Rect::new(x, y, side, side).intersect(self.clip);
+        if r.is_empty() {
+            return; // กว้างติดลบได้เมื่อไม่ทับกันเลย
+        }
+        for row in r.y..r.bottom() {
+            let from = (((row - y) * side + (r.x - x)) * 4) as usize;
+            let start = self.at(r.x, row);
+            for (p, s) in self.pixels[start..start + r.w as usize].iter_mut().zip(pixels[from..].chunks_exact(4)) {
+                match s[3] {
+                    0 => {}
+                    255 => *p = self.format.encode(Rgb(s[2], s[1], s[0])),
+                    a => {
+                        let old = self.format.decode(*p);
+                        let mix = |new: u8, old: u8| (new as u32 + old as u32 * (255 - a as u32) / 255).min(255) as u8;
+                        *p = self.format.encode(Rgb(mix(s[2], old.0), mix(s[1], old.1), mix(s[0], old.2)));
+                    }
+                }
+            }
+        }
+    }
+
+    // สี่เหลี่ยมโปร่งแสงมุมโค้งเรียบ (จุดตรงขอบโค้งจางตามส่วนที่ถูกทับจริง)
+    pub fn blend_round(&mut self, r: Rect, radius: i32, color: Rgb, alpha: u32) {
+        let radius = radius.min(r.w / 2).min(r.h / 2).max(0);
+        if r.intersect(self.clip).is_empty() {
+            return;
+        }
+        self.blend_rect(Rect::new(r.x, r.y + radius, r.w, r.h - 2 * radius), color, alpha);
+        self.blend_rect(Rect::new(r.x + radius, r.y, r.w - 2 * radius, radius), color, alpha);
+        self.blend_rect(Rect::new(r.x + radius, r.bottom() - radius, r.w - 2 * radius, radius), color, alpha);
+        for dy in 0..radius {
+            for dx in 0..radius {
+                let a = alpha * corner_cover(radius, dx, dy) / 256;
+                if a > 0 {
+                    for (px, py) in corner_points(r, dx, dy) {
+                        self.blend_rect(Rect::new(px, py, 1, 1), color, a);
+                    }
+                }
+            }
+        }
+    }
+
+    // มุมโค้งของหน้าต่าง: เก็บภาพข้างใต้ตรงมุมไว้ก่อนวาด แล้วเอากลับมาผสมหลังวาดเสร็จ
+    // (แอปวาดเป็นสี่เหลี่ยมเต็มได้เหมือนเดิม ไม่ต้องรู้เรื่องมุม)
+    pub fn grab_corners(&self, r: Rect) -> Corners {
+        let mut saved = [0; (ROUND * ROUND * 4) as usize];
+        if !self.touches_corners(r) {
+            return saved;
+        }
+        for dy in 0..ROUND {
+            for dx in 0..ROUND {
+                for (k, (px, py)) in corner_points(r, dx, dy).into_iter().enumerate() {
+                    if self.clip.contains(px, py) {
+                        saved[((dy * ROUND + dx) * 4) as usize + k] = self.pixels[self.at(px, py)];
+                    }
+                }
+            }
+        }
+        saved
+    }
+
+    pub fn round_corners(&mut self, r: Rect, saved: &Corners) {
+        if !self.touches_corners(r) {
+            return;
+        }
+        for dy in 0..ROUND {
+            for dx in 0..ROUND {
+                let cover = corner_cover(ROUND, dx, dy);
+                if cover >= 256 {
+                    continue;
+                }
+                for (k, (px, py)) in corner_points(r, dx, dy).into_iter().enumerate() {
+                    if self.clip.contains(px, py) {
+                        let under = self.format.decode(saved[((dy * ROUND + dx) * 4) as usize + k]);
+                        self.blend_rect(Rect::new(px, py, 1, 1), under, (256 - cover).min(255));
+                    }
+                }
+            }
+        }
+    }
+
+    // ส่วนที่กำลังวาดโดนมุมไหนของ r ไหม
+    fn touches_corners(&self, r: Rect) -> bool {
+        corners(r).iter().any(|q| !q.intersect(self.clip).is_empty())
     }
 
     pub fn put_pixel(&mut self, x: i32, y: i32, color: Rgb) {

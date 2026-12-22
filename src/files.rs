@@ -6,6 +6,7 @@
 // - ย้อนกลับ (Back) ใช้ Vec เป็น stack: เข้าโฟลเดอร์ใหม่ = push ที่เดิม, กด Back = pop
 // - แอปไม่เปิดหน้าต่างอื่นเอง: ขอให้ desktop เปิดให้ผ่าน Action (แบบเดียวกับ Request ของ terminal)
 
+use crate::art::Icon;
 use crate::fs::{self, Entry, FS};
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
 use crate::keyboard::Key;
@@ -23,15 +24,15 @@ const STATUS_H: i32 = 24;
 const PLACE_H: i32 = 24;
 const DOUBLE_CLICK_TICKS: u64 = 50;
 
-const PAGE: Rgb = Rgb(250, 250, 252);
-const BAR: Rgb = Rgb(236, 237, 241);
-const SIDE: Rgb = Rgb(240, 241, 245);
-const LINE: Rgb = Rgb(214, 216, 222);
-const TEXT: Rgb = Rgb(30, 30, 36);
-const DIM: Rgb = Rgb(120, 120, 130);
-const SELECT: Rgb = Rgb(206, 224, 250);
-const ACCENT: Rgb = Rgb(0, 120, 212);
-const WHITE: Rgb = Rgb(255, 255, 255);
+const PAGE: Rgb = crate::theme::PAGE;
+const BAR: Rgb = crate::theme::BAR;
+const SIDE: Rgb = crate::theme::SIDE;
+const LINE: Rgb = crate::theme::LINE;
+const TEXT: Rgb = crate::theme::TEXT;
+const DIM: Rgb = crate::theme::DIM;
+const SELECT: Rgb = crate::theme::SELECT;
+const ACCENT: Rgb = crate::theme::ACCENT;
+const WHITE: Rgb = crate::theme::WHITE;
 
 // สิ่งที่แอปขอให้ desktop ทำ
 pub enum Action {
@@ -606,11 +607,11 @@ impl Files {
             (self.up_button(), "^", !self.dir.is_empty()),
         ] {
             let b = r(b);
-            c.fill_rect(b, if enabled { Rgb(222, 224, 230) } else { BAR });
-            c.draw_text(b.x + 10, b.y + 6, label, if enabled { TEXT } else { Rgb(180, 180, 188) });
+            c.blend_round(b, 5, if enabled { crate::theme::BUTTON } else { BAR }, 255);
+            c.draw_text(b.x + 10, b.y + 6, label, if enabled { TEXT } else { crate::theme::FAINT });
         }
         let nf = r(self.new_folder_button());
-        c.fill_rect(nf, Rgb(222, 224, 230));
+        c.blend_round(nf, 5, crate::theme::BUTTON, 255);
         c.draw_text(nf.x + 14, nf.y + 6, "+ Folder", TEXT);
         // path แบบ breadcrumb: / docs / work
         let inside_home = self.dir.strip_prefix(self.home.as_str()).filter(|rest| !self.home.is_empty() && (rest.is_empty() || rest.starts_with('/')));
@@ -636,7 +637,7 @@ impl Files {
             // โฟลเดอร์ที่อยู่ (หรืออยู่ข้างใน) = ไฮไลต์
             let here = if path.is_empty() || k == 0 { self.dir == path } else { self.dir == path || self.dir.starts_with(&alloc::format!("{}/", path)) };
             if here {
-                c.fill_rect(row, Rgb(222, 226, 236));
+                c.blend_round(Rect::new(row.x + 4, row.y, row.w - 8, row.h), 5, crate::theme::CARD_HOVER, 255);
             }
             if k == trash_row {
                 draw_trash(c, row.x + 10, row.y + 3);
@@ -679,7 +680,7 @@ impl Files {
             match &self.renaming {
                 Some((j, text)) if *j == i => {
                     let b = Rect::new(row.x + 30, row.y + 1, (row.w - 150).max(80), ROW_H - 2);
-                    c.fill_rect(b, WHITE);
+                    c.fill_rect(b, crate::theme::FIELD);
                     c.stroke_rect(b, ACCENT);
                     if self.rename_fresh {
                         c.fill_rect(Rect::new(b.x + 3, b.y + 2, text_width(text) + 2, 16), ACCENT);
@@ -704,7 +705,7 @@ impl Files {
             let total = self.entries.len() as i32;
             let h = (list.h * rows as i32 / total).max(16);
             let y = list.y + (list.h - h) * self.scroll as i32 / (total - rows as i32).max(1);
-            c.fill_rect(Rect::new(list.right() - 5, y, 3, h), Rgb(180, 182, 190));
+            c.fill_rect(Rect::new(list.right() - 5, y, 3, h), crate::theme::FAINT);
         }
 
         // แถบสถานะล่าง
@@ -748,40 +749,25 @@ pub fn size_text(n: usize) -> String {
     }
 }
 
-// ไอคอนโฟลเดอร์แบบพิกเซล: แถบหูด้านบน + ตัวแฟ้ม กว้าง w (สูง 3/4 ของ w) home = สีฟ้า
+// ไอคอนโฟลเดอร์กว้างราว w จุด home = แฟ้มสีฟ้าของบ้าน
 pub fn draw_folder(c: &mut Canvas, x: i32, y: i32, w: i32, home: bool) {
-    let h = w * 3 / 4;
-    let tab_h = (h / 6).max(2);
-    let (dark, body, light) = if home {
-        (Rgb(40, 110, 200), Rgb(70, 150, 235), Rgb(130, 190, 250))
-    } else {
-        (Rgb(214, 150, 40), Rgb(244, 186, 64), Rgb(252, 214, 120))
-    };
-    c.fill_rect(Rect::new(x, y, w * 2 / 5, tab_h + 1), dark);
-    c.fill_rect(Rect::new(x, y + tab_h, w, h - tab_h), body);
-    c.fill_rect(Rect::new(x, y + tab_h, w, (h / 10).max(1)), light);
+    let icon = if home { Icon::Files } else { Icon::Folder };
+    if w >= 40 { icon.draw(c, x - 2, y - 6, 44) } else { icon.draw(c, x - 1, y - 4, 18) }
 }
 
-// ไอคอนไฟล์เล็ก 12x16 (หน้าเว็บมีแถบสีน้ำเงิน)
 fn draw_small_file(c: &mut Canvas, x: i32, y: i32, name: &str) {
-    let page = Rect::new(x + 2, y, 12, 16);
-    c.fill_rect(page, WHITE);
-    c.stroke_rect(page, Rgb(150, 156, 170));
-    for l in 0..3 {
-        c.fill_rect(Rect::new(x + 4, y + 4 + l * 3, 8, 1), Rgb(170, 176, 190));
-    }
-    if name.ends_with(".html") || name.ends_with(".htm") {
-        c.fill_rect(Rect::new(x + 3, y + 12, 10, 3), ACCENT);
-    }
+    let icon = if crate::image::is_image_name(name) {
+        Icon::Viewer
+    } else if crate::music::is_music_name(name) {
+        Icon::Music
+    } else if name.ends_with(".html") || name.ends_with(".htm") {
+        Icon::Page
+    } else {
+        Icon::File
+    };
+    icon.draw(c, x - 1, y - 1, 18);
 }
 
-// ถังขยะเล็ก 12x16: ฝา + ตัวถังมีร่อง
 pub fn draw_trash(c: &mut Canvas, x: i32, y: i32) {
-    let dark = Rgb(110, 116, 130);
-    c.fill_rect(Rect::new(x + 4, y, 4, 2), dark);
-    c.fill_rect(Rect::new(x, y + 2, 12, 2), dark);
-    c.fill_rect(Rect::new(x + 1, y + 5, 10, 11), Rgb(160, 166, 180));
-    for k in 0..3 {
-        c.fill_rect(Rect::new(x + 3 + k * 3, y + 7, 1, 7), dark);
-    }
+    Icon::Trash.draw(c, x - 3, y - 1, 18);
 }
