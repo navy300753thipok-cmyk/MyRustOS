@@ -1063,6 +1063,19 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             }
             0
         }
+        // 49 font(ที่เก็บ, กี่ไบต์) ข้อมูลฟอนต์เรียบของระบบ (smooth.rs) คืนขนาดทั้งหมด หรือ 0 = ผู้ใช้เลือกฟอนต์พิกเซล
+        // ที่เก็บเล็กเกินไป (เช่น 0) = ไม่ก๊อป แค่บอกขนาด: แอปถามซ้ำเป็นระยะได้ถูก ๆ ว่าผู้ใช้เปลี่ยนใจไหม
+        49 => {
+            if !crate::smooth::on() {
+                return 0;
+            }
+            let font = crate::letters::data();
+            if b as usize >= font.len() {
+                let Some(out) = user_slice(a, font.len() as u64) else { return -EINVAL };
+                out.copy_from_slice(font);
+            }
+            font.len() as i64
+        }
         _ => -1, // ไม่รู้จักบริการนี้
     }
 }

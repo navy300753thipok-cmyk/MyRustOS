@@ -7,9 +7,10 @@
 #![no_std]
 extern crate alloc;
 
-use ui::gfx::{text_width, Canvas, Rect, Rgb};
+use ui::gfx::{text_width, text_width_big, Canvas, Rect, Rgb};
 use ui::keyboard::Key;
 use ui::rtc::{self, DateTime};
+use ui::theme::{BUTTON, CARD_HOVER, DIM, LINE, PAGE, TEXT, WHITE};
 use alloc::format;
 
 pub const PIXEL_WIDTH: i32 = 300;
@@ -18,19 +19,14 @@ pub const PIXEL_HEIGHT: i32 = 430;
 const CENTER_X: i32 = 150;
 const CENTER_Y: i32 = 138;
 const RADIUS: i32 = 112;
-const START_BUTTON: Rect = Rect::new(40, 392, 100, 28);
-const RESET_BUTTON: Rect = Rect::new(160, 392, 100, 28);
+const START_BUTTON: Rect = Rect::new(40, 388, 104, 32);
+const RESET_BUTTON: Rect = Rect::new(156, 388, 104, 32);
 
-const BACKGROUND: Rgb = Rgb(28, 28, 34);
-const RING: Rgb = Rgb(70, 70, 82);
 const FACE: Rgb = Rgb(240, 240, 244);
 const MARK: Rgb = Rgb(40, 40, 48);
 const HAND: Rgb = Rgb(30, 30, 36);
-const SECOND_HAND: Rgb = Rgb(220, 60, 50);
-const TEXT: Rgb = Rgb(230, 230, 235);
-const DIM: Rgb = Rgb(140, 140, 150);
-const BUTTON: Rgb = Rgb(60, 60, 70);
-const GREEN: Rgb = Rgb(60, 160, 90);
+const GREEN: Rgb = Rgb(46, 160, 88);
+const SECOND_HAND: Rgb = Rgb(235, 72, 60);
 
 const PI: f64 = 3.141592653589793;
 
@@ -57,19 +53,39 @@ fn cos(x: f64) -> f64 {
 }
 
 // จุดบนวงกลม: มุมวัดจากเลข 12 ตามเข็มนาฬิกา (fraction 0.0-1.0 ของรอบ)
-fn point(fraction: f64, length: i32) -> (i32, i32) {
+fn point(fraction: f64, length: i32) -> (f32, f32) {
     let angle = fraction * 2.0 * PI;
-    (CENTER_X + (sin(angle) * length as f64) as i32, CENTER_Y - (cos(angle) * length as f64) as i32)
+    (CENTER_X as f32 + (sin(angle) * length as f64) as f32, CENTER_Y as f32 - (cos(angle) * length as f64) as f32)
 }
 
-// เส้นหนา: ไล่จุดทีละพิกเซลจากต้นถึงปลาย แล้ววาดสี่เหลี่ยมเล็ก ๆ ทุกจุด
-fn line(c: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, color: Rgb) {
-    let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
-    for i in 0..=steps {
-        let x = x0 + (x1 - x0) * i / steps;
-        let y = y0 + (y1 - y0) * i / steps;
-        c.fill_rect(Rect::new(x - width / 2, y - width / 2, width, width), color);
+fn sqrt(x: f32) -> f32 {
+    use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+    // SAFETY: SSE มีใน CPU 64 บิตทุกตัว
+    unsafe { _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x))) }
+}
+
+// เส้นหนาปลายมน ขอบเรียบ: ทุกจุดรอบเส้นวัดว่าห่างจากเส้นเท่าไร ใกล้กว่าครึ่งความหนา = ทึบ คาบเกี่ยวขอบ = จาง
+fn line(c: &mut Canvas, from: (f32, f32), to: (f32, f32), width: f32, color: Rgb) {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let long = (dx * dx + dy * dy).max(0.01);
+    let reach = width / 2.0 + 1.0;
+    let (x0, x1) = (from.0.min(to.0) - reach, from.0.max(to.0) + reach);
+    let (y0, y1) = (from.1.min(to.1) - reach, from.1.max(to.1) + reach);
+    for y in y0 as i32..=y1 as i32 {
+        for x in x0 as i32..=x1 as i32 {
+            let (px, py) = (x as f32 - from.0, y as f32 - from.1);
+            let t = ((px * dx + py * dy) / long).clamp(0.0, 1.0); // จุดบนเส้นที่ใกล้ที่สุด (0 = ต้น 1 = ปลาย)
+            let (ex, ey) = (px - t * dx, py - t * dy);
+            let cover = (width / 2.0 + 0.5 - sqrt(ex * ex + ey * ey)).clamp(0.0, 1.0);
+            if cover > 0.0 {
+                c.blend_rect(Rect::new(x, y, 1, 1), color, (cover * 255.0) as u32);
+            }
+        }
     }
+}
+
+fn disc(c: &mut Canvas, x: i32, y: i32, r: i32, color: Rgb) {
+    c.blend_round(Rect::new(x - r, y - r, 2 * r + 1, 2 * r + 1), r, color, 255);
 }
 
 pub struct Clock {
@@ -80,12 +96,13 @@ pub struct Clock {
     started: u64,      // tick ที่กดเริ่มรอบล่าสุด
     accumulated: u64,  // เวลาที่จับไว้ก่อนกดหยุดครั้งล่าสุด (tick)
     last_drawn: u64,
+    hot: Option<Rect>, // ปุ่มที่เมาส์ชี้อยู่
 }
 
 impl Clock {
     pub fn new() -> Clock {
         let now = ui::pic::ticks();
-        Clock { time: rtc::now(), now, last_read: now, running: false, started: 0, accumulated: 0, last_drawn: 0 }
+        Clock { time: rtc::now(), now, last_read: now, running: false, started: 0, accumulated: 0, last_drawn: 0, hot: None }
     }
 
     fn elapsed(&self) -> u64 {
@@ -144,22 +161,20 @@ impl Clock {
         changed
     }
 
-    pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
-        c.fill_rect(Rect::new(x, y, PIXEL_WIDTH, PIXEL_HEIGHT), BACKGROUND);
-        // Canvas วาดด้วยพิกัดจอ: เลื่อนทุกจุดของหน้าปัดไปที่มุมหน้าต่าง
-        let (ox, oy) = (x, y);
+    pub fn draw(&self, c: &mut Canvas) {
+        c.fill_rect(Rect::new(0, 0, PIXEL_WIDTH, PIXEL_HEIGHT), PAGE);
 
-        // หน้าปัด
-        c.fill_circle(ox + CENTER_X, oy + CENTER_Y, RADIUS + 6, RING);
-        c.fill_circle(ox + CENTER_X, oy + CENTER_Y, RADIUS, FACE);
+        // หน้าปัด: ขีดนาที (ขีดชั่วโมงหนาและยาวกว่า) + ตัวเลข
+        disc(c, CENTER_X, CENTER_Y, RADIUS + 5, LINE);
+        disc(c, CENTER_X, CENTER_Y, RADIUS, FACE);
         for i in 0..60 {
-            let (px, py) = point(i as f64 / 60.0, RADIUS - 8);
-            let size = if i % 5 == 0 { 5 } else { 2 };
-            c.fill_rect(Rect::new(ox + px - size / 2, oy + py - size / 2, size, size), MARK);
+            let (long, width) = if i % 5 == 0 { (9, 2.6) } else { (4, 1.2) };
+            let at = i as f64 / 60.0;
+            line(c, point(at, RADIUS - 5 - long), point(at, RADIUS - 5), width, MARK);
         }
         for (number, label) in [(12, "12"), (3, "3"), (6, "6"), (9, "9")] {
-            let (px, py) = point(number as f64 / 12.0, RADIUS - 26);
-            c.draw_text(ox + px - text_width(label) / 2, oy + py - 8, label, MARK);
+            let (px, py) = point(number as f64 / 12.0, RADIUS - 28);
+            c.draw_text_bold(px as i32 - text_width(label) / 2, py as i32 - 8, label, MARK);
         }
 
         // เข็ม: ชั่วโมงเลื่อนตามนาที นาทีเลื่อนตามวินาที (ไม่กระโดดทีละช่อง)
@@ -167,35 +182,36 @@ impl Clock {
         let seconds = t.second as f64;
         let minutes = t.minute as f64 + seconds / 60.0;
         let hours = (t.hour % 12) as f64 + minutes / 60.0;
-        let hands = [(hours / 12.0, 58, 6, HAND), (minutes / 60.0, 88, 4, HAND), (seconds / 60.0, 98, 2, SECOND_HAND)];
+        let hands = [(hours / 12.0, 56, 6.0, HAND), (minutes / 60.0, 86, 4.0, HAND), (seconds / 60.0, 96, 1.8, SECOND_HAND)];
         for (fraction, length, width, color) in hands {
-            let (px, py) = point(fraction, length);
-            line(c, ox + CENTER_X, oy + CENTER_Y, ox + px, oy + py, width, color);
+            line(c, (CENTER_X as f32, CENTER_Y as f32), point(fraction, length), width, color);
         }
-        c.fill_circle(ox + CENTER_X, oy + CENTER_Y, 6, SECOND_HAND);
+        disc(c, CENTER_X, CENTER_Y, 5, SECOND_HAND);
 
         // เวลาแบบตัวเลข + วันที่
+        let middle = |w: i32| (PIXEL_WIDTH - w) / 2;
         let digital = format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
-        c.draw_text_scaled(ox + (PIXEL_WIDTH - text_width(&digital) * 2) / 2, oy + 262, &digital, TEXT, 2);
+        c.draw_text_scaled(middle(text_width_big(&digital)), 262, &digital, TEXT, 2);
         let date = format!("{} {} {} {}", t.weekday_name(), t.day, t.month_name(), t.year);
-        c.draw_text(ox + (PIXEL_WIDTH - text_width(&date)) / 2, oy + 298, &date, DIM);
+        c.draw_text(middle(text_width(&date)), 294, &date, DIM);
 
         // stopwatch
-        c.fill_rect(Rect::new(ox + 16, oy + 324, PIXEL_WIDTH - 32, 1), RING);
-        c.draw_text(ox + 20, oy + 334, "Stopwatch", DIM);
+        c.fill_rect(Rect::new(16, 322, PIXEL_WIDTH - 32, 1), LINE);
+        c.draw_text(20, 331, "Stopwatch", DIM);
         let e = self.elapsed();
-        let hundredths = e % 100;
-        let total_seconds = e / 100;
+        let (total_seconds, hundredths) = (e / 100, e % 100);
         let watch = format!("{:02}:{:02}.{:02}", total_seconds / 60 % 100, total_seconds % 60, hundredths);
-        c.draw_text_scaled(ox + (PIXEL_WIDTH - text_width(&watch) * 2) / 2, oy + 352, &watch, TEXT, 2);
+        c.draw_text_scaled(middle(text_width_big(&watch)), 348, &watch, TEXT, 2);
 
-        let start = START_BUTTON;
-        let reset = RESET_BUTTON;
         let (label, color) = if self.running { ("Stop", SECOND_HAND) } else { ("Start", GREEN) };
-        c.fill_rect(Rect::new(ox + start.x, oy + start.y, start.w, start.h), color);
-        c.draw_text(ox + start.x + (start.w - text_width(label)) / 2, oy + start.y + 6, label, TEXT);
-        c.fill_rect(Rect::new(ox + reset.x, oy + reset.y, reset.w, reset.h), BUTTON);
-        c.draw_text(ox + reset.x + (reset.w - text_width("Reset")) / 2, oy + reset.y + 6, "Reset", TEXT);
+        for (r, label, color, ink) in [(START_BUTTON, label, color, WHITE), (RESET_BUTTON, "Reset", BUTTON, TEXT)] {
+            let hot = self.hot == Some(r);
+            c.blend_round(r, 8, if hot && color == BUTTON { CARD_HOVER } else { color }, 255);
+            if hot && color != BUTTON {
+                c.blend_round(r, 8, WHITE, 28);
+            }
+            c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 8, label, ink);
+        }
     }
 }
 
@@ -210,7 +226,11 @@ impl ui::App for Clock {
         Clock::update(self, now)
     }
     fn draw(&self, c: &mut Canvas) {
-        Clock::draw(self, c, 0, 0)
+        Clock::draw(self, c)
+    }
+    fn hover(&mut self, x: i32, y: i32) -> bool {
+        let hot = [START_BUTTON, RESET_BUTTON].into_iter().find(|r| r.contains(x, y));
+        core::mem::replace(&mut self.hot, hot) != hot
     }
 }
 

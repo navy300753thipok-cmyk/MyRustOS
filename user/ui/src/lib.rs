@@ -18,24 +18,10 @@ pub mod gfx;
 #[allow(dead_code)]
 #[path = "../../../src/theme.rs"]
 pub mod theme; // สีชุดเดียวกับแอปในเคอร์เนล
-// ฟอนต์เรียบยังมีเฉพาะในเคอร์เนล (ข้อมูล 200 KB ต่อแอปใหญ่เกินไป): ในแอป gfx.rs จึงใช้ฟอนต์พิกเซลเสมอ
+mod letters;
 #[allow(dead_code)]
-mod smooth {
-    pub enum Face {
-        Text,
-        Bold,
-        Big,
-    }
-    pub fn on() -> bool {
-        false
-    }
-    pub fn draw(_: &mut crate::gfx::Canvas, _: i32, _: i32, _: &str, _: crate::gfx::Rgb, _: Face) -> i32 {
-        0
-    }
-    pub fn width(_: &str, _: Face) -> i32 {
-        0
-    }
-}
+#[path = "../../../src/smooth.rs"]
+mod smooth;
 mod memory;
 pub mod rtc;
 
@@ -131,7 +117,9 @@ pub fn run<A: App>(title: &str, w: i32, h: i32, mut app: A) -> i32 {
     }
     let mut pixels = alloc::vec![0u32; (w * h) as usize];
     let format = PixelFormat { red_shift: 16, green_shift: 8, blue_shift: 0 };
+    letters::update();
     let mut changed = true;
+    let mut asked = pic::ticks();
     loop {
         if changed {
             app.draw(&mut Canvas::new(&mut pixels, w as usize, h as usize, w as usize, format));
@@ -162,5 +150,10 @@ pub fn run<A: App>(title: &str, w: i32, h: i32, mut app: A) -> i32 {
             }
         }
         changed |= app.update(pic::ticks());
+        // ผู้ใช้เปลี่ยนฟอนต์ใน Settings ขณะแอปเปิดอยู่: ถามวินาทีละครั้ง
+        if pic::ticks() >= asked + 100 {
+            asked = pic::ticks();
+            changed |= letters::update();
+        }
     }
 }

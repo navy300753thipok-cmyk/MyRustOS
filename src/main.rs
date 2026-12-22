@@ -52,6 +52,7 @@ mod gdt;
 mod gfx;
 mod art;
 mod anim;
+mod letters;
 mod smooth;
 mod theme;
 mod heap;

@@ -104,9 +104,9 @@ unlink unlzma unxz unzip uptime usleep uudecode uuencode vi watch wc which whoam
 
 APPS = [
     # id, name, about, version, icon colour, accent colour, art
-    ("calculator", "Calculator", "Sums with brackets", "1.0.0", (58, 110, 230), (255, 176, 60), CALCULATOR),
-    ("calendar", "Calendar", "Month view, any year", "1.1.0", (222, 72, 72), (255, 150, 140), CALENDAR),
-    ("clock", "Clock", "Clock and stopwatch", "1.0.0", (24, 160, 140), (230, 90, 80), CLOCK),
+    ("calculator", "Calculator", "Sums with brackets", "1.1.0", (58, 110, 230), (255, 176, 60), CALCULATOR),
+    ("calendar", "Calendar", "Month view, any year", "1.2.0", (222, 72, 72), (255, 150, 140), CALENDAR),
+    ("clock", "Clock", "Clock and stopwatch", "1.1.0", (24, 160, 140), (230, 90, 80), CLOCK),
     ("linux-tools", "Linux Tools", "sh, vi, grep, find, awk", "1.38.0.1", (52, 58, 78), (120, 230, 140), TOOLS),
 ]
 

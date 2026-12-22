@@ -800,6 +800,11 @@ pub fn text_width_bold(text: &str) -> i32 {
     if crate::smooth::on() { crate::smooth::width(text, Face::Bold) } else { text_width_mono(text) }
 }
 
+// ความกว้างเมื่อวาดด้วย draw_text_scaled ขนาด 2
+pub fn text_width_big(text: &str) -> i32 {
+    if crate::smooth::on() { crate::smooth::width(text, Face::Big) } else { text_width_mono(text) * 2 }
+}
+
 pub fn text_width_mono(text: &str) -> i32 {
     (text.chars().filter(|&c| !is_combining_char(c)).count() * GLYPH_WIDTH) as i32
 }

@@ -1,41 +1,41 @@
 MYSTORE1
-serial 1797935378
+serial 1797942404
 app calculator
 kind app
 name Calculator
 about Sums with brackets
 by My Rust OS
-version 1.0.0
+version 1.1.0
 color 58 110 230
 accent 255 176 60
 art ..................############....#oooooooooo#....#oooooooo+o#....#oooooooooo#....############....#oo#oo#oo#++....#oo#oo#oo#++....############....#oo#oo#oo#++....#oo#oo#oo#++....############....#oo#oo#oo#++....#oo#oo#oo#++....############..................
-file calculator-1.0.0.elf
-size 67840
-sha256 3711b72c24b74927080bc4d9cde2c1044f543f64c84c4b856d18643df06f2b28
+file calculator-1.1.0.elf
+size 72336
+sha256 5e864ab27aff52bef63487de88abfe56f37765e76be4d252ae057a3b666ff976
 app calendar
 kind app
 name Calendar
 about Month view, any year
 by My Rust OS
-version 1.1.0
+version 1.2.0
 color 222 72 72
 accent 255 150 140
 art ...................oo......oo....##oo######oo##..#+oo++++++oo+#..#++++++++++++#..##############..##############..##oooooooo####..##oooooooo####..########oo####..#######oo#####..######oo######..#####oo#######..#####oo#######..##############.................
-file calendar-1.1.0.elf
-size 45488
-sha256 8246fcc59dc2c436b2e3f632cacdf0b7e35cf5c1e3b61e7f0333b20ff9bd1411
+file calendar-1.2.0.elf
+size 49944
+sha256 e5ceb2ccf5ed2fd58e51f047429fdf2e512396a635e0c695b8fb33886cbc0783
 app clock
 kind app
 name Clock
 about Clock and stopwatch
 by My Rust OS
-version 1.0.0
+version 1.1.0
 color 24 160 140
 accent 230 90 80
 art .....................######........##########.....####+oo+####....#####oo#####...######oo######..######oo######..#+####oo####+#..#+####ooooo#+#..######ooooo###..##############...############....#####++#####.....##########........######.....................
-file clock-1.0.0.elf
-size 40992
-sha256 551a3c86d8900dab445f01ce19782e5f33bdf163d693858ad5e4724ff9057974
+file clock-1.1.0.elf
+size 49592
+sha256 89752387fbe3882c462de0533b2f762a3d842e451be28773b127ceb42409239f
 app linux-tools
 kind tools
 name Linux Tools

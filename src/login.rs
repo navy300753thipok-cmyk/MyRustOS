@@ -212,7 +212,7 @@ impl Login {
                 let letter = first.to_ascii_uppercase();
                 let text = letter.encode_utf8(&mut buffer);
                 if crate::smooth::on() {
-                    let w = crate::smooth::width(text, crate::smooth::Face::Big);
+                    let w = crate::gfx::text_width_big(text);
                     c.draw_text_scaled(p.x + (p.w - w) / 2, p.y + 52, text, TEXT, 2);
                 } else {
                     c.draw_text_scaled(p.x + p.w / 2 - 12, p.y + 44, text, TEXT, 3);

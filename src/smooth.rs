@@ -11,12 +11,29 @@
 use crate::gfx::{self, Canvas, Rgb};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-static DATA: &[u8] = include_bytes!("font_smooth.bin");
-const COUNT: usize = DATA[0] as usize | (DATA[1] as usize) << 8;
+// ไฟล์นี้ใช้ร่วมกันสองที่: เคอร์เนล และแอปใน user/ (ผ่าน #[path]) ข้อมูลตัวอักษรมาจาก crate::letters ของแต่ละฝั่ง
+// แอปเก่าอาจเจอฟอนต์ที่มีจำนวนตัวไม่เท่าเดิม จึงคำนวณตำแหน่งตารางจากหัวไฟล์ ไม่ฝังเป็นตัวเลข
+use crate::letters::data;
+
 const ENTRY: usize = 36;
-const BASES: usize = 4 + COUNT * ENTRY; // ตารางพยัญชนะ
-const VOWELS: usize = BASES + 46 * 6; // ตารางสระบน
-const FACE: usize = (VOWELS + 7 * 2 + 3) / 4 * 4;
+
+fn count() -> usize {
+    let d = data();
+    d[0] as usize | (d[1] as usize) << 8
+}
+
+// ตารางพยัญชนะ, ตารางสระบน, ขนาดของหนึ่งหน้าฟอนต์
+fn bases() -> usize {
+    4 + count() * ENTRY
+}
+
+fn vowels() -> usize {
+    bases() + 46 * 6
+}
+
+fn face_size() -> usize {
+    (vowels() + 7 * 2 + 3) / 4 * 4
+}
 
 #[derive(Clone, Copy)]
 pub enum Face {
@@ -26,38 +43,25 @@ pub enum Face {
 }
 
 static ON: AtomicBool = AtomicBool::new(true);
-const FILE: &str = "font.cfg";
 
 pub fn on() -> bool {
-    ON.load(Ordering::Relaxed)
+    ON.load(Ordering::Relaxed) && !data().is_empty()
 }
 
 pub fn set(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
-// แต่ละคนเลือกของตัวเอง
-pub fn load() {
-    let path = crate::fs::join(&crate::users::home(), FILE);
-    let pixel = matches!(crate::fs::FS.lock().read(&path), Ok(data) if data.starts_with(b"pixel"));
-    set(!pixel);
-}
-
-pub fn choose(smooth: bool) {
-    set(smooth);
-    let path = crate::fs::join(&crate::users::home(), FILE);
-    let _ = crate::fs::FS.lock().write(&path, if smooth { b"smooth\n" } else { b"pixel\n" }, false);
-}
-
 fn letter(face: Face, code: u32) -> Option<&'static [u8]> {
-    let table = &DATA[face as usize * FACE + 4..][..COUNT * ENTRY];
+    let count = count();
+    let table = &data()[face as usize * face_size() + 4..][..count * ENTRY];
     let at = |i: usize| &table[i * ENTRY..][..ENTRY];
     let code_at = |i: usize| u16::from_le_bytes([table[i * ENTRY], table[i * ENTRY + 1]]) as u32;
     if (0x20..0x7F).contains(&code) {
         return Some(at(code as usize - 0x20)); // ASCII อยู่ต้นตารางเรียงกันครบ
     }
     // ค้นแบบแบ่งครึ่ง: ตารางเรียงตามรหัส
-    let (mut low, mut high) = (0, COUNT);
+    let (mut low, mut high) = (0, count);
     while low < high {
         let middle = (low + high) / 2;
         match code_at(middle).cmp(&code) {
@@ -71,8 +75,8 @@ fn letter(face: Face, code: u32) -> Option<&'static [u8]> {
 
 // ค่าในตารางขยับ: 1/8 พิกเซล
 fn moves(face: Face, at: usize) -> (i32, i32) {
-    let i = face as usize * FACE + at;
-    (DATA[i] as i8 as i32, DATA[i + 1] as i8 as i32)
+    let (d, i) = (data(), face as usize * face_size() + at);
+    (d[i] as i8 as i32, d[i + 1] as i8 as i32)
 }
 
 fn upper_index(c: char) -> Option<usize> {
@@ -105,10 +109,10 @@ impl Pen<'_, '_> {
             let at = self.pen + dx * 8;
             let p = &g[4 + ((at & 63) / 16) as usize * 8..][..8];
             let (w, h) = (p[2] as i32, p[3] as i32);
-            let start = COUNT_ALL + u32::from_le_bytes([p[4], p[5], p[6], p[7]]) as usize;
+            let start = 3 * face_size() + u32::from_le_bytes([p[4], p[5], p[6], p[7]]) as usize;
             // >> ปัดลงเสมอแม้เป็นลบ (ตัวซ้อนที่เลื่อนไปทางซ้ายของต้นข้อความ)
             let (x, y) = (self.x + (at >> 6) + p[0] as i8 as i32, self.base + ((dy + 4) >> 3) + p[1] as i8 as i32);
-            c.cover(x, y, w, h, &DATA[start..start + ((w * h + 1) / 2) as usize], self.fg);
+            c.cover(x, y, w, h, &data()[start..start + ((w * h + 1) / 2) as usize], self.fg);
         }
         Some(u16::from_le_bytes([g[2], g[3]]) as i32)
     }
@@ -129,7 +133,7 @@ impl Pen<'_, '_> {
                 _ => c as u32,
             };
             let consonant = matches!(c, '\u{e01}'..='\u{e2e}');
-            let table = |i: usize| if consonant { moves(self.face, BASES + (c as usize - 0xE01) * 6 + i * 2) } else { (0, 0) };
+            let table = |i: usize| if consonant { moves(self.face, bases() + (c as usize - 0xE01) * 6 + i * 2) } else { (0, 0) };
             let (vowel, tone, under) = (table(0), table(1), table(2));
             let wide = match self.put(code, (0, 0)) {
                 Some(w) => w,
@@ -148,7 +152,7 @@ impl Pen<'_, '_> {
                     self.put(m as u32, under);
                 } else if let Some(i) = above {
                     // วรรณยุกต์เหนือสระบน: ใช้ภาพแบบสูง
-                    let v = moves(self.face, VOWELS + i * 2);
+                    let v = moves(self.face, vowels() + i * 2);
                     self.put(0xF700 | (m as u32 & 0x7F), (vowel.0 + v.0, vowel.1 + v.1));
                 } else {
                     self.put(m as u32, tone);
@@ -173,8 +177,6 @@ impl Pen<'_, '_> {
         8 * 64 * scale
     }
 }
-
-const COUNT_ALL: usize = 3 * FACE; // จุดภาพเริ่มหลังตารางของทั้งสามหน้าฟอนต์
 
 // วาดโดยให้ (x, y) เป็นมุมซ้ายบนของช่องสูง 16 (หรือ 32) พิกเซลแบบเดียวกับฟอนต์พิกเซล คืนความกว้าง
 pub fn draw(c: &mut Canvas, x: i32, y: i32, text: &str, fg: Rgb, face: Face) -> i32 {

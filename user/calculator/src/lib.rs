@@ -8,8 +8,9 @@ mod calc;
 
 use alloc::string::String;
 use calc::{evaluate, format_number, CalcError};
-use ui::gfx::{text_width, Canvas, Rect, Rgb};
+use ui::gfx::{text_width, text_width_big, Canvas, Rect, Rgb};
 use ui::keyboard::Key;
+use ui::theme::{ACCENT, BAD, BUTTON, CARD, DIM, FIELD, PAGE, TEXT, WHITE};
 
 const BUTTON_W: i32 = 64;
 const BUTTON_H: i32 = 48;
@@ -21,15 +22,10 @@ const MAX_EXPRESSION: usize = 64;
 pub const PIXEL_WIDTH: i32 = COLUMNS * BUTTON_W + (COLUMNS + 1) * GAP;
 pub const PIXEL_HEIGHT: i32 = DISPLAY_H + 5 * BUTTON_H + 6 * GAP;
 
-const BACKGROUND: Rgb = Rgb(30, 30, 36);
-const SCREEN: Rgb = Rgb(18, 18, 22);
-const DIGIT: Rgb = Rgb(64, 64, 72);
-const OPERATOR: Rgb = Rgb(48, 48, 56);
-const CLEAR: Rgb = Rgb(170, 62, 55);
-const EQUALS: Rgb = Rgb(53, 132, 228);
-const TEXT: Rgb = Rgb(240, 240, 245);
-const DIM: Rgb = Rgb(140, 140, 150);
-const ERROR: Rgb = Rgb(240, 110, 100);
+const DIGIT: Rgb = BUTTON;
+const OPERATOR: Rgb = CARD;
+const CLEAR: Rgb = Rgb(176, 62, 56);
+const EQUALS: Rgb = ACCENT;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
@@ -69,6 +65,7 @@ pub struct Calculator {
     previous: String,       // นิพจน์ก่อนกด = แสดงตัวเล็กด้านบน
     error: Option<CalcError>,
     just_evaluated: bool,   // เพิ่งกด = ไป: กดตัวเลขต่อ = เริ่มใหม่, กดเครื่องหมายต่อ = ใช้ผลลัพธ์ต่อ
+    hot: Option<usize>,     // ปุ่มที่เมาส์ชี้อยู่
     pressed: Option<(usize, u64)>, // ปุ่มที่เพิ่งกด + เวลา (ไว้ทำให้ปุ่มสว่างแวบหนึ่ง)
 }
 
@@ -79,6 +76,7 @@ impl Calculator {
             previous: String::new(),
             error: None,
             just_evaluated: false,
+            hot: None,
             pressed: None,
         }
     }
@@ -200,11 +198,11 @@ impl Calculator {
     }
 
     pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
-        c.fill_rect(Rect::new(x, y, PIXEL_WIDTH, PIXEL_HEIGHT), BACKGROUND);
+        c.fill_rect(Rect::new(x, y, PIXEL_WIDTH, PIXEL_HEIGHT), PAGE);
 
         // จอแสดงผล
         let screen = Rect::new(x + GAP, y + GAP, PIXEL_WIDTH - 2 * GAP, DISPLAY_H - GAP);
-        c.fill_rect(screen, SCREEN);
+        c.blend_round(screen, 8, FIELD, 255);
         let right = screen.right() - 10;
 
         // บรรทัดบน (ตัวเล็ก): นิพจน์ก่อนกด = หรือคำตอบล่วงหน้าระหว่างพิมพ์
@@ -216,33 +214,32 @@ impl Calculator {
                 _ => String::new(),
             }
         };
-        let top_line = fit(&top_line, (screen.w - 20) / 8);
+        let top_line = fit(&top_line, screen.w - 20);
         c.draw_text(right - text_width(&top_line), screen.y + 10, &top_line, DIM);
 
         // บรรทัดหลัก (ตัวใหญ่): ขยาย 2 เท่าถ้าพอ ไม่พอใช้ขนาดปกติ
         let main = if self.expression.is_empty() { String::from("0") } else { pretty(&self.expression) };
-        let max_big = ((screen.w - 20) / 16) as usize;
-        if main.chars().count() <= max_big {
-            let w = text_width(&main) * 2;
-            c.draw_text_scaled(right - w, screen.y + 32, &main, TEXT, 2);
+        if text_width_big(&main) <= screen.w - 20 {
+            c.draw_text_scaled(right - text_width_big(&main), screen.y + 32, &main, TEXT, 2);
         } else {
-            let main = fit(&main, (screen.w - 20) / 8);
+            let main = fit(&main, screen.w - 20);
             c.draw_text(right - text_width(&main), screen.y + 40, &main, TEXT);
         }
 
         // ข้อความผิดพลาด
         if let Some(e) = self.error {
-            c.draw_text(screen.x + 10, screen.bottom() - 20, e.message(), ERROR);
+            c.draw_text(screen.x + 10, screen.bottom() - 20, e.message(), BAD);
         }
 
         // ปุ่ม
         for (i, (label, _, color)) in BUTTONS.iter().enumerate() {
             let r = button_rect(i, x, y);
             let lit = matches!(self.pressed, Some((p, _)) if p == i);
-            let color = if lit { lighten(*color) } else { *color };
-            c.fill_rect(r, color);
-            let w = text_width(label) * 2;
-            c.draw_text_scaled(r.x + (r.w - w) / 2, r.y + (r.h - 32) / 2, label, TEXT, 2);
+            c.blend_round(r, 8, *color, 255);
+            if lit || self.hot == Some(i) {
+                c.blend_round(r, 8, WHITE, if lit { 60 } else { 24 }); // สว่างขึ้น: ทาขาวบาง ๆ ทับ
+            }
+            c.draw_text_scaled(r.x + (r.w - text_width_big(label)) / 2, r.y + (r.h - 32) / 2, label, TEXT, 2);
         }
     }
 }
@@ -263,20 +260,19 @@ fn pretty(expression: &str) -> String {
     }).collect() // collect ตัวอักษรทีละตัวกลับเป็น String
 }
 
-// ข้อความยาวเกินจอ: เก็บเฉพาะท้าย (ส่วนที่เพิ่งพิมพ์) แล้วใส่ ... ข้างหน้า
-fn fit(text: &str, max_chars: i32) -> String {
-    let count = text.chars().count();
-    let max = max_chars.max(4) as usize;
-    if count <= max {
-        return String::from(text);
+// ข้อความกว้างเกิน room พิกเซล: ตัดหน้าทีละตัว (เก็บส่วนที่เพิ่งพิมพ์) แล้วใส่ ... ข้างหน้า
+fn fit(text: &str, room: i32) -> String {
+    let mut rest = text;
+    let mut out = String::from(text);
+    while text_width(&out) > room {
+        let mut chars = rest.chars();
+        if chars.next().is_none() {
+            break;
+        }
+        rest = chars.as_str();
+        out = alloc::format!("...{}", rest);
     }
-    let mut out = String::from("...");
-    out.extend(text.chars().skip(count - (max - 3)));
     out
-}
-
-fn lighten(c: Rgb) -> Rgb {
-    Rgb(c.0.saturating_add(50), c.1.saturating_add(50), c.2.saturating_add(50))
 }
 
 impl ui::App for Calculator {
@@ -291,6 +287,10 @@ impl ui::App for Calculator {
     }
     fn draw(&self, c: &mut Canvas) {
         Calculator::draw(self, c, 0, 0)
+    }
+    fn hover(&mut self, x: i32, y: i32) -> bool {
+        let hot = (0..BUTTONS.len()).find(|&i| button_rect(i, 0, 0).contains(x, y));
+        core::mem::replace(&mut self.hot, hot) != hot
     }
 }
 

@@ -461,7 +461,7 @@ impl Settings {
                     return Some(Action::Wallpaper(i));
                 }
                 if let Some(i) = (0..2).find(|&i| self.text_rect(i).contains(x, y)) {
-                    crate::smooth::choose(i == 0);
+                    crate::letters::choose(i == 0);
                     return Some(Action::TextChanged);
                 }
             }

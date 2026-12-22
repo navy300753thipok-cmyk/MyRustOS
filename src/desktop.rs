@@ -650,7 +650,7 @@ impl Desktop {
         self.user = user.name;
         self.home = user.home;
         self.wallpaper = wallpaper::load();
-        crate::smooth::load();
+        crate::letters::load();
         audio::load_settings();
         crate::display::load();
         self.sync_icons();
