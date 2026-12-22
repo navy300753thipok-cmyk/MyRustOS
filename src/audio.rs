@@ -5,7 +5,7 @@
 //   แล้ว "บวก" ตัวเลขของทุกสายเข้าด้วยกันก่อนส่งให้การ์ด (หน้าที่เดียวกับ PipeWire/PulseAudio บน Linux)
 // - การ์ดทำงานที่ 48,000 เฟรมต่อวินาทีเสมอ เพลงส่วนใหญ่เป็น 44,100 ต้อง "คำนวณจุดที่อยู่ระหว่างกลาง" (resample)
 //   เราใช้ตัวกรอง windowed-sinc 32 จุด: เสียงใสกว่าการลากเส้นตรงระหว่างจุดมาก
-// - งาน "audio" ตื่นทุก 20 ms เติมบัฟเฟอร์ล่วงหน้า ~80 ms ไม่มีใครส่งเสียง = ปิด DMA แล้วหลับ
+// - งาน "audio" ตื่นทุก 20 ms เติมบัฟเฟอร์ล่วงหน้า ~120 ms ไม่มีใครส่งเสียง = ปิด DMA แล้วหลับ
 // - ไม่มีการ์ด = open คืน None (sound.rs ใช้ PC speaker แทน)
 
 use crate::hda::{Hda, Jack};
@@ -17,7 +17,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 pub const RATE: u32 = 48_000;
-const AHEAD: u64 = 3840; // เติมล่วงหน้า 80 ms
+const AHEAD: u64 = 5760; // เติมล่วงหน้า 120 ms
+const SILENCE: [[i16; 2]; 256] = [[0, 0]; 256];
 const TAPS: usize = 32;
 const PHASES: usize = 256;
 
@@ -447,6 +448,7 @@ pub fn run() -> String {
     let mut on: Vec<bool> = Vec::new();
     let mut checked = 0;
     let mut written = 0u64;
+    let mut cleared = 0u64;
     let mut playing = false;
     let mut quiet_since = 0;
     let mut block = [[0i16; 2]; 960];
@@ -473,9 +475,16 @@ pub fn run() -> String {
             card.start();
             playing = true;
             written = 0;
+            cleared = 0;
             quiet_since = now;
         }
         let played = card.position();
+        // ล้างส่วนที่เล่นไปแล้ว: ถ้าวันไหนเติมไม่ทัน จะได้ยินความเงียบสั้น ๆ แทนเสียงเก่าวนซ้ำ
+        while cleared < played {
+            let n = ((played - cleared) as usize).min(SILENCE.len());
+            card.put(cleared, &SILENCE[..n]);
+            cleared += n as u64;
+        }
         if written < played + 96 {
             if written > 0 {
                 let late = LATE.fetch_add(1, Ordering::Relaxed) + 1;

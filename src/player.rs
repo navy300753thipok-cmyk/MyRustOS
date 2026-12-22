@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 pub const PIXEL_WIDTH: i32 = 460;
 pub const PIXEL_HEIGHT: i32 = 250;
 const BARS: usize = 53;
-const LATENCY: u64 = 80; // ms ที่ค้างในบัฟเฟอร์ของการ์ด
+const LATENCY: u64 = 120; // ms ที่ค้างในบัฟเฟอร์ของการ์ด
 
 const BACK: Rgb = Rgb(24, 24, 32);
 const PANEL: Rgb = Rgb(38, 38, 50);

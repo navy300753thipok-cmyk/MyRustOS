@@ -6,6 +6,7 @@
 #   -nic user,...      : a network card (RTL8139) connected to the internet through Windows
 #                        (QEMU "user networking": router 10.0.2.2, DNS 10.0.2.3, we get 10.0.2.15)
 #   -audiodev / hda    : a sound card (Intel HD Audio) that plays through Windows
+#                        (timer-period=1000: QEMU skips 43 ms of sound now and then; this makes it rarer)
 #   -accel whpx -accel tcg : use the real CPU (Windows Hypervisor Platform, about 3x faster);
 #                        if Windows does not have it, fall back to the slow software CPU
 $qemu = "C:\Program Files\qemu\qemu-system-x86_64.exe"
@@ -17,4 +18,4 @@ if (-not (Test-Path $disk)) {
     $stream.Close()
 }
 $cores = [Math]::Min(4, [Environment]::ProcessorCount)
-& $qemu -smp $cores -accel whpx -accel tcg -cdrom $iso -drive "file=$disk,format=raw,index=0,media=disk" -m 512M -nic user,model=rtl8139 -audiodev dsound,id=snd0 -device intel-hda -device hda-output,audiodev=snd0
+& $qemu -smp $cores -accel whpx -accel tcg -cdrom $iso -drive "file=$disk,format=raw,index=0,media=disk" -m 512M -nic user,model=rtl8139 -audiodev dsound,id=snd0,timer-period=1000 -device intel-hda -device hda-output,audiodev=snd0
