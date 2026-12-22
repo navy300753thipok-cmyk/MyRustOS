@@ -76,6 +76,16 @@ pub fn find_page(name: &str) -> Option<Page> {
     PAGES.iter().find(|p| !name.is_empty() && p.1.to_ascii_lowercase().starts_with(&name)).map(|p| p.0)
 }
 
+// หน้าที่ตรงกับคำค้น (เมนูแอปของ desktop ใช้)
+pub fn search(word: &str) -> impl Iterator<Item = (Page, &'static str, Icon)> {
+    let word = word.trim().to_ascii_lowercase();
+    PAGES.iter().filter(move |p| matches(p, &word)).map(|p| (p.0, p.1, p.2))
+}
+
+fn matches(page: &(Page, &str, Icon, &str), word: &str) -> bool {
+    page.1.to_ascii_lowercase().contains(word) || page.3.split(' ').any(|w| w.starts_with(word))
+}
+
 pub enum Action {
     Wallpaper(usize),
     LanguageChanged, // ป้ายภาษาบนแถบบนต้องวาดใหม่
@@ -208,7 +218,7 @@ impl Settings {
     // หน้าที่ตรงกับคำค้น (ว่าง = ทุกหน้า)
     fn found(&self) -> Vec<usize> {
         let word = self.search.trim().to_ascii_lowercase();
-        (0..PAGES.len()).filter(|&i| PAGES[i].1.to_ascii_lowercase().contains(&word) || PAGES[i].3.contains(word.as_str())).collect()
+        (0..PAGES.len()).filter(|&i| matches(&PAGES[i], &word)).collect()
     }
 
     fn back_button(&self) -> Rect {
@@ -639,12 +649,7 @@ impl Settings {
         c.blend_round(s, 8, crate::theme::BUTTON, 255);
         if self.search.is_empty() {
             let left = s.x + (s.w - text_width("Search") - 24) / 2;
-            // แว่นขยาย: วงแหวน + ด้าม
-            c.blend_round(Rect::new(left, s.y + 8, 12, 12), 6, DIM, 255);
-            c.blend_round(Rect::new(left + 2, s.y + 10, 8, 8), 4, crate::theme::BUTTON, 255);
-            for i in 0..5 {
-                c.fill_rect(Rect::new(left + 9 + i, s.y + 17 + i, 2, 2), DIM);
-            }
+            crate::desktop::draw_magnifier(c, left, s.y + 8, crate::theme::BUTTON);
             c.draw_text(left + 24, s.y + 7, "Search", DIM);
         } else {
             let n = c.draw_text(s.x + 14, s.y + 7, &crate::desktop::fit_text(&self.search, s.w - 30), TEXT);

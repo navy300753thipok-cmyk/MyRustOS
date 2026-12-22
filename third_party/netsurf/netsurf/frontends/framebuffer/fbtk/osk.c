@@ -167,7 +167,7 @@ fbtk_enable_oskb(fbtk_widget_t *fbtk)
 						 (kbdbase[kloop].w * ww) / maxx,
 						 (kbdbase[kloop].h *ww) / maxx,
 						 FB_FRAME_COLOUR,
-						 FB_COLOUR_BLACK,
+						 FB_TEXT_COLOUR,
 						 osk_click,
 						 &kbdbase[kloop]);
 		fbtk_set_text(widget, kbdbase[kloop].t);

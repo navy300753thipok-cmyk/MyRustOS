@@ -267,15 +267,15 @@ def convert_image(src, dst, name):
 
 
 FB_IMAGES = {
-    "left_arrow": "icons/back.png", "right_arrow": "icons/forward.png", "reload": "icons/reload.png",
-    "stop_image": "icons/stop.png", "history_image": "icons/history.png",
-    "left_arrow_g": "icons/back_g.png", "right_arrow_g": "icons/forward_g.png", "reload_g": "icons/reload_g.png",
-    "stop_image_g": "icons/stop_g.png", "history_image_g": "icons/history_g.png",
-    "scrolll": "icons/scrolll.png", "scrollr": "icons/scrollr.png", "scrollu": "icons/scrollu.png",
-    "scrolld": "icons/scrolld.png", "osk_image": "icons/osk.png",
+    # our own pictures for the dark theme (tools/make_art.py netsurf)
+    **{name: f"../../../../myos/icons/{file}.png" for name, file in {
+        "left_arrow": "back", "right_arrow": "forward", "reload": "reload", "stop_image": "stop", "history_image": "history",
+        "left_arrow_g": "back_g", "right_arrow_g": "forward_g", "reload_g": "reload_g", "stop_image_g": "stop_g",
+        "history_image_g": "history_g", "scrolll": "scrolll", "scrollr": "scrollr", "scrollu": "scrollu", "scrolld": "scrolld",
+        **{f"throbber{i}": f"throbber{i}" for i in range(9)}}.items()},
+    "osk_image": "icons/osk.png",
     "pointer_image": "pointers/default.png", "hand_image": "pointers/point.png", "caret_image": "pointers/caret.png",
     "menu_image": "pointers/menu.png", "progress_image": "pointers/progress.png", "move_image": "pointers/move.png",
-    **{f"throbber{i}": f"throbber/throbber{i}.png" for i in range(9)},
 }
 
 # files NetSurf reads at run time; main_myos.c writes them to $HOME/.netsurf/res
@@ -293,7 +293,8 @@ RESOURCES = {
 CHOICES = """cookie_file:/.netsurf/Cookies
 cookie_jar:/.netsurf/Cookies
 homepage_url:about:welcome
-fb_toolbar_layout:blfsrutc
+fb_toolbar_layout:bfrslut
+fb_toolbar_size:38
 fb_furniture_size:18
 fb_font_monochrome:1
 font_size:120

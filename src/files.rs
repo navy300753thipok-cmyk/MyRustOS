@@ -756,16 +756,7 @@ pub fn draw_folder(c: &mut Canvas, x: i32, y: i32, w: i32, home: bool) {
 }
 
 fn draw_small_file(c: &mut Canvas, x: i32, y: i32, name: &str) {
-    let icon = if crate::image::is_image_name(name) {
-        Icon::Viewer
-    } else if crate::music::is_music_name(name) {
-        Icon::Music
-    } else if name.ends_with(".html") || name.ends_with(".htm") {
-        Icon::Page
-    } else {
-        Icon::File
-    };
-    icon.draw(c, x - 1, y - 1, 18);
+    crate::desktop::file_icon(name).draw(c, x - 1, y - 1, 18);
 }
 
 pub fn draw_trash(c: &mut Canvas, x: i32, y: i32) {

@@ -836,6 +836,22 @@ impl RamFs {
     }
 
     // ของในโฟลเดอร์นี้ (ชั้นเดียว) โฟลเดอร์ก่อน แล้วเรียงตามชื่อ
+    // ไฟล์/โฟลเดอร์ใต้ dir ที่ชื่อมีคำนี้ (ไม่สนตัวใหญ่เล็ก ไม่เอาของที่ซ่อน) คืน (path, เป็นโฟลเดอร์ไหม) ไม่เกิน most
+    pub fn search(&self, dir: &str, word: &str, most: usize) -> Vec<(String, bool)> {
+        let word = word.to_lowercase();
+        let start = if dir.is_empty() { String::new() } else { alloc::format!("{}/", dir) };
+        let dirs = self.dirs.iter().map(|d| (d.path.as_str(), true));
+        let files = self.files.iter().map(|f| (f.name.as_str(), false));
+        dirs.chain(files)
+            .filter(|(path, _)| {
+                let Some(rest) = path.strip_prefix(start.as_str()) else { return false };
+                base_name(path).to_lowercase().contains(&word) && !rest.split('/').any(is_hidden) && self.check(parent(path), R | X).is_ok()
+            })
+            .take(most)
+            .map(|(path, is_dir)| (String::from(path), is_dir))
+            .collect()
+    }
+
     pub fn list_dir(&self, dir: &str) -> Vec<Entry> {
         let mut out: Vec<Entry> = Vec::new();
         match mounted(dir) {

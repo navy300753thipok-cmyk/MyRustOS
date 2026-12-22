@@ -1405,8 +1405,8 @@ create_toolbar(struct gui_window *gw,
 						   padding,
 						   xpos - xlhs,
 						   -padding,
-						   FB_COLOUR_WHITE,
-						   FB_COLOUR_BLACK,
+						   FB_FIELD_COLOUR,
+						   FB_TEXT_COLOUR,
 						   true,
 						   fb_url_enter,
 						   gw->bw);
@@ -1682,7 +1682,7 @@ create_normal_browser_window(struct gui_window *gw, int furniture_width)
 				      0,
 				      fbtk_get_height(gw->window) - furniture_width,
 				      statusbar_width, furniture_width,
-				      FB_FRAME_COLOUR, FB_COLOUR_BLACK,
+				      FB_FRAME_COLOUR, FB_TEXT_COLOUR,
 				      false);
 	fbtk_set_handler(gw->status, FBTK_CBT_POINTERENTER, set_ptr_default_move, NULL);
 
@@ -1708,7 +1708,7 @@ create_normal_browser_window(struct gui_window *gw, int furniture_width)
 						 fbtk_get_height(gw->window) - furniture_width,
 						 furniture_width,
 						 furniture_width,
-						 FB_FRAME_COLOUR, FB_COLOUR_BLACK,
+						 FB_FRAME_COLOUR, FB_TEXT_COLOUR,
 						 fb_osk_click,
 						 NULL);
 		widget = fbtk_create_button(gw->window,

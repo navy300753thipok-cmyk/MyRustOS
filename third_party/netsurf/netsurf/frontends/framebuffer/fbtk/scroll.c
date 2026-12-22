@@ -63,8 +63,7 @@ vscroll_redraw(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 	rect.x1 = bbox.x1 - 3;
 	rect.y1 = bbox.y1 - 2;
 
-	nsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->fg);
-	nsfb_plot_rectangle(root->u.root.fb, &rect, 1, 0xFF999999, false, false);
+	nsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->bg);
 
 	/* scroll bar */
 	if ((widget->u.scroll.maximum - widget->u.scroll.minimum) > 0) {
@@ -82,7 +81,7 @@ vscroll_redraw(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 	rect.x1 = bbox.x0 + widget->width - 5;
 	rect.y1 = bbox.y0 + vscroll + vpos;
 
-	nsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->bg);
+	nsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->fg);
 
 	nsfb_update(root->u.root.fb, &bbox);
 
@@ -255,7 +254,7 @@ fbtk_create_vscroll(fbtk_widget_t *parent,
 						  y,
 						  width,
 						  scrollu.height,
-						  fg,
+						  bg,
 						  &scrollu,
 						  vscrollu_click,
 						  neww);
@@ -265,7 +264,7 @@ fbtk_create_vscroll(fbtk_widget_t *parent,
 						  y + height - scrolld.height,
 						  width,
 						  scrolld.height,
-						  fg,
+						  bg,
 						  &scrolld,
 						  vscrolld_click,
 						  neww);
@@ -319,10 +318,9 @@ hscroll_redraw(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 	rect.y0 = bbox.y0 + 2;
 	rect.x1 = bbox.x1 - 2;
 	rect.y1 = bbox.y1 - 3;
-	nsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->fg);
+	nsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->bg);
 
 	/* scroll well outline */
-	nsfb_plot_rectangle(root->u.root.fb, &rect, 1, 0xFF999999, false, false);
 
 	if ((widget->u.scroll.maximum - widget->u.scroll.minimum) > 0) {
 		hscroll = ((widget->width - 4) * widget->u.scroll.thumb) /
@@ -341,7 +339,7 @@ hscroll_redraw(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 	rect.x1 = bbox.x0 + hscroll + hpos;
 	rect.y1 = bbox.y0 + widget->height - 5;
 
-	nsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->bg);
+	nsfb_plot_rectangle_fill(root->u.root.fb, &rect, widget->fg);
 
 	nsfb_update(root->u.root.fb, &bbox);
 
@@ -492,7 +490,7 @@ fbtk_create_hscroll(fbtk_widget_t *parent,
 						  y,
 						  scrolll.width,
 						  height,
-						  fg,
+						  bg,
 						  &scrolll,
 						  hscrolll_click,
 						  neww);
@@ -502,7 +500,7 @@ fbtk_create_hscroll(fbtk_widget_t *parent,
 						  y,
 						  scrollr.width,
 						  height,
-						  fg,
+						  bg,
 						  &scrollr,
 						  hscrollr_click,
 						  neww);

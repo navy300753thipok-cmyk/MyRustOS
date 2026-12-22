@@ -21,8 +21,11 @@
 
 #include "netsurf/types.h"
 
-#define FB_SCROLL_COLOUR 0xFFAAAAAA
-#define FB_FRAME_COLOUR 0xFFDDDDDD
+/* myos: the dark theme of the OS (src/theme.rs); colours are 0xAABBGGRR */
+#define FB_SCROLL_COLOUR 0xFF706664
+#define FB_FRAME_COLOUR 0xFF312D2D
+#define FB_FIELD_COLOUR 0xFF1D1A1A
+#define FB_TEXT_COLOUR 0xFFEEE8E8
 #define FB_COLOUR_BLACK 0xFF000000
 #define FB_COLOUR_WHITE 0xFFFFFFFF
 

@@ -80,7 +80,9 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
   - `src/art.rs` = ไอคอนภาพ (`Icon::X.look()` → (Rgb, char ช่วง 0xE800) ส่งผ่าน `draw_icon` ได้) + พื้นหลัง "lake" (ถอดในงาน "wallpaper", RAM เหลือ < 72 MB = ไล่สีแทน) | ภาพวาดเองทั้งหมด: แก้ `tools/art/icons.html`, `lake.html` แล้วรัน `python tools/make_art.py [icons] [lake]` (ใช้ Edge) เพิ่มไอคอนต้องแก้ enum + COUNT ให้ตรงลำดับ
   - มุมโค้ง: `Canvas::blend_round`, หน้าต่างใช้ `grab_corners`/`round_corners` (เก็บภาพใต้มุมก่อนวาดแล้วผสมกลับ) เฉพาะ Placement::Normal; เงาต้องไม่เกิน `Window::area`
   - Settings: `Page::Home` = ตารางการ์ด + ค้นหา, Esc/ปุ่ม < = กลับ, `hover()` รับตำแหน่งเมาส์
-  - ฟอนต์ยังเป็นพิกเซล 8x16 (ผู้ใช้ชอบ) | ยังไม่เข้าธีม: แถบปุ่ม NetSurf, แอป Calendar (ต้องออกรุ่นใหม่ใน App Store)
+  - ฟอนต์ยังเป็นพิกเซล 8x16 (ผู้ใช้ชอบ) | ยังไม่เข้าธีม: แอป Calendar (ต้องออกรุ่นใหม่ใน App Store)
+  - NetSurf: สีอยู่ใน `fbtk.h` (0xAABBGGRR), ไอคอนแถบปุ่มวาดจาก `tools/art/netsurf.html` → `third_party/netsurf/myos/icons/` ด้วย `make_art.py netsurf`, ช่องที่อยู่ที่ y ~212 (หน้าต่างแรก 1920x1080)
+  - ค้นหาในเมนูแอป (desktop.rs `search_start` ตอนพิมพ์, `Found`/`FoundAction`, `start_key`): ขณะเมนูเปิด แป้นทุกตัวไปที่ช่องค้นหา | ไฟล์มาจาก `RamFs::search` (เฉพาะในบ้าน ไม่รวมของซ่อนและ /mnt)
   - สคริปต์ทดสอบที่ 1920x1080: ไอคอนแอปที่ y 1048, x = 778 + 52 ต่อแอป (Files Terminal Web NetSurf Editor Store Tasks Settings)
 - `src/font_thai.rs` — ฟอนต์ไทย 8x16 U+0E00-0E7F สร้างด้วย `tools/thai_font.py` จาก unicode.pf2 (GNU Unifont, GPL+font exception/OFL) ใน `C:\myos\my-rust-os.iso` ห้ามแก้มือ
 - `src/font.rs` — ฟอนต์ 8x16 CP437 256 ตัว สร้างจาก vgabios-stdvga.bin ของ QEMU (ฟอนต์ของ SeaBIOS ซึ่งระบุว่า public domain)
@@ -238,6 +240,7 @@ QEMU: `sendkey alt-tab 4000` แล้ว screendump ระหว่างกด
   - ทดสอบ server ใน drive.py: `raw hostfwd_add n0 tcp:127.0.0.1:PORT-:8080` แล้วใช้ curl
 - ✅ ปรับ NetSurf (2026-12-22): ทดสอบบน QEMU: หน้าแรก, th.wikipedia (1.0-1.1 วินาที) อ่านไทยถูก, พิมพ์/ลบไทยในช่องที่อยู่และในฟอร์ม, ค้นคำไทย, ดับเบิลคลิก .html, ไฟล์บน USB ชื่อมีช่องว่าง, UTF-8 ที่ไม่บอก charset, windows-874/TIS-620, ปิดแล้วหน่วยความจำคืน, os-uefi.img | ยังไม่ได้: ตัดคำด้วยพจนานุกรม, คัดลอก/วางระหว่าง NetSurf กับแอปอื่น, IPv6
 - ✅ หน้าตาแบบ Deepin (2026-12-22): ทดสอบบน QEMU: ทุกหน้าของ Settings, Files, Editor, Task Manager, App Store, NetSurf, เมนูคลิกขวา, เมนูเสียง, แจ้งเตือน, ลากไฟล์ลงถัง, snap/ขยาย, 1024x768, RAM 128 MB, os-uefi.img, `gfxbench` 1920x1080 4 คอร์: วาดทั้งจอ 1.1 ms ภาพตรงทุกจุดทุกแบบ | ยังไม่ได้ลองเครื่องจริง
+- ✅ NetSurf ธีมมืด + ค้นหาในเมนูแอป (2026-12-22): ทดสอบบน QEMU: เปิดแอป/หน้า Settings/ไฟล์/โฟลเดอร์ด้วย Enter และเมาส์, ลบคำ, ลูกศร, Esc, ค้นเว็บด้วยคำไทย, Shut down จากเมนู, 1024x768, os-uefi.img, Wikipedia, `linuxtest` `threads` `gfxbench` ผ่าน | ยังไม่ได้ลองเครื่องจริง
 - รายการงานที่ผู้ใช้สั่งไว้ตามลำดับ: `docs/todo.md` (อัปเดตทุกครั้งที่เสร็จ/เพิ่ม)
 - ⏭ แผนต่อจากนี้ (ผู้ใช้ขอ "support ทุกอย่าง แทน Windows"): QuickJS (MIT, ต้องการ libc เพิ่มนิดหน่อย) → syscall เครือข่าย (socket) + หน้าต่าง/framebuffer ให้โปรแกรม user → NetSurf (GPL ต้องตรวจก่อน) ให้ Browser เดิมเก่งขึ้นโดยไม่ต้องมีเครื่องช่วย, MicroPython, TinyCC (คอมไพล์ C บน OS เอง)
 - ⏭ ถัดไป (ทางเลือก): ลองเครื่องจริงด้วย os-uefi.img แล้วแก้ตามผล (RTL8168, xHCI, เสียง), NVMe, ฟอร์มในเว็บ, CSS ขนาด/กล่อง, syscall เพิ่ม (เปิดหน้าต่างจาก user program, fork/exec), เสียงผ่านการ์ดเสียง (HDA)

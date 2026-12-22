@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8">
+<!-- Toolbar pictures of NetSurf for the dark theme, drawn for this project (24 x 24 grid).
+     tools/make_art.py netsurf -> third_party/netsurf/myos/icons/*.png -->
+<pre id="out"></pre>
+<script>
+(async () => {
+  const on = '#e6e8f0', off = '#5e606a', line = (d, c, w = 2) => `<path d="${d}" fill="none" stroke="${c}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`;
+  const shapes = {
+    back: c => line('M14.500 6.500L9 12l5.500 5.500', c), forward: c => line('M9.500 6.500L15 12l-5.500 5.500', c),
+    history: c => line('M12 7.500V12l3 2', c, 1.8) + `<circle cx="12" cy="12" r="7" fill="none" stroke="${c}" stroke-width="1.800"/>`,
+    reload: c => line('M18 12a6 6 0 1 1-1.900-4.400M18.200 5v3.600h-3.600', c, 1.9), stop: c => line('M7.500 7.500l9 9M16.500 7.500l-9 9', c),
+  };
+  const jobs = [];
+  for (const [name, shape] of Object.entries(shapes)) jobs.push([name, 34, shape(on)], [name + '_g', 34, shape(off)]);
+  const arrows = {u: 'M8 14l4-4 4 4', d: 'M8 10l4 4 4-4', l: 'M14 8l-4 4 4 4', r: 'M10 8l4 4-4 4'};
+  for (const [k, d] of Object.entries(arrows)) jobs.push(['scroll' + k, 18, line(d, '#9a9ca8', 2.6)]);
+  jobs.push(['throbber0', 34, '']);
+  for (let i = 1; i <= 8; i++) { // eight dots, the bright one walks around
+    let s = '';
+    for (let k = 0; k < 8; k++) { const a = k * Math.PI / 4, age = (i - k + 8) % 8;
+      s += `<circle cx="${12 + 6.5 * Math.sin(a)}" cy="${12 - 6.5 * Math.cos(a)}" r="1.700" fill="#5cb0ff" opacity="${Math.max(.15, 1 - age * .14)}"/>`; }
+    jobs.push(['throbber' + i, 34, s]);
+  }
+  let out = '';
+  for (const [name, size, body] of jobs) {
+    const image = new Image(), k = 8;
+    image.src = 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="${size * k}" height="${size * k}">${body}</svg>`);
+    await image.decode();
+    const big = document.createElement('canvas'); big.width = big.height = size * k;
+    const g = big.getContext('2d'); g.drawImage(image, 0, 0);
+    const d = g.getImageData(0, 0, size * k, size * k).data; let s = '';
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+      let c = [0, 0, 0], a = 0;
+      for (let j = 0; j < k; j++) for (let i = 0; i < k; i++) { const p = ((y * k + j) * size * k + x * k + i) * 4; a += d[p + 3]; for (let m = 0; m < 3; m++) c[m] += d[p + m] * d[p + 3]; }
+      for (let m = 0; m < 3; m++) s += String.fromCharCode(a ? Math.round(c[m] / a) : 0);
+      s += String.fromCharCode(Math.round(a / k / k));
+    }
+    out += `PNG ${name} ${size} ${btoa(s)}\n`;
+  }
+  document.getElementById('out').textContent = out + 'END\n';
+})();
+</script>

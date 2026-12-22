@@ -44,6 +44,7 @@ The kernel is a separate program; it only runs netsurf.elf, like Linux runs a GP
 - `thai_myos.c`, `thai_myos.h` — Thai text: marks take no width, and where a line of Thai may end (rules, no dictionary).
 - `address_myos.c` — address bar: words become a web search (FrogFind), Thai addresses are shown in Thai.
 - `welcome.html` — our home page (replaces `res/welcome.html`).
+- `icons/` — toolbar pictures for the dark theme (drawn by `tools/art/netsurf.html`).
 - `host/` — getopt/unistd shims to build `convert_font` and nsgenbind on Windows; `nsgenbind_lexers.c` + `*-lexer.h` = hand-written scanners that replace flex.
 - `tools/minibison.py` — our small LALR(1) parser generator, replaces bison for nsgenbind's two grammars.
 
@@ -64,6 +65,8 @@ Thai (2026-12-22), all marked `myos` in the source:
 - `netsurf/frontends/framebuffer/gui.c` — window title = page title, `address_myos.c` hooks.
 - `libhubbub/src/charset/detect.c` — a page that names no charset but is valid UTF-8 is read as UTF-8 (was Windows-1252).
 - `libparserutils/src/charset/codecs/codec_ext8.c`, `build/Aliases` — Windows-874 / TIS-620.
+
+Dark theme (2026-12-22): `fbtk.h` (colours), `gui.c`, `fbtk/scroll.c`, `fbtk/text.c`, `fbtk/osk.c` in `netsurf/frontends/framebuffer/`.
 
 JavaScript (2026-12-22), all marked `myos` in the source:
 

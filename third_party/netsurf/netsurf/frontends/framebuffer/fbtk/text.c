@@ -130,7 +130,7 @@ fb_redraw_text(fbtk_widget_t *widget, fbtk_callback_info *cbi )
 		rect.x1--;
 		rect.y1--;
 		nsfb_plot_rectangle(root->u.root.fb, &rect, 1,
-				0x00000000, false, false);
+				0xFF56504E, false, false); /* myos */
 	}
 
 	if (widget->u.text.text != NULL) {
@@ -150,7 +150,7 @@ fb_redraw_text(fbtk_widget_t *widget, fbtk_callback_info *cbi )
 		if (widget->u.text.selected && widget->u.text.len > 0) {
 			/* My Rust OS: show the selection like the other apps */
 			nsfb_bbox_t sel = { x, bbox.y0 + padding, x + widget->u.text.width, bbox.y1 - padding };
-			nsfb_plot_rectangle_fill(root->u.root.fb, &sel, 0xFFFFD8B0);
+			nsfb_plot_rectangle_fill(root->u.root.fb, &sel, 0xFF8A5028);
 		}
 
 		/* Call the fb text plotting, baseline is 3/4 down the font */
@@ -174,7 +174,7 @@ fb_redraw_text(fbtk_widget_t *widget, fbtk_callback_info *cbi )
 
 		pen.stroke_type = NFSB_PLOT_OPTYPE_SOLID;
 		pen.stroke_width = 1;
-		pen.stroke_colour = 0xFF0000FF;
+		pen.stroke_colour = 0xFFFFB478;
 
 		nsfb_plot_line(nsfb, &line, &pen);
 	}

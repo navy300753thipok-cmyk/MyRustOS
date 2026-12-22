@@ -312,10 +312,30 @@ enum Target {
     Trash,         // ถังขยะท้าย Dock (แบบ Mac)
 }
 
+// ผลค้นหาในเมนูแอป (คำนวณตอนพิมพ์ ไม่ใช่ตอนวาด)
+struct Found {
+    icon: (Rgb, char),
+    label: String,
+    detail: String,
+    action: FoundAction,
+}
+
+#[derive(Clone)]
+enum FoundAction {
+    Menu(MenuAction),
+    Page(Page),
+    File(String, bool), // path, เป็นโฟลเดอร์ไหม
+    Web(String),
+}
+
+const MAX_FOUND: usize = 9;
+const FOUND_H: i32 = 38;
+
 // สิ่งที่คลิกได้ในเมนู Start
 #[derive(Clone, Copy, PartialEq)]
 enum StartTarget {
     App(usize),
+    Found(usize), // ผลค้นหาแถวที่เท่าไร
     LogOut,
     Restart,
     ShutDown,
@@ -463,6 +483,9 @@ pub struct Desktop {
     drag: Option<Drag>,
     snap: Option<Placement>, // ระหว่างลาก: ปล่อยตอนนี้จะ snap แบบไหน (วาดกรอบตัวอย่าง)
     start_open: bool,
+    start_search: String,
+    start_found: Vec<Found>,
+    start_pick: usize, // แถวที่ Enter จะเปิด
     clock: Option<DateTime>,
     dirty: Rect,
     opened: i32, // นับหน้าต่างที่เคยเปิด ใช้วางหน้าต่างใหม่แบบเหลื่อมกัน
@@ -513,6 +536,9 @@ impl Desktop {
             drag: None,
             snap: None,
             start_open: false,
+            start_search: String::new(),
+            start_found: Vec::new(),
+            start_pick: 0,
             clock: None,
             dirty: NO_RECT,
             opened: 0,
@@ -1535,6 +1561,7 @@ impl Desktop {
                         self.activate(*action);
                     }
                 }
+                Some(StartTarget::Found(i)) => self.open_found(i),
                 Some(StartTarget::LogOut) => {
                     self.log_out();
                     return;
@@ -1709,6 +1736,7 @@ impl Desktop {
         match target {
             Target::Start => {
                 self.start_open = true;
+                self.search_start(String::new());
                 self.mark(shadowed(self.start_rect()));
                 self.mark(self.taskbar());
             }
@@ -1998,6 +2026,7 @@ impl Desktop {
             }
             Key::Super => {
                 self.start_open = !self.start_open;
+                self.search_start(String::new());
                 self.net_menu_open = false;
                 self.mark_all();
                 return;
@@ -2045,6 +2074,10 @@ impl Desktop {
             _ => {}
         }
 
+        if self.start_open {
+            self.start_key(key);
+            return;
+        }
         if self.desktop_focus {
             // desktop รับแป้นเอง: Enter = เปิดไอคอนที่เลือก, Delete = ลบไฟล์
             if let Some(i) = self.selected_icon {
@@ -2651,7 +2684,7 @@ impl Desktop {
     // ---------- เมนู Start ----------
 
     fn start_rect(&self) -> Rect {
-        let (w, h) = (552, 430);
+        let (w, h) = (552, 480);
         Rect::new(10, self.height - PANEL_H - 10 - h, w, h) // กางขึ้นจากปุ่มซ้ายล่าง
     }
 
@@ -2664,10 +2697,16 @@ impl Desktop {
     fn start_targets(&self) -> Vec<(Rect, StartTarget)> {
         let m = self.start_rect();
         let mut out = Vec::new();
-        // ตาราง 6 คอลัมน์ ช่องละ 84x84
-        for i in 0..self.start_items().len() {
-            let (col, row) = ((i % 6) as i32, (i / 6) as i32);
-            out.push((Rect::new(m.x + 24 + col * 84, m.y + 60 + row * 88, 80, 84), StartTarget::App(i)));
+        if self.start_search.is_empty() {
+            // ตาราง 6 คอลัมน์ ช่องละ 84x84
+            for i in 0..self.start_items().len() {
+                let (col, row) = ((i % 6) as i32, (i / 6) as i32);
+                out.push((Rect::new(m.x + 24 + col * 84, m.y + 70 + row * 88, 80, 84), StartTarget::App(i)));
+            }
+        } else {
+            for i in 0..self.start_found.len() {
+                out.push((Rect::new(m.x + 16, m.y + 66 + i as i32 * (FOUND_H + 2), m.w - 32, FOUND_H), StartTarget::Found(i)));
+            }
         }
         let y = m.bottom() - 48;
         out.push((Rect::new(m.right() - 24 - 116, y + 8, 116, 32), StartTarget::ShutDown));
@@ -2676,19 +2715,102 @@ impl Desktop {
         out
     }
 
+    // คำค้นเปลี่ยน: แอป → หน้า Settings → ไฟล์ในบ้าน → ค้นเว็บ
+    fn search_start(&mut self, word: String) {
+        let mut found: Vec<Found> = Vec::new();
+        let low = word.trim().to_lowercase();
+        if !low.is_empty() {
+            let mut kinds: Vec<(String, AppKind)> = self.start_items().into_iter().filter_map(|(_, a)| match a {
+                MenuAction::Open(kind) => Some((String::from(kind.name()), kind)),
+                MenuAction::NextWallpaper => None,
+            }).collect();
+            kinds.push((String::from(AppKind::Web.name()), AppKind::Web));
+            // ชื่อที่ขึ้นต้นด้วยคำนี้มาก่อนชื่อที่แค่มีคำนี้อยู่ข้างใน
+            kinds.retain(|(name, _)| name.to_lowercase().contains(&low));
+            kinds.sort_by_key(|(name, _)| !name.to_lowercase().starts_with(&low));
+            found.extend(kinds.into_iter().take(4).map(|(label, kind)| Found { icon: kind.icon(), label, detail: String::from("App"), action: FoundAction::Menu(MenuAction::Open(kind)) }));
+            found.extend(settings::search(&low).take(2).map(|(page, name, icon)| Found { icon: icon.look(), label: String::from(name), detail: String::from("Settings"), action: FoundAction::Page(page) }));
+            let room = MAX_FOUND - 1 - found.len();
+            let mut files = FS.lock().search(&self.home, &low, 200);
+            files.sort_by_key(|(path, _)| !crate::fs::base_name(path).to_lowercase().starts_with(&low));
+            for (path, is_dir) in files.into_iter().take(room) {
+                let icon = if is_dir { Icon::Folder } else { file_icon(&path) };
+                let place = self.place_name(crate::fs::parent(&path));
+                found.push(Found { icon: icon.look(), label: String::from(crate::fs::base_name(&path)), detail: place, action: FoundAction::File(path, is_dir) });
+            }
+            let text = String::from(word.trim());
+            found.push(Found { icon: Icon::NetSurf.look(), label: alloc::format!("Search the web for \"{}\"", text), detail: String::from("NetSurf"), action: FoundAction::Web(text) });
+        }
+        self.start_found = found;
+        self.start_search = word;
+        self.start_pick = 0;
+        self.mark(shadowed(self.start_rect()));
+        self.hot = None; // แถวใต้เมาส์เปลี่ยนไปแล้ว
+    }
+
+    fn open_found(&mut self, i: usize) {
+        let Some(action) = self.start_found.get(i).map(|f| f.action.clone()) else { return };
+        self.start_open = false;
+        match action {
+            FoundAction::Menu(a) => self.activate(a),
+            FoundAction::Page(p) => self.open_settings(p),
+            FoundAction::File(path, true) => self.open_files(&path),
+            FoundAction::File(path, false) => self.open_path(&path),
+            FoundAction::Web(words) => self.open_browser(Some(words)),
+        }
+        self.mark_all();
+    }
+
+    // แป้นขณะเมนูแอปเปิดอยู่ ไปที่ช่องค้นหาทั้งหมด
+    fn start_key(&mut self, key: Key) {
+        let last = self.start_found.len().saturating_sub(1);
+        match key {
+            Key::Char('\n') => return self.open_found(self.start_pick),
+            Key::Down | Key::Char('\t') => self.start_pick = if self.start_pick >= last { 0 } else { self.start_pick + 1 },
+            Key::Up => self.start_pick = if self.start_pick == 0 { last } else { self.start_pick - 1 },
+            Key::Char('\u{8}') => {
+                let mut word = self.start_search.clone();
+                word.pop();
+                self.search_start(word);
+            }
+            Key::Char(ch) if !ch.is_control() && self.start_search.len() < 90 => {
+                let mut word = self.start_search.clone();
+                word.push(ch);
+                self.search_start(word);
+            }
+            _ => return,
+        }
+        self.mark(self.start_rect());
+    }
+
     fn draw_start(&self, c: &mut Canvas) {
         let m = self.start_rect();
         draw_panel(c, m);
-        c.draw_text(m.x + 32, m.y + 24, "Pinned", TASKBAR_TEXT);
+        let s = Rect::new(m.x + 24, m.y + 18, m.w - 48, 34);
+        c.blend_round(s, 8, crate::theme::FIELD, 255);
+        draw_magnifier(c, s.x + 12, s.y + 10, crate::theme::FIELD);
+        let n = if self.start_search.is_empty() {
+            c.draw_text(s.x + 38, s.y + 9, "Search apps, files and the web", TASKBAR_DIM);
+            0
+        } else {
+            c.draw_text(s.x + 36, s.y + 9, &fit_text(&self.start_search, s.w - 60), TASKBAR_TEXT)
+        };
+        c.fill_rect(Rect::new(s.x + 36 + n, s.y + 8, 1, 18), TASKBAR_TEXT);
         let items = self.start_items();
-        let count = alloc::format!("{} apps", items.len());
-        c.draw_text(m.right() - 32 - text_width(&count), m.y + 24, &count, TASKBAR_DIM);
         for (r, target) in self.start_targets() {
             let hover = self.hot == Some(r);
-            if hover {
-                c.blend_rect(r, HOVER_DARK, 24);
+            let picked = target == StartTarget::Found(self.start_pick);
+            if hover || picked {
+                c.blend_round(r, 8, HOVER_DARK, if picked { 38 } else { 24 });
             }
             match target {
+                StartTarget::Found(i) => {
+                    let f = &self.start_found[i];
+                    draw_icon(c, r.x + 8, r.y + 5, 28, f.icon);
+                    let side = text_width(&f.detail);
+                    c.draw_text(r.x + 48, r.y + 11, &fit_text(&f.label, r.w - 48 - side - 30), TASKBAR_TEXT);
+                    c.draw_text(r.right() - 12 - side, r.y + 11, &f.detail, TASKBAR_DIM);
+                }
                 StartTarget::App(i) => {
                     let (label, action) = items[i];
                     draw_icon(c, r.x + (r.w - 44) / 2, r.y + 8, 44, action_icon(action));
@@ -3641,7 +3763,12 @@ fn draw_desktop_icon(c: &mut Canvas, r: Rect, icon: &DesktopIcon, selected: bool
 }
 
 fn draw_file_icon(c: &mut Canvas, x: i32, y: i32, name: &str) {
-    let look = if crate::image::is_image_name(name) {
+    file_icon(name).draw(c, x, y, 44);
+}
+
+// ไอคอนตามชนิดไฟล์ (ดูจากนามสกุล)
+pub(crate) fn file_icon(name: &str) -> Icon {
+    if crate::image::is_image_name(name) {
         Icon::Viewer
     } else if crate::music::is_music_name(name) {
         Icon::Music
@@ -3649,8 +3776,17 @@ fn draw_file_icon(c: &mut Canvas, x: i32, y: i32, name: &str) {
         Icon::Page
     } else {
         Icon::File
-    };
-    look.draw(c, x, y, 44);
+    }
+}
+
+// แว่นขยาย 14x14: วงแหวน + ด้าม (hole = สีพื้นข้างใต้)
+pub(crate) fn draw_magnifier(c: &mut Canvas, x: i32, y: i32, hole: Rgb) {
+    let color = crate::theme::DIM;
+    c.blend_round(Rect::new(x, y, 12, 12), 6, color, 255);
+    c.blend_round(Rect::new(x + 2, y + 2, 8, 8), 4, hole, 255);
+    for i in 0..5 {
+        c.fill_rect(Rect::new(x + 9 + i, y + 9 + i, 2, 2), color);
+    }
 }
 
 // ตัดชื่อเป็นหลายบรรทัด กว้างไม่เกิน max_px บรรทัดสุดท้ายยาวเกินเติม ...
