@@ -427,6 +427,36 @@ pub fn prepare() {
         let _ = write_text("etc/group", "root:x:0:\nsudo:x:27:\n", 0o644);
         let _ = write_text("etc/shadow", "root:!:::::::\n", 0o600); // ล็อก root ไว้ ใช้ผ่าน sudo (แบบ Ubuntu)
     }
+    load_quotas();
+}
+
+// ---------- โควตา ----------
+// /etc/quota บรรทัดละ "ชื่อ:ไบต์:จำนวนไฟล์" (0 = ไม่จำกัด) fs.rs เป็นคนนับและห้าม
+
+fn load_quotas() {
+    let text = read_text("etc/quota");
+    for line in text.lines() {
+        let mut f = line.split(':');
+        if let (Some(user), Some(Ok(bytes)), Some(Ok(files))) = (f.next().and_then(find), f.next().map(str::parse), f.next().map(str::parse)) {
+            FS.lock().set_limit(user.uid, crate::fs::Usage { bytes, files });
+        }
+    }
+}
+
+pub fn set_quota(name: &str, bytes: u64, files: u64) -> Result<(), String> {
+    if !crate::tasks::cred().is_root() {
+        return Err(String::from("only root can do that (use sudo)"));
+    }
+    let _edit = EDIT.lock();
+    let user = find(name).ok_or_else(|| format!("no user {}", name))?;
+    let prefix = format!("{}:", name);
+    let mut text: String = read_text("etc/quota").lines().filter(|l| !l.starts_with(&prefix)).map(|l| format!("{}\n", l)).collect();
+    if bytes > 0 || files > 0 {
+        text.push_str(&format!("{}:{}:{}\n", name, bytes, files));
+    }
+    write_text("etc/quota", &text, 0o644).map_err(fs_text)?;
+    FS.lock().set_limit(user.uid, crate::fs::Usage { bytes, files });
+    Ok(())
 }
 
 // ยังไม่มีบัญชีคนจริงเลยไหม (บูตครั้งแรก หรือดิสก์จากรุ่นที่ยังไม่มีผู้ใช้) = ต้องสร้างบัญชีแรก

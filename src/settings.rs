@@ -95,9 +95,18 @@ pub enum Action {
 
 type Answer = Arc<SpinLock<Option<Result<String, String>>>>;
 
-// ฟอร์มในหน้า Accounts
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    MyPassword,
+    AddAccount,
+    Encrypt,      // เข้ารหัสทั้งดิสก์
+    DiskPassword, // เปลี่ยนรหัสของดิสก์
+    Decrypt,
+}
+
+// ฟอร์มในหน้า Accounts และ Storage
 struct Form {
-    add: bool,                        // true = เพิ่มบัญชี, false = เปลี่ยนรหัสตัวเอง
+    kind: Kind,
     fields: Vec<(&'static str, bool, String)>, // (ป้าย, เป็นรหัสผ่านไหม, ที่พิมพ์)
     admin: bool,                      // ให้บัญชีใหม่ใช้ sudo ได้
     focus: usize,
@@ -108,7 +117,9 @@ pub struct Settings {
     network: NetSettings,
     user: Option<User>,
     is_admin: bool,
-    users: Vec<(User, bool)>, // (บัญชี, เป็นผู้ดูแลไหม)
+    users: Vec<(User, bool, String)>, // (บัญชี, เป็นผู้ดูแลไหม, ใช้ดิสก์ไปเท่าไร)
+    recovery: Option<String>, // รหัสสำรองของดิสก์ที่เพิ่งเข้ารหัส: แสดงจนกว่าผู้ใช้บอกว่าจดแล้ว
+    disk: Option<(crate::storage::Encrypted, u64, u64)>, // ที่วาดอยู่ตอนนี้ (สถานะ, เพิ่มได้อีก, นับการบันทึก)
     form: Option<Form>,
     waiting: Option<Answer>,
     message: Option<(bool, String)>, // (สำเร็จไหม, ข้อความ)
@@ -132,6 +143,8 @@ impl Settings {
             user: users::by_uid(tasks::cred().uid),
             is_admin: false,
             users: Vec::new(),
+            recovery: None,
+            disk: None,
             form: None,
             waiting: None,
             message: None,
@@ -152,7 +165,15 @@ impl Settings {
 
     fn read_users(&mut self) {
         self.is_admin = self.user.as_ref().map_or(false, users::is_admin);
-        self.users = users::all().into_iter().filter(|u| u.uid >= 1000).map(|u| { let admin = users::is_admin(&u); (u, admin) }).collect();
+        self.users = users::all().into_iter().filter(|u| u.uid >= 1000).map(|u| {
+            let admin = users::is_admin(&u);
+            let (used, limit) = crate::fs::FS.lock().usage_of(u.uid);
+            let mut text = format!("{} in {} files", size(used.bytes as usize), used.files);
+            if limit.bytes > 0 {
+                text.push_str(&format!(", limit {}", size(limit.bytes as usize)));
+            }
+            (u, admin, text)
+        }).collect();
     }
 
     pub fn show(&mut self, page: Page) {
@@ -186,9 +207,18 @@ impl Settings {
             network |= info != self.bluetooth;
             self.bluetooth = info;
         }
+        if self.page == Page::Storage && now % 20 < 2 {
+            let disk = crate::storage::info().map(|d| (d.encrypted, crate::storage::spare(), d.generation));
+            network |= disk != self.disk;
+            self.disk = disk;
+        }
         let Some(result) = self.waiting.as_ref().and_then(|a| a.lock().take()) else { return network };
         self.waiting = None;
         match result {
+            Ok(text) if self.form.as_ref().is_some_and(|f| f.kind == Kind::Encrypt) => {
+                self.form = None;
+                self.recovery = Some(text);
+            }
             Ok(text) => {
                 self.form = None;
                 self.message = Some((true, text));
@@ -484,6 +514,7 @@ impl Settings {
                 }
             }
             Page::Accounts if self.waiting.is_none() => self.click_accounts(x, y),
+            Page::Storage if self.waiting.is_none() => self.click_storage(x, y),
             _ => {}
         }
         None
@@ -497,7 +528,7 @@ impl Settings {
                 if users::has_password(&name) {
                     fields.insert(0, ("Current password", true, String::new()));
                 }
-                self.form = Some(Form { add: false, fields, admin: false, focus: 0 });
+                self.form = Some(Form { kind: Kind::MyPassword, fields, admin: false, focus: 0 });
                 self.message = None;
             } else if self.is_admin && self.account_button(1).contains(x, y) {
                 let fields = alloc::vec![
@@ -506,11 +537,93 @@ impl Settings {
                     ("Their password again", true, String::new()),
                     ("Your own password", true, String::new()),
                 ];
-                self.form = Some(Form { add: true, fields, admin: false, focus: 0 });
+                self.form = Some(Form { kind: Kind::AddAccount, fields, admin: false, focus: 0 });
                 self.message = None;
             }
             return;
         }
+        self.click_form(x, y);
+    }
+
+    // ปุ่มหน้า Storage ที่แสดงตอนนี้
+    fn disk_buttons(&self) -> Vec<(DiskButton, String)> {
+        use crate::storage::Encrypted;
+        let mut out = Vec::new();
+        let Some((state, spare, _)) = self.disk.filter(|_| self.is_admin) else { return out };
+        if spare > 0 {
+            out.push((DiskButton::Grow, format!("Use {} more", size(spare as usize))));
+        }
+        match state {
+            Encrypted::No => out.push((DiskButton::Open(Kind::Encrypt), String::from("Encrypt this disk"))),
+            Encrypted::Yes => {
+                out.push((DiskButton::Open(Kind::DiskPassword), String::from("Change password")));
+                out.push((DiskButton::Open(Kind::Decrypt), String::from("Turn off")));
+            }
+            Encrypted::Working { .. } => {}
+        }
+        out
+    }
+
+    fn disk_button(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.x + i as i32 * 170, b.y + 142, 158, 30)
+    }
+
+    fn click_storage(&mut self, x: i32, y: i32) {
+        if self.recovery.is_some() {
+            if self.disk_button(0).contains(x, y - 60) {
+                self.recovery = None;
+            }
+            return;
+        }
+        if self.form.is_some() {
+            self.click_form(x, y);
+            return;
+        }
+        let pressed = self.disk_buttons().into_iter().enumerate().find(|(i, _)| self.disk_button(*i).contains(x, y));
+        match pressed.map(|(_, (b, _))| b) {
+            Some(DiskButton::Grow) => {
+                self.message = Some((true, String::from("Working...")));
+                self.start(|| crate::storage::grow().map(|n| format!("The disk now has {}", size(n as usize))).map_err(String::from));
+            }
+            Some(DiskButton::Open(kind)) => {
+                let mut fields = alloc::vec![];
+                if kind != Kind::Encrypt {
+                    fields.push(("Disk password (or recovery key)", true, String::new()));
+                }
+                if kind != Kind::Decrypt {
+                    fields.push(("New disk password (8 or more)", true, String::new()));
+                    fields.push(("New disk password again", true, String::new()));
+                }
+                if kind != Kind::DiskPassword {
+                    fields.push(("Your own password", true, String::new()));
+                }
+                self.form = Some(Form { kind, fields, admin: false, focus: 0 });
+                self.message = None;
+            }
+            None => {}
+        }
+    }
+
+    // ทำในงานเบื้องหลัง ผลกลับมาทาง update
+    fn start(&mut self, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        let answer: Answer = Arc::new(SpinLock::new(None));
+        let result = answer.clone();
+        let spawned = tasks::spawn("settings", false, move || {
+            let outcome = work();
+            *result.lock() = Some(outcome);
+            String::new()
+        });
+        match spawned {
+            Some(task) => {
+                tasks::release(task);
+                self.waiting = Some(answer);
+            }
+            None => self.message = Some((false, String::from("Too many tasks running"))),
+        }
+    }
+
+    fn click_form(&mut self, x: i32, y: i32) {
         let count = self.form.as_ref().map_or(0, |f| f.fields.len());
         if let Some(i) = (0..count).find(|&i| self.field_rect(i).contains(x, y)) {
             self.form.as_mut().unwrap().focus = i;
@@ -520,7 +633,7 @@ impl Settings {
             self.form = None;
             self.message = None;
         } else if self.admin_rect().contains(x, y) {
-            if let Some(f) = self.form.as_mut().filter(|f| f.add) {
+            if let Some(f) = self.form.as_mut().filter(|f| f.kind == Kind::AddAccount) {
                 f.admin = !f.admin;
             }
         }
@@ -597,33 +710,29 @@ impl Settings {
         let texts: Vec<String> = form.fields.iter().map(|f| f.2.clone()).collect();
         let admin = form.admin;
         // รหัสสองช่องที่ต้องตรงกันอยู่ก่อนช่องสุดท้าย (เพิ่มบัญชี) หรือเป็นสองช่องท้าย (เปลี่ยนรหัส)
-        let (first, second) = if form.add { (1, 2) } else { (texts.len() - 2, texts.len() - 1) };
+        let (first, second) = match form.kind {
+            Kind::AddAccount | Kind::DiskPassword => (1, 2),
+            Kind::Encrypt => (0, 1),
+            Kind::Decrypt => (0, 0),
+            Kind::MyPassword => (texts.len() - 2, texts.len() - 1),
+        };
         if texts[first] != texts[second] {
             self.message = Some((false, String::from("The two passwords are not the same")));
             form.focus = first;
             return;
         }
         let me = user.name.clone();
-        let add = form.add;
+        let kind = form.kind;
         for f in form.fields.iter_mut().filter(|f| f.1) {
             f.2.clear(); // ไม่ทิ้งรหัสค้างไว้ในฟอร์ม
         }
         form.focus = 0;
-        let answer: Answer = Arc::new(SpinLock::new(None));
-        let result = answer.clone();
-        let spawned = tasks::spawn("accounts", false, move || {
-            let outcome = if add { add_account(&me, &texts[0], &texts[1], &texts[3], admin) } else { change_password(&me, &texts) };
-            *result.lock() = Some(outcome);
-            String::new()
+        self.message = None;
+        self.start(move || match kind {
+            Kind::AddAccount => add_account(&me, &texts[0], &texts[1], &texts[3], admin),
+            Kind::MyPassword => change_password(&me, &texts),
+            _ => change_disk(&me, kind, &texts),
         });
-        match spawned {
-            Some(task) => {
-                tasks::release(task);
-                self.waiting = Some(answer);
-                self.message = None;
-            }
-            None => self.message = Some((false, String::from("Too many tasks running"))),
-        }
     }
 
     // ---------- วาด ----------
@@ -660,7 +769,7 @@ impl Settings {
                 self.draw_text_choice(c, x, y, b);
             }
             Page::Language => self.draw_language(c, x, y, b),
-            Page::Storage => self.draw_storage(c, b),
+            Page::Storage => self.draw_storage(c, x, y, b),
             Page::Accounts => self.draw_accounts(c, x, y, b),
             _ => self.draw_about(c, b),
         }
@@ -734,7 +843,30 @@ impl Settings {
         field(c, Rect::new(r.x + x, r.y + y, r.w, r.h), &self.sample, true);
     }
 
-    fn draw_storage(&self, c: &mut Canvas, b: Rect) {
+    fn draw_storage(&self, c: &mut Canvas, left: i32, top: i32, b: Rect) {
+        let at = |r: Rect| Rect::new(r.x + left, r.y + top, r.w, r.h);
+        if let Some(key) = &self.recovery {
+            c.draw_text(b.x, b.y + 46, "Your recovery key", TEXT.now());
+            c.draw_text(b.x, b.y + 66, "Write it on paper and keep it safe. It opens the disk if you forget the password.", DIM.now());
+            c.draw_text(b.x, b.y + 84, "Without the password or this key, nobody can get the files back.", BAD.now());
+            // สองแถว ให้อ่านและจดง่าย
+            let (a, z) = key.split_at((key.len() + 1) / 2);
+            c.fill_rect(Rect::new(b.x, b.y + 112, 400, 68), crate::theme::FIELD.now());
+            c.draw_text_scaled(b.x + 16, b.y + 118, a, TEXT.now(), 2);
+            c.draw_text_scaled(b.x + 16, b.y + 148, z, TEXT.now(), 2);
+            let r = self.disk_button(0);
+            button(c, at(Rect::new(r.x, r.y + 60, r.w, r.h)), "I wrote it down", true);
+            return;
+        }
+        if self.form.is_some() {
+            self.draw_form(c, left, top, b);
+            self.draw_message(c, b);
+            return;
+        }
+        for (i, (_, label)) in self.disk_buttons().iter().enumerate() {
+            button(c, at(self.disk_button(i)), label, false);
+        }
+        self.draw_message(c, b);
         let mut y = b.y + 48;
         match crate::storage::info() {
             Some(d) => {
@@ -745,7 +877,11 @@ impl Settings {
                 c.fill_rect(Rect::new(bar.x, bar.y, w.clamp(2, bar.w), bar.h), ACCENT);
                 let text = format!("{} used of {}  ({}%)", size(d.used), size(d.capacity), d.used * 100 / d.capacity.max(1));
                 c.draw_text(b.x, y + 46, &text, DIM.now());
-                c.draw_text(b.x, y + 66, "ext4 with a journal: your files survive a power cut", DIM.now());
+                c.draw_text(b.x, y + 66, &match d.encrypted {
+                    crate::storage::Encrypted::No => String::from("ext4 with a journal: your files survive a power cut"),
+                    crate::storage::Encrypted::Yes => String::from("ext4, encrypted (LUKS): nobody can read it without the password"),
+                    crate::storage::Encrypted::Working { on, percent } => format!("{} the disk: {}%  (you can keep working)", if on { "Encrypting" } else { "Decrypting" }, percent),
+                }, DIM.now());
             }
             None if crate::storage::problem().is_some() => {
                 let why = crate::storage::problem().unwrap_or("");
@@ -757,13 +893,13 @@ impl Settings {
                 c.draw_text(b.x, y + 20, "Files are in RAM only and are lost on restart", BAD.now());
             }
         }
-        y += 108;
+        y += 144;
         c.draw_text(b.x, y, "USB sticks and other FAT disks", TEXT.now());
         let volumes = crate::fat::summary();
         if volumes.is_empty() {
             c.draw_text(b.x, y + 24, "None found (plug in before starting the computer)", DIM.now());
         }
-        for (i, (name, detail)) in volumes.iter().take(5).enumerate() {
+        for (i, (name, detail)) in volumes.iter().take(4).enumerate() {
             let row = y + 26 + i as i32 * 40;
             c.draw_text(b.x, row, name, TEXT.now());
             c.draw_text(b.x, row + 17, &crate::desktop::fit_text(detail, b.w), DIM.now());
@@ -775,16 +911,49 @@ impl Settings {
 
     fn draw_accounts(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
         let at = |r: Rect| Rect::new(r.x + x, r.y + y, r.w, r.h);
+        if self.form.is_some() {
+            self.draw_form(c, x, y, b);
+        } else {
+            for (i, (u, admin, used)) in self.users.iter().take(7).enumerate() {
+                let row = b.y + 48 + i as i32 * 36;
+                c.fill_circle(b.x + 14, row + 14, 13, Rgb(222, 99, 52));
+                c.draw_char(b.x + 10, row + 6, u.name.as_bytes().first().copied().unwrap_or(b'?').to_ascii_uppercase(), WHITE, None);
+                let you = self.user.as_ref().map_or(false, |me| me.uid == u.uid);
+                c.draw_text(b.x + 38, row, &format!("{}{}", u.name, if you { "  (you)" } else { "" }), TEXT.now());
+                c.draw_text(b.x + 38, row + 16, &format!("{} - {}", if *admin { "Administrator" } else { "Standard user" }, used), DIM.now());
+            }
+            button(c, at(self.account_button(0)), "Change password", false);
+            if self.is_admin {
+                button(c, at(self.account_button(1)), "Add an account", false);
+            }
+        }
+        self.draw_message(c, b);
+    }
+
+    fn draw_message(&self, c: &mut Canvas, b: Rect) {
+        if let Some((ok, text)) = &self.message {
+            c.draw_text(b.x, b.bottom() - 16, &crate::desktop::fit_text(text, b.w), if *ok { GOOD.now() } else { BAD.now() });
+        }
+    }
+
+    fn draw_form(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
+        let at = |r: Rect| Rect::new(r.x + x, r.y + y, r.w, r.h);
         let busy = self.waiting.is_some();
         if let Some(form) = &self.form {
-            c.draw_text(b.x, b.y + 38, if form.add { "Add an account" } else { "Change your password" }, DIM.now());
+            c.draw_text(b.x, b.y + 38, match form.kind {
+                Kind::AddAccount => "Add an account",
+                Kind::MyPassword => "Change your password",
+                Kind::Encrypt => "Encrypt the whole disk (you can keep working)",
+                Kind::DiskPassword => "Change the disk password",
+                Kind::Decrypt => "Turn off encryption (you can keep working)",
+            }, DIM.now());
             for (i, (label, secret, text)) in form.fields.iter().enumerate() {
                 let r = at(self.field_rect(i));
                 c.draw_text(r.x, r.y - 18, label, DIM.now());
                 let shown = if *secret { "*".repeat(text.chars().count().min(34)) } else { text.clone() };
                 field(c, r, &shown, form.focus == i && !busy);
             }
-            if form.add {
+            if form.kind == Kind::AddAccount {
                 let r = at(self.admin_rect());
                 let square = Rect::new(r.x, r.y + 3, 16, 16);
                 c.fill_rect(square, if form.admin { ACCENT } else { crate::theme::FIELD.now() });
@@ -796,22 +965,6 @@ impl Settings {
             }
             button(c, at(self.form_button(0)), if busy { "Working..." } else { "Save" }, !busy);
             button(c, at(self.form_button(1)), "Cancel", false);
-        } else {
-            for (i, (u, admin)) in self.users.iter().take(7).enumerate() {
-                let row = b.y + 48 + i as i32 * 36;
-                c.fill_circle(b.x + 14, row + 14, 13, Rgb(222, 99, 52));
-                c.draw_char(b.x + 10, row + 6, u.name.as_bytes().first().copied().unwrap_or(b'?').to_ascii_uppercase(), WHITE, None);
-                let you = self.user.as_ref().map_or(false, |me| me.uid == u.uid);
-                c.draw_text(b.x + 38, row, &format!("{}{}", u.name, if you { "  (you)" } else { "" }), TEXT.now());
-                c.draw_text(b.x + 38, row + 16, if *admin { "Administrator" } else { "Standard user" }, DIM.now());
-            }
-            button(c, at(self.account_button(0)), "Change password", false);
-            if self.is_admin {
-                button(c, at(self.account_button(1)), "Add an account", false);
-            }
-        }
-        if let Some((ok, text)) = &self.message {
-            c.draw_text(b.x, b.bottom() - 16, &crate::desktop::fit_text(text, b.w), if *ok { GOOD.now() } else { BAD.now() });
         }
     }
 
@@ -886,6 +1039,29 @@ fn change_password(me: &str, texts: &[String]) -> Result<String, String> {
     }
     users::set_password(me, &texts[texts.len() - 1]).map_err(|e| format!("{}", e))?;
     Ok(String::from("Your password is changed"))
+}
+
+enum DiskButton {
+    Grow,
+    Open(Kind),
+}
+
+fn change_disk(me: &str, kind: Kind, texts: &[String]) -> Result<String, String> {
+    let user = users::find(me).ok_or("no such user")?;
+    if !users::is_admin(&user) {
+        return Err(String::from("Only an administrator can change the disk"));
+    }
+    // เข้ารหัส/เลิกเข้ารหัส: ต้องเป็นเจ้าของเครื่องจริง ไม่ใช่คนที่เดินผ่านมาตอนเปิดจอทิ้งไว้
+    if kind != Kind::DiskPassword && !users::verify(me, texts.last().map_or("", |t| t.as_str())) {
+        return Err(String::from("Your own password is wrong"));
+    }
+    let _root = AsUser::root();
+    match kind {
+        Kind::Encrypt => crate::storage::encrypt(&texts[0]),
+        Kind::DiskPassword => crate::storage::change_password(&texts[0], &texts[1]).map(|_| String::from("The disk password is changed")),
+        _ => crate::storage::decrypt(&texts[0]).map(|_| String::from("Turning off encryption...")),
+    }
+    .map_err(String::from)
 }
 
 fn add_account(me: &str, name: &str, password: &str, my_password: &str, admin: bool) -> Result<String, String> {

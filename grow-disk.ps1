@@ -1,9 +1,9 @@
 # grow-disk.ps1 - make disk.img bigger, so big programs from the App Store (Python, curl) fit
 #   .\grow-disk.ps1              makes it 128 MB (your files stay; the old one is kept as disk-old.img)
-#   .\grow-disk.ps1 -SizeMB 4096   (4 GB, the most)
-# Only for a disk of an older version (before ext4). Close My Rust OS (QEMU) first.
+#   .\grow-disk.ps1 -SizeMB 8192   (8 GB)
+# Close My Rust OS (QEMU) first.
 #
-# How the disk looks (src/storage.rs): sector 0 = header, then two halves A and B. Each save goes to the half
+# How a disk of an older version (before ext4) looks: sector 0 = header, then two halves A and B. Each save goes to the half
 # that is not in use, so the newest files can be in B - and B starts in the middle of the disk, which moves
 # when the disk grows. So: read the newest half, write it as half A of a new, bigger file.
 param([int]$SizeMB = 128, [string]$Disk = (Join-Path $PSScriptRoot "disk.img"))
@@ -13,7 +13,7 @@ $backup = Join-Path (Split-Path $old) ([IO.Path]::GetFileNameWithoutExtension($o
 if (-not (Test-Path $old)) { throw "There is no $old yet: run.ps1 makes one that is big enough." }
 # never write over an older backup: it may be the only copy of older files
 for ($i = 2; Test-Path $backup; $i++) { $backup = Join-Path (Split-Path $old) ([IO.Path]::GetFileNameWithoutExtension($old) + "-old-$i.img") }
-if ($SizeMB -lt 16 -or $SizeMB -gt 4096) { throw "Choose a size from 16 to 4096 MB." }
+if ($SizeMB -lt 16 -or $SizeMB -gt 131072) { throw "Choose a size from 16 MB to 131072 MB (128 GB)." }
 
 # None = nobody else may have the file open: fails while QEMU is running
 try { $in = [IO.File]::Open($old, "Open", "Read", "None") } catch { throw "disk.img is in use. Close My Rust OS (QEMU) first." }
@@ -24,7 +24,14 @@ try {
     $super = [byte[]]::new(1024)
     $in.Position = 1024
     [void]$in.Read($super, 0, 1024)
-    if ($super[0x38] -eq 0x53 -and $super[0x39] -eq 0xEF) { throw "This disk is ext4 already. To make it bigger: boot any Linux with it, make the file bigger, and run resize2fs. (New disks are 4 GB.)" }
+    # ext4 or encrypted (LUKS): only the file gets longer; the OS itself starts to use the new room when you say so
+    if (($super[0x38] -eq 0x53 -and $super[0x39] -eq 0xEF) -or [Text.Encoding]::ASCII.GetString($head, 0, 4) -eq "LUKS") {
+        $in.Close()
+        $out = [IO.File]::Open($old, "Open", "ReadWrite", "None")
+        try { $out.SetLength([long]$SizeMB * 1MB) } finally { $out.Close() }
+        Write-Host "disk.img is now $SizeMB MB. Start the OS and press 'Use ... more' in Settings > Storage (or type: sudo growdisk)."
+        return
+    }
     if ([Text.Encoding]::ASCII.GetString($head, 0, 8) -ne "MYRUSTFS" -or [BitConverter]::ToUInt32($head, 8) -ne 2) { throw "This is not a disk of My Rust OS (or a much older one)." }
     $active = [BitConverter]::ToUInt32($head, 12)
     $length = [BitConverter]::ToUInt32($head, 20 + 8 * $active)

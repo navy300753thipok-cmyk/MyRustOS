@@ -28,6 +28,7 @@ const RETRY_TICKS: u64 = 100;
 type Answer = Arc<SpinLock<Option<Result<User, String>>>>;
 
 pub struct Login {
+    locked: bool,         // true = ดิสก์เข้ารหัสไว้ ถามรหัสดิสก์ก่อน (ยังไม่รู้ด้วยซ้ำว่ามีบัญชีใครบ้าง)
     setup: bool,          // true = ยังไม่มีบัญชี ให้สร้าง
     users: Vec<User>,     // บัญชีคนจริงในเครื่อง
     chosen: usize,
@@ -40,8 +41,10 @@ pub struct Login {
 
 impl Login {
     pub fn new() -> Login {
-        let setup = users::needs_setup();
+        let locked = crate::storage::is_locked();
+        let setup = !locked && users::needs_setup();
         Login {
+            locked,
             setup,
             users: users::all().into_iter().filter(|u| u.uid >= 1000 && u.uid < 60000).collect(),
             chosen: 0,
@@ -69,7 +72,7 @@ impl Login {
         if self.setup {
             alloc::vec![(0, "User name", field(112)), (1, "Password", field(182)), (2, "Password again", field(252))]
         } else {
-            alloc::vec![(1, "Password", field(174))]
+            alloc::vec![(1, if self.locked { "Disk password" } else { "Password" }, field(174))]
         }
     }
 
@@ -110,7 +113,7 @@ impl Login {
     }
 
     fn switch(&mut self, step: i32) {
-        if !self.setup && self.users.len() > 1 {
+        if !self.locked && !self.setup && self.users.len() > 1 {
             let n = self.users.len() as i32;
             self.chosen = (self.chosen as i32 + step).rem_euclid(n) as usize; // rem_euclid = หารเอาเศษที่ไม่ติดลบ
             self.fields[1].clear();
@@ -142,7 +145,21 @@ impl Login {
         let password = core::mem::take(&mut self.fields[1]);
         let answer: Answer = Arc::new(SpinLock::new(None));
         let result = answer.clone();
-        let spawned = if self.setup {
+        let spawned = if self.locked {
+            crate::tasks::spawn("unlock", false, move || {
+                let _root = crate::tasks::AsUser::root();
+                // ปลดล็อกแล้วยังไม่ใช่การล็อกอิน: update สร้างหน้าใหม่จากบัญชีบนดิสก์
+                *result.lock() = Some(Err(match crate::fs::open_locked(&password) {
+                    Ok(()) => {
+                        users::prepare();
+                        crate::net::reload_settings();
+                        String::new()
+                    }
+                    Err(why) => String::from(why),
+                }));
+                String::new()
+            })
+        } else if self.setup {
             let again = core::mem::take(&mut self.fields[2]);
             let name = self.fields[0].clone();
             if let Err(why) = users::check_name(&name) {
@@ -170,7 +187,7 @@ impl Login {
         match spawned {
             Some(task) => {
                 crate::tasks::release(task); // ผลกลับมาทาง answer
-                self.message = String::from(if self.setup { "Creating your account..." } else { "Checking..." });
+                self.message = String::from(if self.locked { "Unlocking the disk..." } else if self.setup { "Creating your account..." } else { "Checking..." });
                 self.waiting = Some(answer);
             }
             None => self.message = String::from("The system is too busy, try again"),
@@ -184,6 +201,10 @@ impl Login {
         self.waiting = None;
         match result {
             Ok(user) => (true, Some(user)),
+            Err(_) if self.locked && !crate::storage::is_locked() && crate::storage::ready() => {
+                *self = Login::new();
+                (true, None)
+            }
             Err(why) => {
                 self.message = why;
                 self.focus = if self.setup { 0 } else { 1 };
@@ -203,6 +224,14 @@ impl Login {
         if self.setup {
             middle(c, 28, "Welcome to My Rust OS", TEXT);
             middle(c, 52, "Create the first account. It can use sudo.", DIM);
+        } else if self.locked {
+            // แม่กุญแจ
+            let x = p.x + p.w / 2;
+            c.blend_round(Rect::new(x - 17, p.y + 34, 34, 46), 17, TEXT, 255);
+            c.blend_round(Rect::new(x - 10, p.y + 41, 20, 40), 10, PANEL, 255);
+            c.blend_round(Rect::new(x - 26, p.y + 60, 52, 42), 8, ACCENT, 255);
+            c.blend_round(Rect::new(x - 3, p.y + 74, 6, 14), 3, TEXT, 255);
+            middle(c, 116, "This disk is encrypted", TEXT);
         } else {
             let name = self.users.get(self.chosen).map_or("", |u| u.name.as_str());
             // รูปแทนตัว: วงกลม + ตัวอักษรแรกของชื่อ
@@ -242,7 +271,7 @@ impl Login {
         }
         let b = self.button(p);
         c.blend_round(b, 8, if self.waiting.is_some() { EDGE } else { ACCENT }, 255);
-        let label = if self.setup { "Create account" } else { "Log in" };
+        let label = if self.locked { "Unlock" } else if self.setup { "Create account" } else { "Log in" };
         c.draw_text(b.x + (b.w - text_width(label)) / 2, b.y + 9, label, TEXT);
         let (note, color) = if !self.message.is_empty() {
             (self.message.as_str(), if self.waiting.is_some() { DIM } else { ERROR })
@@ -251,7 +280,7 @@ impl Login {
         } else if keyboard::thai_mode() {
             ("Keyboard: Thai  (` switches)", DIM)
         } else {
-            ("Enter = log in", DIM)
+            (if self.locked { "Forgot it? Type the recovery key" } else { "Enter = log in" }, DIM)
         };
         c.draw_text(p.x + (p.w - text_width(note)) / 2, p.bottom() - 34, note, color);
     }

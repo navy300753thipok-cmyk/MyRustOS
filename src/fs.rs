@@ -87,6 +87,7 @@ pub enum FsError {
     NotEmpty, // ลบโฟลเดอร์ที่ยังมีของข้างใน
     ReadOnly, // ดิสก์/ไฟล์อ่านอย่างเดียว
     DiskFull,
+    Quota,    // ผู้ใช้คนนี้ใช้ครบโควตาแล้ว
     DiskIo,   // อ่าน/เขียนดิสก์ไม่สำเร็จ
     Damaged,  // โครงสร้างบนดิสก์เพี้ยน
     TooBig,
@@ -108,6 +109,7 @@ impl fmt::Display for FsError {
             FsError::IsFolder => "Is a folder",
             FsError::NotEmpty => "Folder is not empty",
             FsError::ReadOnly => "Read-only (use: mount -w NAME)",
+            FsError::Quota => "Your disk quota is used up",
             FsError::DiskFull => "Disk is full",
             FsError::DiskIo => "Disk read/write failed",
             FsError::Damaged => "File system on the disk looks damaged",
@@ -210,13 +212,14 @@ pub struct Entry {
     pub ctime: u32, // แก้ข้อมูลของไฟล์ (สิทธิ์ ชื่อ) ล่าสุด
     pub id: u64,    // เลขประจำตัว (inode) 0 = ไม่มี (ดิสก์ FAT)
     pub links: u32, // มีกี่ชื่อชี้มา
+    pub room: u64,  // กินที่บนดิสก์กี่ไบต์
     pub link: Option<String>, // เป็นทางลัดไปที่ไหน (is_dir และ size เป็นของปลายทาง)
 }
 
 impl Entry {
     // ของบนดิสก์ FAT: ระบบไฟล์นี้ไม่มีที่เก็บเจ้าของ แสดงเป็นของ root ที่ทุกคนอ่านได้
     pub fn on_fat(name: String, is_dir: bool, size: usize) -> Entry {
-        Entry { name, is_dir, size, meta: if is_dir { Meta::DIR } else { Meta::FILE }, atime: 0, mtime: 0, ctime: 0, id: 0, links: 1, link: None }
+        Entry { name, is_dir, size, meta: if is_dir { Meta::DIR } else { Meta::FILE }, atime: 0, mtime: 0, ctime: 0, id: 0, links: 1, room: size as u64, link: None }
     }
 }
 
@@ -255,6 +258,7 @@ struct Content {
     valid: usize, // ของบนดิสก์ใช้ได้ถึงไบต์ไหน (ไฟล์ถูกตัดให้สั้นลง: เลยจากนี้เป็นของเก่า ต้องอ่านเป็นศูนย์)
     cut: usize,   // ถูกตัดสั้นสุดเหลือเท่าไรตั้งแต่เริ่มบันทึกรอบล่าสุด
     dirty: bool,  // มีอะไรต้องบันทึก (ชิ้นที่แก้ หรือขนาด)
+    room: u64,    // กินที่บนดิสก์จริงกี่ไบต์ (ไฟล์มีรูกินน้อยกว่าขนาด) ใช้คิดโควตาและให้ du
 }
 
 struct Chunk {
@@ -265,7 +269,7 @@ struct Chunk {
 
 impl Content {
     fn new() -> Content {
-        Content { size: 0, chunks: RefCell::new(BTreeMap::new()), extents: Arc::new(Vec::new()), valid: 0, cut: usize::MAX, dirty: true }
+        Content { size: 0, chunks: RefCell::new(BTreeMap::new()), extents: Arc::new(Vec::new()), valid: 0, cut: usize::MAX, dirty: true, room: 0 }
     }
 
     // ชิ้นที่ i บนดิสก์มีเนื้อกี่ไบต์ (0 = ไม่ต้องอ่านดิสก์ เป็นศูนย์ล้วน)
@@ -277,6 +281,13 @@ impl Content {
 // ชิ้นหนึ่งกินที่บนดิสก์เท่าไร
 fn on_disk_size(bytes: usize) -> u64 {
     bytes.next_multiple_of(4096) as u64
+}
+
+// โควตา: ที่ดิสก์และจำนวนไฟล์ของผู้ใช้คนหนึ่ง (นับตามเจ้าของไฟล์ แบบ Linux)
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Usage {
+    pub bytes: u64,
+    pub files: u64,
 }
 
 pub struct RamFs {
@@ -291,6 +302,8 @@ pub struct RamFs {
     saving: u64,                   // ไบต์ที่กำลังเขียนอยู่ตอนนี้
     loaded: Cell<bool>,            // มีไฟล์ถูกอ่านเข้า RAM ตั้งแต่ตรวจครั้งก่อน
     clock: Cell<u64>,
+    usage: BTreeMap<u32, Usage>, // uid → ใช้ไปเท่าไร
+    limits: BTreeMap<u32, Usage>, // uid → ใช้ได้ไม่เกินเท่าไร (0 = ไม่จำกัด)
     // เลขรุ่น: เพิ่มทุกครั้งที่ไฟล์เปลี่ยน (desktop ดูเลขนี้ว่าต้องวาดไอคอนใหม่ไหม ไม่ต้องเทียบรายชื่อทุกรอบ)
     version: u64,
 }
@@ -391,15 +404,70 @@ impl RamFs {
             saving: 0,
             loaded: Cell::new(false),
             clock: Cell::new(0),
+            usage: BTreeMap::new(),
+            limits: BTreeMap::new(),
             version: 0,
+        }
+    }
+
+    // ---------- โควตา ----------
+
+    fn charge(&mut self, uid: u32, bytes: i64, files: i64) {
+        let u = self.usage.entry(uid).or_default();
+        u.bytes = u.bytes.saturating_add_signed(bytes);
+        u.files = u.files.saturating_add_signed(files);
+    }
+
+    // เจ้าของคนนี้ใช้เพิ่มอีกได้ไหม (root ไม่มีโควตา)
+    fn check_quota(&self, uid: u32, bytes: u64, files: u64) -> Result<(), FsError> {
+        let Some(limit) = self.limits.get(&uid).filter(|_| uid != 0) else { return Ok(()) };
+        let now = self.usage.get(&uid).copied().unwrap_or_default();
+        let over = |used: u64, more: u64, limit: u64| more > 0 && limit > 0 && used + more > limit;
+        if over(now.bytes, bytes, limit.bytes) || over(now.files, files, limit.files) { Err(FsError::Quota) } else { Ok(()) }
+    }
+
+    pub fn usage_of(&self, uid: u32) -> (Usage, Usage) {
+        (self.usage.get(&uid).copied().unwrap_or_default(), self.limits.get(&uid).copied().unwrap_or_default())
+    }
+
+    // ตั้งโควตา (0 = ไม่จำกัด) users.rs ตรวจสิทธิ์และจดลง /etc/quota
+    pub fn set_limit(&mut self, uid: u32, limit: Usage) {
+        if limit == Usage::default() { self.limits.remove(&uid); } else { self.limits.insert(uid, limit); }
+    }
+
+    fn cost(n: &Node) -> u64 {
+        match &n.body {
+            Body::File(c) => c.room,
+            Body::Dir(_) => 4096,
+            _ => 0,
+        }
+    }
+
+    fn count_usage(&mut self) {
+        self.usage.clear();
+        let all: Vec<(u32, u64)> = self.nodes.values().map(|n| (n.meta.uid, Self::cost(n))).collect();
+        for (uid, bytes) in all {
+            self.charge(uid, bytes as i64, 1);
+        }
+    }
+
+    // ไฟล์กินที่เปลี่ยนไปเป็น room ไบต์
+    fn set_room(&mut self, id: Id, room: u64) {
+        if let Some(Node { body: Body::File(c), meta, .. }) = self.nodes.get_mut(&id) {
+            let (uid, change) = (meta.uid, room as i64 - c.room as i64);
+            c.room = room;
+            if change != 0 {
+                self.charge(uid, change, 0);
+            }
         }
     }
 
     // เริ่มใหม่ มีแค่ราก (ino = เลขของรากบนดิสก์: ดิสก์ที่เพิ่ง format มีรากอยู่แล้วเสมอ)
     pub fn reset(&mut self) {
         let version = self.version + 1;
+        let limits = core::mem::take(&mut self.limits);
         *self = RamFs::empty();
-        self.version = version;
+        (self.version, self.limits) = (version, limits);
         let now = now();
         let root = Node { ino: crate::ext4::ROOT, meta: Meta::DIR, names: 1, opens: 0, atime: now, mtime: now, ctime: now, body: Body::Dir(BTreeMap::new()) };
         self.nodes.insert(TOP, root);
@@ -437,7 +505,8 @@ impl RamFs {
                                 Seen::Extents(list) => list,
                                 _ => v.extents(ino)?,
                             };
-                            Body::File(Content { size: attr.size as usize, valid: attr.size as usize, extents: Arc::new(extents), dirty: false, ..Content::new() })
+                            let room = extents.iter().map(|e| e.len as u64).sum::<u64>() * v.block_size() as u64;
+                            Body::File(Content { size: attr.size as usize, valid: attr.size as usize, extents: Arc::new(extents), dirty: false, room, ..Content::new() })
                         }
                         (kind, _) => Body::Other(kind),
                     };
@@ -463,6 +532,7 @@ impl RamFs {
             serial_println!("disk: {} files without a name, their space is free again", found.len());
             self.dead.extend(found.keys());
         }
+        self.count_usage();
         Ok(())
     }
 
@@ -561,6 +631,12 @@ impl RamFs {
                 }
             }
             c.dirty = c.size != size || c.cut != usize::MAX || held.values().any(|chunk| chunk.dirty);
+            drop(held);
+            if !c.dirty {
+                // ตัวเลขจริงจากดิสก์แทนที่ประมาณไว้
+                let room = c.extents.iter().map(|e| e.len as u64).sum::<u64>() * crate::storage::block_size() as u64;
+                self.set_room(change.id, room);
+            }
             self.loaded.set(true);
         }
     }
@@ -730,6 +806,7 @@ impl RamFs {
         c.cut = c.cut.min(data.len());
         c.dirty = true;
         self.pending += added;
+        self.set_room(id, on_disk_size(data.len()));
         self.written(id);
     }
 
@@ -757,6 +834,13 @@ impl RamFs {
         if new > 0 && !self.disk_room(new as usize) {
             return Err(FsError::DiskFull);
         }
+        // กินที่เพิ่มจากเดิมเท่าไร (เขียนทับของเดิม = 0)
+        let old = was.max(on_disk);
+        let more = on_disk_size(old.max(end)) - on_disk_size(old);
+        let room = c.room + more;
+        if more > 0 {
+            self.check_quota(self.nodes[&id].meta.uid, more, 0)?;
+        }
         if !self.make_room(2 * CHUNK) {
             return Err(FsError::TooBig);
         }
@@ -779,6 +863,7 @@ impl RamFs {
         c.size = c.size.max(at + bytes.len());
         c.dirty = true;
         self.pending += new;
+        self.set_room(id, room);
         self.written(id);
         Ok(true)
     }
@@ -807,7 +892,9 @@ impl RamFs {
         }
         c.size = size;
         c.dirty = true;
+        let room = c.room.min(on_disk_size(size));
         self.pending += new;
+        self.set_room(id, room);
         self.written(id);
         Ok(true)
     }
@@ -815,7 +902,7 @@ impl RamFs {
     // สำเนาที่ใช้ชิ้นเดียวกันใน RAM จนกว่าจะมีใครแก้
     fn duplicate(&self, id: Id) -> Result<Content, FsError> {
         let size = self.file(id)?.size;
-        let mut new = Content { size, ..Content::new() };
+        let mut new = Content { size, room: self.file(id)?.room, ..Content::new() };
         for i in 0..size.div_ceil(CHUNK) as u32 {
             let data = self.chunk(id, i)?;
             if !data.is_empty() {
@@ -988,6 +1075,9 @@ impl RamFs {
             return Err(FsError::Denied);
         }
         if (old.uid, old.gid) != (uid, gid) {
+            let bytes = Self::cost(&self.nodes[&id]) as i64;
+            self.charge(old.uid, -bytes, -1);
+            self.charge(uid, bytes, 1);
             self.edit(id, |n| (n.meta.uid, n.meta.gid) = (uid, gid));
         }
         Ok(())
@@ -1015,7 +1105,7 @@ impl RamFs {
 
     fn entry(&self, path: &str, id: Id) -> Option<Entry> {
         let n = self.nodes.get(&id)?;
-        let mut e = Entry { name: String::from(base_name(path)), is_dir: false, size: 0, meta: n.meta, atime: n.atime, mtime: n.mtime, ctime: n.ctime, id, links: n.names, link: None };
+        let mut e = Entry { name: String::from(base_name(path)), is_dir: false, size: 0, meta: n.meta, atime: n.atime, mtime: n.mtime, ctime: n.ctime, id, links: n.names, room: Self::cost(n), link: None };
         match &n.body {
             Body::File(c) => e.size = c.size,
             Body::Dir(list) => {
@@ -1211,7 +1301,9 @@ impl RamFs {
         self.next += 1;
         self.links += matches!(body, Body::Link(_)) as usize;
         self.pending += 1024; // inode + ชื่อ
-        self.nodes.insert(id, Node { ino: 0, meta, names: 0, opens: 0, atime: now, mtime: now, ctime: now, body });
+        let node = Node { ino: 0, meta, names: 0, opens: 0, atime: now, mtime: now, ctime: now, body };
+        self.charge(meta.uid, Self::cost(&node) as i64, 1);
+        self.nodes.insert(id, node);
         self.changed(id);
         id
     }
@@ -1252,6 +1344,7 @@ impl RamFs {
                 continue;
             }
             let Some(n) = self.nodes.remove(&id) else { continue };
+            self.charge(n.meta.uid, -(Self::cost(&n) as i64), -1);
             self.dirty.remove(&id);
             if n.ino != 0 {
                 self.dead.push(n.ino);
@@ -1290,6 +1383,7 @@ impl RamFs {
         if !self.has_room(0) {
             return Err(FsError::DiskFull);
         }
+        self.check_quota(cred().uid, 0, 1)?;
         let id = self.add_node(Meta::new(&cred(), 0o644), Body::File(Content::new()));
         self.put_name(name, id);
         Ok(id)
@@ -1333,6 +1427,8 @@ impl RamFs {
             return Err(FsError::DiskFull);
         }
         let id = self.writable(name)?;
+        let (uid, room) = (self.nodes[&id].meta.uid, self.file(id)?.room);
+        self.check_quota(uid, on_disk_size(data.len()).saturating_sub(room), 0)?;
         self.put_content(id, data);
         Ok(())
     }
@@ -1425,6 +1521,7 @@ impl RamFs {
         if !self.disk_room(need) {
             return Err(FsError::DiskFull);
         }
+        self.check_quota(cred().uid, need as u64, all.len() as u64)?;
         let me = cred();
         for path in all {
             let id = self.find(&path).ok_or(FsError::NotFound)?;
@@ -1480,6 +1577,7 @@ impl RamFs {
         }
         self.check_path(new)?;
         self.check_parent(new)?;
+        self.check_quota(cred().uid, 0, 1)?;
         let id = self.add_node(Meta::new(&cred(), 0o777), Body::Link(String::from(target)));
         self.put_name(new, id);
         Ok(())
@@ -1555,6 +1653,7 @@ impl RamFs {
         if !self.has_room(0) {
             return Err(FsError::DiskFull);
         }
+        self.check_quota(cred().uid, 0, 1)?;
         self.pending += 4096;
         let id = self.add_node(Meta::new(&cred(), 0o755), Body::Dir(BTreeMap::new()));
         self.put_name(path, id);
@@ -1789,9 +1888,27 @@ pub fn open_disk() {
             FS.lock().seed();
             add_lost_found();
         }
+        Mounted::Locked => {
+            serial_println!("disk: encrypted, waiting for the password");
+            FS.lock().reset(); // ว่างเปล่าไปก่อน หน้าล็อกอินถามรหัสดิสก์แล้วเรียก open_locked
+        }
         Mounted::Unusable(why) => {
             serial_println!("disk: {} - files live in RAM only", why);
             FS.lock().seed();
+        }
+    }
+}
+
+// ปลดล็อกดิสก์ที่เข้ารหัสไว้ แล้วโหลดไฟล์ (ช้า เรียกจากงานเบื้องหลัง)
+pub fn open_locked(password: &str) -> Result<(), &'static str> {
+    crate::storage::unlock(password)?;
+    let _saving = SAVING.lock();
+    match crate::storage::with_volume(|v| FS.lock().attach(v)) {
+        Some(Ok(())) => Ok(()),
+        other => {
+            serial_println!("disk: can't read the files: {:?}", other);
+            crate::storage::give_up("the disk is damaged, run e2fsck on it in Linux");
+            Err("the files on the disk are damaged")
         }
     }
 }

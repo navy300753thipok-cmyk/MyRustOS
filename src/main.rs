@@ -59,6 +59,8 @@ mod theme;
 mod theme_choice;
 mod gpu;
 mod buddy;
+mod crypt;
+mod luks;
 mod heap;
 mod image;
 mod http;
@@ -148,7 +150,9 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     usb::init();
 
     fs::open_disk();
-    users::prepare(); // โฟลเดอร์ระบบ + /etc/passwd ถ้ายังไม่มี (ดิสก์ใหม่ หรือจากรุ่นที่ยังไม่มีผู้ใช้)
+    if !storage::is_locked() {
+        users::prepare();
+    } // โฟลเดอร์ระบบ + /etc/passwd ถ้ายังไม่มี (ดิสก์ใหม่ หรือจากรุ่นที่ยังไม่มีผู้ใช้)
     fs::sync(); // บันทึกไฟล์ตัวอย่าง (ถ้าเพิ่งสร้าง)
     // ดิสก์ FAT (USB stick, การ์ด SD ฯลฯ) ทุกอันขึ้นที่ /mnt แบบอ่านอย่างเดียว
     let disks = disk::DISKS.lock().clone();

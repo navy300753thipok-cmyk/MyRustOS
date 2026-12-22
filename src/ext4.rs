@@ -83,6 +83,7 @@ const FIRST_FREE: u32 = 11; // inode 1-10 สงวนไว้
 const COMPAT_JOURNAL: u32 = 0x4;
 const INCOMPAT_FILETYPE: u32 = 0x2;
 const INCOMPAT_RECOVER: u32 = 0x4; // journal อาจมีงานค้าง
+const INCOMPAT_META_BG: u32 = 0x10; // ตารางกลุ่มส่วนหลังไม่ได้อยู่ต้นดิสก์ แต่กระจายอยู่กับกลุ่มของมันเอง (ดิสก์ที่ถูกขยาย)
 const INCOMPAT_EXTENTS: u32 = 0x40;
 const INCOMPAT_64BIT: u32 = 0x80;
 const INCOMPAT_FLEX: u32 = 0x200; // bitmap กับตาราง inode ของกลุ่มวางนอกกลุ่มได้
@@ -92,7 +93,7 @@ const RO_HUGE: u32 = 0x8;
 const RO_DIR_NLINK: u32 = 0x20;
 const RO_EXTRA: u32 = 0x40;
 // ความสามารถที่เราเขียนให้ถูกต้องได้ ดิสก์ที่มีมากกว่านี้ (เช่น metadata_csum) เปิดอ่านอย่างเดียว
-const WRITE_INCOMPAT: u32 = INCOMPAT_FILETYPE | INCOMPAT_RECOVER | INCOMPAT_EXTENTS | INCOMPAT_FLEX;
+const WRITE_INCOMPAT: u32 = INCOMPAT_FILETYPE | INCOMPAT_RECOVER | INCOMPAT_META_BG | INCOMPAT_EXTENTS | INCOMPAT_FLEX;
 const WRITE_RO: u32 = RO_SPARSE | RO_LARGE | RO_HUGE | RO_DIR_NLINK | RO_EXTRA;
 const READ_INCOMPAT: u32 = WRITE_INCOMPAT | INCOMPAT_64BIT | 0x2000 | 0x4000; // + csum seed, large dir
 
@@ -182,6 +183,7 @@ pub struct Volume<D: Device> {
     dirty: BTreeSet<u64>,    // block ใน cache ที่แก้แล้วรอ commit
     freed: Vec<(u64, u32)>,  // คืนแล้วแต่ห้ามใช้ซ้ำจนกว่า commit: ถ้าไฟดับก่อน ของเก่ายังต้องอยู่ครบ
     hint: u64,               // หาที่ว่างต่อจากตรงนี้ ไฟล์ที่เขียนไล่กันจะอยู่ใกล้กัน
+    first_meta: u64,         // block ของตารางกลุ่มตั้งแต่ลำดับนี้ไปอยู่แบบ META_BG
     limit: u64,              // ห้ามจองตั้งแต่ block นี้ไป (ระหว่างแปลงดิสก์แบบเดิม)
     pub commits: u64,
 }
@@ -215,6 +217,7 @@ impl<D: Device> Volume<D> {
             dirty: BTreeSet::new(),
             freed: Vec::new(),
             hint: 0,
+            first_meta: u64::MAX,
             limit: u64::MAX,
             commits: 0,
         };
@@ -258,6 +261,7 @@ impl<D: Device> Volume<D> {
         if self.blocks <= self.first_block || self.blocks.saturating_mul(self.bs as u64 / SECTOR as u64) > sectors {
             return Err(Error::Damaged("the disk is smaller than its file system"));
         }
+        self.first_meta = if incompat & INCOMPAT_META_BG != 0 { le32(h, 0x104) as u64 } else { u64::MAX };
         let count = (self.blocks - self.first_block).div_ceil(self.per_group as u64);
         self.groups.clear();
         for g in 0..count {
@@ -288,7 +292,36 @@ impl<D: Device> Volume<D> {
     // ใบบอกข้อมูลของกลุ่ม g อยู่ที่ block ไหน ไบต์ที่เท่าไร
     fn descriptor(&self, g: usize) -> (u64, usize) {
         let per_block = self.bs / self.desc_size;
-        (self.first_block + 1 + (g / per_block) as u64, g % per_block * self.desc_size)
+        let (table, at) = ((g / per_block) as u64, g % per_block * self.desc_size);
+        if table < self.first_meta {
+            return (self.first_block + 1 + table, at);
+        }
+        (self.own_table(g / per_block * per_block), at)
+    }
+
+    // META_BG: ตารางของชุดกลุ่มนี้อยู่ต้นกลุ่ม g (ถัดจากสำเนา superblock ถ้ามี)
+    fn own_table(&self, g: usize) -> u64 {
+        self.group_start(g) + Self::has_copy(g) as u64
+    }
+
+    // กลุ่มนี้มีสำเนา superblock ไหม: 0, 1 และเลขยกกำลังของ 3 5 7 (sparse_super)
+    fn has_copy(g: usize) -> bool {
+        g <= 1 || [3usize, 5, 7].iter().any(|&p| { let mut n = p; while n < g { n *= p } n == g })
+    }
+
+    // block ต้นกลุ่ม g ที่เป็นของสำเนา superblock และตารางกลุ่ม
+    fn head_blocks(&self, g: usize) -> u64 {
+        let per_block = self.bs / self.desc_size;
+        let copy = Self::has_copy(g) as u64;
+        if (g / per_block) as u64 >= self.first_meta {
+            // ตารางแบบ META_BG มีสามชุด: กลุ่มแรก กลุ่มที่สอง และกลุ่มสุดท้ายของชุด
+            return copy + (g % per_block <= 1 || g % per_block == per_block - 1) as u64;
+        }
+        copy * (1 + self.old_tables())
+    }
+
+    fn old_tables(&self) -> u64 {
+        ((self.groups.len() * self.desc_size).div_ceil(self.bs) as u64).min(self.first_meta)
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -1507,6 +1540,7 @@ impl<D: Device> Volume<D> {
             dirty: BTreeSet::new(),
             freed: Vec::new(),
             hint: first_block,
+            first_meta: u64::MAX,
             limit,
             commits: 0,
         };
@@ -1651,24 +1685,126 @@ impl<D: Device> Volume<D> {
 
     // สำเนา superblock และตารางกลุ่มในกลุ่ม 1, 3, 5, 7, 9, 25, ... (ไว้กู้เมื่อต้นดิสก์เสีย) เฉพาะที่อยู่ก่อน limit
     fn write_copies(&mut self, _now: u32, limit: u64) -> Result<()> {
-        let gdt = (self.groups.len() * self.desc_size).div_ceil(self.bs) as u64;
+        let old = self.old_tables();
         let mut tables = Vec::new();
-        for i in 0..gdt {
+        for i in 0..old {
             tables.extend_from_slice(&self.get(self.first_block + 1 + i)?.clone());
         }
+        let per_block = self.bs / self.desc_size;
         for g in 1..self.groups.len() {
-            let is_copy = g == 1 || [3usize, 5, 7].iter().any(|&p| { let mut n = p; while n < g { n *= p } n == g });
             let start = self.group_start(g);
-            if !is_copy || start + 1 + gdt > limit.min(self.blocks) {
+            let head = self.head_blocks(g);
+            if head == 0 || start + head > limit.min(self.blocks) {
                 continue;
             }
-            let mut block = vec![0u8; self.bs];
-            block[..1024].copy_from_slice(&self.head);
-            put16(&mut block, 0x5A, g as u16);
-            self.dev.write(self.sector(start), &block)?;
-            self.dev.write(self.sector(start + 1), &tables)?;
+            if Self::has_copy(g) {
+                let mut block = vec![0u8; self.bs];
+                block[..1024].copy_from_slice(&self.head);
+                put16(&mut block, 0x5A, g as u16);
+                self.dev.write(self.sector(start), &block)?;
+            }
+            if (g / per_block) as u64 >= self.first_meta {
+                if g % per_block == 1 || g % per_block == per_block - 1 {
+                    let table = self.get(self.own_table(g / per_block * per_block))?.clone();
+                    self.dev.write(self.sector(self.own_table(g)), &table)?;
+                }
+            } else {
+                self.dev.write(self.sector(start + 1), &tables)?;
+            }
         }
         Ok(())
+    }
+
+    // ---------- ขยายดิสก์ ----------
+
+    // ใช้พื้นที่ดิสก์ถึง sectors (ใหญ่กว่าเดิม) ทำได้ทั้งที่กำลังใช้อยู่ ไฟล์เดิมไม่ขยับ
+    // ของกลุ่มใหม่เขียนลงที่ที่ยังไม่มีใครใช้ก่อน แล้วบอกว่า "ดิสก์ใหญ่ขึ้น" ใน commit เดียว: ไฟดับ = ขนาดเดิมหรือขนาดใหม่เต็ม ๆ
+    pub fn grow(&mut self, sectors: u64, now: u32) -> Result<()> {
+        if self.read_only {
+            return Err(Error::Unsupported("read-only"));
+        }
+        self.commit(now)?;
+        let (old_blocks, old_count) = (self.blocks, self.groups.len());
+        let per_block = self.bs / self.desc_size;
+        let table_blocks = (self.inodes_per_group as usize * self.inode_size).div_ceil(self.bs) as u64;
+        let mut blocks = (sectors / (self.bs / SECTOR) as u64).min(u32::MAX as u64);
+        blocks = blocks.min(self.first_block + (u32::MAX / self.inodes_per_group) as u64 * self.per_group as u64);
+        // กลุ่มท้ายที่สั้นเกินจะใส่โครงสร้างของตัวเอง: ตัดทิ้ง
+        let tail = (blocks - self.first_block) % self.per_group as u64;
+        if tail > 0 && tail < table_blocks + 64 + 1 + self.old_tables() && blocks - tail >= old_blocks {
+            blocks -= tail;
+        }
+        if blocks <= old_blocks {
+            return Err(Error::Unsupported("the disk is not bigger than its file system"));
+        }
+        let count = (blocks - self.first_block).div_ceil(self.per_group as u64) as usize;
+        // ตารางกลุ่มต้นดิสก์เต็มแล้วและขยายไม่ได้ (มีของอื่นอยู่ถัดไป): กลุ่มที่เกินใช้ตารางแบบ META_BG
+        let tables = (old_count.div_ceil(per_block)) as u64;
+        if count.div_ceil(per_block) as u64 > tables && self.first_meta == u64::MAX {
+            self.first_meta = tables;
+        }
+        self.blocks = blocks;
+        // ส่วนที่เพิ่มของกลุ่มท้ายเดิม
+        let last = old_count - 1;
+        let (from, to) = ((old_blocks - self.group_start(last)) as u32, self.group_len(last));
+        if to > from {
+            let map = self.edit(self.groups[last].block_map)?;
+            (from..to).for_each(|i| set_bit(map, i, false));
+            self.groups[last].free_blocks += to - from;
+            self.groups[last].changed = true;
+        }
+        let zero = vec![0u8; 1 << 20];
+        let mut fresh: BTreeMap<u64, Vec<u8>> = BTreeMap::new(); // ตารางกลุ่มที่อยู่ในพื้นที่ใหม่
+        for g in old_count..count {
+            let start = self.group_start(g);
+            let len = self.group_len(g);
+            // old_tables นับจากจำนวนกลุ่ม: ต้องเพิ่มกลุ่มเข้าไปก่อนถึงจะถามได้
+            self.groups.push(Group { block_map: 0, inode_map: 0, inode_table: 0, free_blocks: 0, free_inodes: self.inodes_per_group, dirs: 0, flags: 0, changed: false });
+            let copy = Self::has_copy(g) as u64;
+            let head = if (g / per_block) as u64 >= self.first_meta { self.head_blocks(g) } else { copy * (1 + (count.div_ceil(per_block) as u64).min(self.first_meta)) };
+            let (block_map, inode_map, table) = (start + head, start + head + 1, start + head + 2);
+            let used = (head + 2 + table_blocks) as u32;
+            let mut map = vec![0u8; self.bs];
+            (0..used).chain(len..8 * self.bs as u32).for_each(|i| set_bit(&mut map, i, true));
+            self.dev.write(self.sector(block_map), &map)?;
+            let mut map = vec![0u8; self.bs];
+            (self.inodes_per_group..8 * self.bs as u32).for_each(|i| set_bit(&mut map, i, true));
+            self.dev.write(self.sector(inode_map), &map)?;
+            let mut at = 0;
+            while at < table_blocks {
+                let n = (zero.len() / self.bs).min((table_blocks - at) as usize);
+                self.dev.write(self.sector(table + at), &zero[..n * self.bs])?;
+                at += n as u64;
+            }
+            let group = &mut self.groups[g];
+            (group.block_map, group.inode_map, group.inode_table, group.free_blocks) = (block_map, inode_map, table, len - used);
+            let mut d = [0u8; 32];
+            put32(&mut d, 0, block_map as u32);
+            put32(&mut d, 4, inode_map as u32);
+            put32(&mut d, 8, table as u32);
+            put16(&mut d, 12, (len - used) as u16);
+            put16(&mut d, 14, self.inodes_per_group as u16);
+            let (block, at) = self.descriptor(g);
+            let target = if block < old_blocks { self.edit(block)? } else { fresh.entry(block).or_insert_with(|| vec![0u8; self.bs]) };
+            target[at..at + 32].copy_from_slice(&d);
+        }
+        // ตารางใหม่เขียนตรง: อยู่นอกดิสก์ขนาดเดิม journal (ซึ่งอาจถูกเล่นซ้ำด้วยขนาดเดิม) ชี้ไปไม่ได้
+        for (block, data) in fresh {
+            self.dev.write(self.sector(block), &data)?;
+            self.cache.insert(block, data);
+        }
+        self.dev.flush()?;
+        put32(&mut self.head, 0x00, self.inodes_per_group * count as u32);
+        put32(&mut self.head, 0x04, blocks as u32);
+        if self.first_meta != u64::MAX {
+            let flags = le32(&self.head, 0x60) | INCOMPAT_META_BG;
+            put32(&mut self.head, 0x60, flags);
+            put32(&mut self.head, 0x104, self.first_meta as u32);
+        }
+        self.keep_head()?;
+        self.commit(now)?;
+        self.write_copies(now, u64::MAX)?;
+        self.dev.flush()
     }
 
     // แปลงดิสก์เสร็จแล้ว: ใช้พื้นที่ทั้งหมดได้ และเติมสำเนาที่ข้ามไว้
@@ -1704,14 +1840,12 @@ impl<D: Device> Volume<D> {
                 self.tree(&raw).unwrap().1.into_iter().for_each(|b| assert!(trees.insert(b)));
             }
         }
-        let gdt = (self.groups.len() * self.desc_size).div_ceil(self.bs) as u64;
         let table = (self.inodes_per_group as usize * self.inode_size).div_ceil(self.bs) as u64;
         let mut fixed = BTreeSet::new();
         for g in 0..self.groups.len() {
             let s = self.group_start(g);
-            if g <= 1 || [3usize, 5, 7].iter().any(|&p| { let mut n = p; while n < g { n *= p } n == g }) {
-                fixed.extend(s..(s + 1 + gdt).min(self.blocks));
-            }
+            let head = if g == 0 { 1 + self.old_tables() } else { self.head_blocks(g) };
+            fixed.extend(s..(s + head).min(self.blocks));
             fixed.extend([self.groups[g].block_map, self.groups[g].inode_map]);
             fixed.extend(self.groups[g].inode_table..self.groups[g].inode_table + table);
         }
@@ -1722,7 +1856,7 @@ impl<D: Device> Volume<D> {
             for i in 0..self.group_len(g) {
                 let b = self.group_start(g) + i as u64;
                 let should = owned.contains(&b) || trees.contains(&b) || fixed.contains(&b) || waiting.contains(&b);
-                assert_eq!(get_bit(&map, i), should, "bit of block {b}");
+                assert_eq!(get_bit(&map, i), should, "bit of block {b} group {g} of {} len {} owned {} tree {} fixed {} waiting {}", self.groups.len(), self.group_len(g), owned.contains(&b), trees.contains(&b), fixed.contains(&b), waiting.contains(&b));
                 free += !get_bit(&map, i) as u32;
             }
             assert_eq!(free, self.groups[g].free_blocks, "free blocks of group {g}");

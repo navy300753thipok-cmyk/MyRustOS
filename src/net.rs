@@ -325,6 +325,12 @@ pub fn renew() {
 
 const SETTINGS_FILE: &str = "network.cfg";
 
+// ดิสก์เพิ่งถูกปลดล็อก: อ่านการตั้งค่าที่ตอนเปิดเครื่องยังอ่านไม่ได้
+pub fn reload_settings() {
+    let dns = { let _root = crate::tasks::AsUser::root(); load_dns_setting() };
+    with_stack(|s| s.dns_override = dns);
+}
+
 // ตั้ง DNS เอง (None = ใช้ที่ DHCP ให้) แล้วจำลงไฟล์ network.cfg บนดิสก์
 pub fn set_dns(dns: Option<Ip>) {
     with_stack(|s| {

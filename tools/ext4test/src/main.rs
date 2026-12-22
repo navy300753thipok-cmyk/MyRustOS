@@ -481,6 +481,48 @@ fn main() {
                 break;
             }
         }
+        // a disk that grows while it is used: grow FILE FROM_MB TO_MB STEP_MB [SEED]  (FILE "-" = only test)
+        Some("grow") => {
+            let n = |i: usize| args[i].parse::<usize>().unwrap();
+            let (mut size, to, by) = (n(2) << 20, n(3) << 20, n(4) << 20);
+            let seed = args.get(5).map_or(5, |s| s.parse().unwrap());
+            let (disk, mut tree) = work(size, seed, 300);
+            let mut rng = Rng(seed);
+            while size < to {
+                let old = size as u64 / 512;
+                size = (size + by).min(to);
+                disk.0.borrow_mut().data.resize(size, 0xAA);
+                // the power fails somewhere in the middle: the old size or the new size, never something else
+                for _ in 0..12 {
+                    let copy = Mem::new(disk.0.borrow().data.clone());
+                    let mut v = Volume::mount(copy.clone(), size as u64 / 512).unwrap();
+                    v.set_in_use(true, T).unwrap();
+                    let was = v.total_bytes();
+                    let most = if rng.below(2) == 0 { 2000 } else { 60 };
+                    copy.0.borrow_mut().left = Some(rng.below(most));
+                    let _ = v.grow(size as u64 / 512, T);
+                    let after = copy.after_cut(&mut rng);
+                    let mut v = Volume::mount(Mem::new(after), size as u64 / 512).unwrap();
+                    check(&mut v);
+                    assert!(v.total_bytes() == was || v.total_bytes() > was);
+                    assert!(snapshot(&mut v).unwrap() == tree, "files changed");
+                }
+                let mut v = Volume::mount(disk.clone(), size as u64 / 512).unwrap();
+                let free = v.free_bytes();
+                v.grow(size as u64 / 512, T).unwrap();
+                check(&mut v);
+                assert!(v.free_bytes() > free && old > 0);
+                let mut ids = rebuild(&mut v);
+                for i in 0..200 { let _ = step(&mut v, &mut tree, &mut ids, &mut rng, 400_000); if i % 20 == 19 { v.commit(T).unwrap(); } }
+                v.commit(T).unwrap();
+                drop(v);
+                let mut v = Volume::mount(disk.clone(), size as u64 / 512).unwrap();
+                check(&mut v);
+                assert!(snapshot(&mut v).unwrap() == tree);
+                println!("  grown to {} MB: {} names, {} MB free", size >> 20, tree.len(), v.free_bytes() >> 20);
+            }
+            if args[1] != "-" { std::fs::write(&args[1], &disk.0.borrow().data).unwrap(); }
+        }
         // is every bitmap, count and owner in this disk right?
         Some("check") => {
             let data = std::fs::read(&args[1]).unwrap();

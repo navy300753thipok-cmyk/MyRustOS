@@ -22,9 +22,14 @@ codegen-units = 1
 [profile.release.package."*"]
 opt-level = "s"
 
+# เข้ารหัสดิสก์ทุกไบต์ผ่านตัวนี้: เน้นเร็ว
+[profile.release.package.aes]
+opt-level = 3
+
 # ไลบรารีจากภายนอก (crates.io) ทุกตัวเป็น Rust ล้วน ใช้ได้โดยไม่มี std (no_std)
 [dependencies]
 sha2 = { version = "0.11", default-features = false }        # SHA-256 สำหรับตัวสุ่มเลข
+aes = { version = "0.9", default-features = false }          # AES สำหรับดิสก์เข้ารหัส (rustls ใช้ตัวเดียวกันอยู่แล้ว)
 getrandom = { version = "0.4", default-features = false }    # ช่องทางที่ rustls ขอเลขสุ่ม (เราเป็นผู้ให้ใน random.rs)
 ed25519-dalek = { version = "3", default-features = false }  # ตรวจลายเซ็นของ App Store (rustls ใช้ตัวเดียวกันอยู่แล้ว)
 rustls = { version = "0.23", default-features = false, features = ["tls12"] }  # TLS (HTTPS)

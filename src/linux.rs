@@ -1602,6 +1602,7 @@ struct Stat {
     gid: u32,
     inode: u64,
     links: u32,
+    room: u64,
     times: [u32; 3], // atime, mtime, ctime
 }
 
@@ -1616,7 +1617,7 @@ fn stat_path(path: &str, follow: bool) -> Result<Stat, i64> {
         return stat_path(&real, follow);
     }
     let now = crate::tls::unix_now() as u32;
-    let other = |mode, size| Ok(Stat { mode, size, uid: 0, gid: 0, inode: inode(path), links: 1, times: [now; 3] });
+    let other = |mode, size| Ok(Stat { mode, size, uid: 0, gid: 0, inode: inode(path), links: 1, room: size, times: [now; 3] });
     if special(path).is_some() {
         return other(0o020666, 0);
     }
@@ -1637,11 +1638,11 @@ fn stat_of(path: &str, e: &fs::Entry) -> Stat {
         None => (0o100000, e.size as u64),
     };
     let inode = if e.id == 0 { inode(path) } else { e.id };
-    Stat { mode: kind | e.meta.mode as u32, size, uid: e.meta.uid, gid: e.meta.gid, inode, links: e.links, times: [e.atime, e.mtime, e.ctime] }
+    Stat { mode: kind | e.meta.mode as u32, size, uid: e.meta.uid, gid: e.meta.gid, inode, links: e.links, room: e.room, times: [e.atime, e.mtime, e.ctime] }
 }
 
 fn stat_fd(fd: u64) -> Result<Stat, i64> {
-    let own = |mode, size, path: &str| Stat { mode, size, uid: tasks::cred().uid, gid: tasks::cred().gid, inode: inode(path), links: 1, times: [crate::tls::unix_now() as u32; 3] };
+    let own = |mode, size, path: &str| Stat { mode, size, uid: tasks::cred().uid, gid: tasks::cred().gid, inode: inode(path), links: 1, room: size, times: [crate::tls::unix_now() as u32; 3] };
     Ok(match object(fd).ok_or(-EBADF)? {
         Object::File(file) => {
             let (path, handle) = {
@@ -1680,7 +1681,7 @@ fn put_stat(address: u64, s: Result<Stat, i64>) -> i64 {
     set(32, &s.gid.to_le_bytes());
     set(48, &s.size.to_le_bytes());
     set(56, &4096u64.to_le_bytes());
-    set(64, &s.size.div_ceil(512).to_le_bytes());
+    set(64, &s.room.div_ceil(512).to_le_bytes());
     for (i, t) in s.times.iter().enumerate() {
         set(72 + i * 16, &(*t as u64).to_le_bytes());
     }
@@ -1702,7 +1703,7 @@ fn put_statx(address: u64, s: Result<Stat, i64>) -> i64 {
     set(28, &(s.mode as u16).to_le_bytes());
     set(32, &s.inode.to_le_bytes());
     set(40, &s.size.to_le_bytes());
-    set(48, &s.size.div_ceil(512).to_le_bytes());
+    set(48, &s.room.div_ceil(512).to_le_bytes());
     let [a, m, c] = s.times;
     for (at, t) in [(64, a), (80, c), (96, c), (112, m)] {
         set(at, &(t as u64).to_le_bytes());

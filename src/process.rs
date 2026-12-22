@@ -443,6 +443,7 @@ const EMFILE: i64 = 24;
 const EFBIG: i64 = 27;
 const EXDEV: i64 = 18; // โปรแกรมเจอเลขนี้จะก๊อปแล้วลบแทน
 const ELOOP: i64 = 40;
+const EDQUOT: i64 = 122;
 const ENOSPC: i64 = 28;
 const EROFS: i64 = 30;
 const ENOTEMPTY: i64 = 39;
@@ -461,6 +462,7 @@ pub fn errno(e: crate::fs::FsError) -> i64 {
         NotEmpty => ENOTEMPTY,
         ReadOnly => EROFS,
         DiskFull => ENOSPC,
+        Quota => EDQUOT,
         TooBig => EFBIG,
         Denied => EACCES,
         CrossDisk => EXDEV,

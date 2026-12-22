@@ -1,0 +1,10 @@
+[package]
+name = "lukstest"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+aes = "0.9"
+sha2 = { version = "0.11", default-features = false }

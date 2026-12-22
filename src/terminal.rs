@@ -108,7 +108,9 @@ Background jobs (run while you keep working):
   id, users, su NAME, sudo COMMAND, passwd [NAME], adduser, userdel, groupadd
   chmod MODE FILE, chown USER[:GROUP] FILE   who may use a file (ls -l shows it)
   ps, kill PID, top  list tasks / stop one / open Task Manager
-Disks: mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
+Disks: df, mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
+  growdisk (use the free space after the end), cryptdisk (is the disk encrypted?)
+  quota, repquota, setquota NAME SIZE [FILES]   how much disk a user may use
 Sound: play FILE.wav/.flac, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
 Bluetooth: bluetooth (list devices nearby), bluetooth search
 User programs (ring 3, own memory, talk to the kernel by system calls):
@@ -123,7 +125,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "ln", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount", "growdisk", "cryptdisk", "quota", "setquota", "repquota",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf",
 ];
@@ -1751,6 +1753,7 @@ impl Terminal {
             "wget" => self.error("usage: wget URL [FILE]   (e.g. wget example.com, wget https://example.com)"),
             "nslookup" => self.error("usage: nslookup NAME   (e.g. nslookup example.com)"),
             "mount" => self.mount(args),
+            "growdisk" | "cryptdisk" | "quota" | "setquota" | "repquota" => self.disk_command(command, args),
             "df" => match crate::storage::info() {
                 // df = disk free: ใช้ดิสก์ไปเท่าไร
                 Some(d) => {
@@ -2291,6 +2294,48 @@ impl Terminal {
         }
     }
 
+    // growdisk, cryptdisk, quota, repquota, setquota NAME SIZE [FILES]
+    fn disk_command(&mut self, command: &str, args: &str) {
+        use crate::storage::{self, Encrypted};
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let root = tasks::cred().is_root();
+        match (command, &words[..]) {
+            ("growdisk", _) if !root => {
+                let _ = writeln!(self, "the disk can use {} more", Size(storage::spare() as usize));
+                self.error("growdisk: only root can do that (use sudo)");
+            }
+            ("growdisk", _) => self.start_job("growdisk", || storage::grow().map_or_else(|e| alloc::format!("growdisk: {}", e), |n| alloc::format!("the disk now has {}", Size(n as usize)))),
+            ("cryptdisk", _) => {
+                let text = match storage::info().map(|d| d.encrypted) {
+                    None => String::from("no disk"),
+                    Some(Encrypted::No) => String::from("not encrypted (turn it on in Settings > Storage)"),
+                    Some(Encrypted::Yes) => String::from("encrypted: LUKS, AES-256-XTS"),
+                    Some(Encrypted::Working { on, percent }) => alloc::format!("{}: {}% done", if on { "encrypting" } else { "decrypting" }, percent),
+                };
+                let _ = writeln!(self, "{}", text);
+            }
+            ("setquota", [name, bytes, rest @ ..]) => {
+                let result = parse_size(bytes).zip(rest.first().map_or(Some(0), |f| f.parse().ok())).ok_or(String::from("SIZE is like 500M or 2G (0 = no limit)")).and_then(|(b, f)| users::set_quota(name, b, f));
+                if let Err(why) = result {
+                    self.error(&alloc::format!("setquota: {}", why));
+                }
+            }
+            ("setquota", _) => self.error("usage: sudo setquota NAME SIZE [FILES]   (500M, 2G, 0 = no limit)"),
+            _ => {
+                let me = self.user().uid;
+                let list: Vec<User> = users::all().into_iter().filter(|u| if command == "quota" { u.uid == me } else { u.uid >= 1000 }).collect();
+                let _ = writeln!(self, "{:<12} {:>10} {:>10} {:>8} {:>8}", "user", "used", "limit", "files", "limit");
+                for u in list {
+                    let (used, limit) = FS.lock().usage_of(u.uid);
+                    let most = if limit.bytes == 0 { String::from("none") } else { alloc::format!("{}", Size(limit.bytes as usize)) };
+                    let files = if limit.files == 0 { String::from("none") } else { alloc::format!("{}", limit.files) };
+                    let shown = alloc::format!("{}", Size(used.bytes as usize));
+                    let _ = writeln!(self, "{:<12} {:>10} {:>10} {:>8} {:>8}", u.name, shown, most, used.files, files);
+                }
+            }
+        }
+    }
+
     fn touch(&mut self, args: &str) {
         if args.is_empty() {
             self.error("usage: touch FILE");
@@ -2607,4 +2652,16 @@ fn when(seconds: u32) -> String {
     }
     let (t, now) = (crate::rtc::from_unix(seconds as u64), crate::rtc::from_unix(crate::tls::unix_now()));
     if t.year == now.year { alloc::format!("{} {:>2} {:02}:{:02}", t.month_name(), t.day, t.hour, t.minute) } else { alloc::format!("{} {:>2}  {}", t.month_name(), t.day, t.year) }
+}
+
+// "500M", "2G", "100K", "4096" → ไบต์
+fn parse_size(text: &str) -> Option<u64> {
+    let upper = text.to_ascii_uppercase();
+    let (digits, unit) = match upper.trim_end_matches('B') {
+        t if t.ends_with('K') => (&t[..t.len() - 1], 1 << 10),
+        t if t.ends_with('M') => (&t[..t.len() - 1], 1 << 20),
+        t if t.ends_with('G') => (&t[..t.len() - 1], 1 << 30),
+        t => (t, 1),
+    };
+    digits.parse::<u64>().ok()?.checked_mul(unit)
 }

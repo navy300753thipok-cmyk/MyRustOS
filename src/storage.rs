@@ -15,6 +15,7 @@
 use crate::disk::{self, Disk, DiskError, SECTOR_SIZE};
 use crate::ext4::{self, Attr, Device, Error, Extent, Volume};
 use crate::fs::{Changes, Work, CHUNK};
+use crate::luks::{Head, Xts, HEAD_SECTORS, PAYLOAD};
 use crate::spin::SpinLock;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -32,24 +33,31 @@ pub struct Part {
     start: u64,
     sectors: u64,
     keep: u64, // ระหว่างแปลงดิสก์แบบเดิม: ตั้งแต่ sector นี้ไปคือไฟล์ชุดเดิม ห้ามเขียนเด็ดขาด (0 = ไม่มี)
+    lock: Arc<SpinLock<Layer>>, // ชั้นเข้ารหัส ทุกสำเนาของ Part ใช้ร่วมกัน
+}
+
+// ดิสก์เข้ารหัสแบบ LUKS: sector s ของระบบไฟล์อยู่ที่ s + PAYLOAD บนดิสก์ และเข้ารหัสไว้
+// ระหว่างที่กำลังเปลี่ยนทั้งดิสก์ (งานเบื้องหลัง ไล่จากท้ายมาต้น) ส่วนที่ต่ำกว่า edge ยังเป็นแบบไม่เข้ารหัสที่เดิม
+#[derive(Default)]
+struct Layer {
+    key: Option<Arc<Xts>>, // None = ดิสก์นี้ไม่ได้เข้ารหัส
+    edge: u64,
 }
 
 impl Part {
+    fn new(disk: Arc<Disk>, start: u64, sectors: u64) -> Part {
+        Part { disk, start, sectors, keep: 0, lock: Arc::default() }
+    }
+
     fn place(&self, sector: u64, bytes: usize) -> Result<u32, Error> {
         if sector + (bytes / SECTOR_SIZE) as u64 > self.sectors {
             return Err(Error::Io);
         }
         u32::try_from(self.start + sector).map_err(|_| Error::Io)
     }
-}
 
-fn failed(e: DiskError) -> Error {
-    serial_println!("disk: {}", e.message());
-    Error::Io
-}
-
-impl Device for Part {
-    fn read(&self, sector: u64, data: &mut [u8]) -> Result<(), Error> {
+    // อ่าน/เขียนที่ sector ของดิสก์จริง ไม่ผ่านชั้นเข้ารหัส
+    fn raw_read(&self, sector: u64, data: &mut [u8]) -> Result<(), Error> {
         let at = self.place(sector, data.len())?;
         for (i, part) in data.chunks_mut(MOST).enumerate() {
             self.disk.read_sectors(at + (i * MOST / SECTOR_SIZE) as u32, part).map_err(failed)?;
@@ -57,7 +65,7 @@ impl Device for Part {
         Ok(())
     }
 
-    fn write(&self, sector: u64, data: &[u8]) -> Result<(), Error> {
+    fn raw_write(&self, sector: u64, data: &[u8]) -> Result<(), Error> {
         let at = self.place(sector, data.len())?;
         // ด่านสุดท้าย ไม่ว่าโค้ดข้างบนจะมีบั๊กอะไร: ของเดิมและหัวของมันต้องรอดจนกว่าจะตรวจของใหม่เสร็จ
         if self.keep != 0 && (sector + (data.len() / SECTOR_SIZE) as u64 > self.keep || sector == 0 && !data.starts_with(OLD_MAGIC)) {
@@ -70,9 +78,78 @@ impl Device for Part {
         Ok(())
     }
 
+    // แบ่งช่วง [sector, +bytes) ตรงรอยต่อ: ส่วนแรก (ก่อน edge) กี่ไบต์
+    fn plain_bytes(edge: u64, sector: u64, bytes: usize) -> usize {
+        (edge.saturating_sub(sector) as usize).saturating_mul(SECTOR_SIZE).min(bytes)
+    }
+}
+
+fn failed(e: DiskError) -> Error {
+    serial_println!("disk: {}", e.message());
+    Error::Io
+}
+
+impl Device for Part {
+    fn read(&self, sector: u64, data: &mut [u8]) -> Result<(), Error> {
+        for (i, part) in data.chunks_mut(MOST).enumerate() {
+            let at = sector + (i * MOST / SECTOR_SIZE) as u64;
+            // ถือกุญแจระหว่างอ่าน: งานที่กำลังเลื่อน edge ย้ายของที่เรากำลังอ่านอยู่ไม่ได้ (ถอดรหัสทำหลังปล่อย)
+            let (key, plain) = {
+                let layer = self.lock.lock();
+                let Some(key) = layer.key.clone() else {
+                    drop(layer);
+                    self.raw_read(at, part)?;
+                    continue;
+                };
+                let plain = Part::plain_bytes(layer.edge, at, part.len());
+                let (a, b) = part.split_at_mut(plain);
+                if !a.is_empty() {
+                    self.raw_read(at, a)?;
+                }
+                if !b.is_empty() {
+                    self.raw_read(at + (plain / SECTOR_SIZE) as u64 + PAYLOAD, b)?;
+                }
+                (key, plain)
+            };
+            crate::crypt::run(&key, at + (plain / SECTOR_SIZE) as u64, &mut part[plain..], false);
+        }
+        Ok(())
+    }
+
+    fn write(&self, sector: u64, data: &[u8]) -> Result<(), Error> {
+        for (i, part) in data.chunks(MOST).enumerate() {
+            let at = sector + (i * MOST / SECTOR_SIZE) as u64;
+            let layer = self.lock.lock();
+            let Some(key) = layer.key.clone() else {
+                drop(layer);
+                self.raw_write(at, part)?;
+                continue;
+            };
+            let (a, b) = part.split_at(Part::plain_bytes(layer.edge, at, part.len()));
+            if !a.is_empty() {
+                self.raw_write(at, a)?;
+            }
+            if !b.is_empty() {
+                let at = at + (a.len() / SECTOR_SIZE) as u64;
+                let mut secret = b.to_vec();
+                crate::crypt::run(&key, at, &mut secret, true);
+                self.raw_write(at + PAYLOAD, &secret)?;
+            }
+        }
+        Ok(())
+    }
+
     fn flush(&self) -> Result<(), Error> {
         self.disk.flush().map_err(failed)
     }
+}
+
+// ดิสก์เข้ารหัสไหม (ระหว่างเปลี่ยน: ทำไปแล้วกี่ %)
+#[derive(Clone, Copy, PartialEq)]
+pub enum Encrypted {
+    No,
+    Yes,
+    Working { on: bool, percent: u8 },
 }
 
 // ข้อมูลสรุปสำหรับคำสั่ง df
@@ -82,6 +159,7 @@ pub struct Info {
     pub place: String,
     pub capacity: usize,
     pub used: usize,
+    pub encrypted: Encrypted,
     pub generation: u64, // บันทึกไปแล้วกี่ครั้งตั้งแต่เปิดเครื่อง
 }
 
@@ -94,6 +172,18 @@ static FREE: AtomicU64 = AtomicU64::new(u64::MAX); // ไบต์ว่าง (
 static READY: AtomicBool = AtomicBool::new(false); // บันทึกลงดิสก์ได้
 static CLOSED: AtomicBool = AtomicBool::new(true); // บนดิสก์จดว่าปิดเรียบร้อยแล้ว
 static PROBLEM: SpinLock<Option<&'static str>> = SpinLock::new(None);
+
+// ท้ายดิสก์ที่ระบบไฟล์ไม่ใช้ (4 MB): เข้ารหัสทีหลังต้องเลื่อนทุกอย่างไป 2 MB และมีที่จดว่าทำถึงไหน
+const TAIL: u64 = 8192;
+
+// ระบบไฟล์ใช้ได้กี่ sector ของดิสก์ขนาดนี้
+fn usable(sectors: u64) -> u64 {
+    if sectors >= 64 << 11 { (sectors - TAIL) / PAYLOAD * PAYLOAD } else { sectors }
+}
+
+pub fn block_size() -> usize {
+    READER.lock().as_ref().map_or(4096, |(_, bs)| *bs)
+}
 
 pub fn ready() -> bool {
     READY.load(Ordering::Relaxed)
@@ -151,6 +241,7 @@ fn publish(v: &Volume<Part>) {
         info.capacity = v.total_bytes() as usize;
         info.used = (v.total_bytes() - v.free_bytes()) as usize;
         info.generation = v.commits;
+        info.encrypted = state_of(&v.dev);
     }
 }
 
@@ -358,6 +449,7 @@ pub enum Mounted {
     Fresh,                    // ดิสก์ใหม่ เพิ่ง format: ต้องสร้างไฟล์ตัวอย่าง
     Loaded,                   // ext4 ของเรา (with_volume อ่านต่อได้)
     Old(Reader, Conversion),  // แบบเดิมของรุ่นก่อน: อ่านไฟล์แล้วแปลง
+    Locked,                   // เข้ารหัสไว้: รอรหัสผ่าน (unlock)
     Unusable(&'static str),   // ใช้ดิสก์ไม่ได้ (ไม่มี หรือเป็นของระบบอื่น) ไฟล์อยู่ใน RAM
 }
 
@@ -437,7 +529,7 @@ pub fn mount() -> Mounted {
         if start as u64 + sectors as u64 > disk.sectors() as u64 {
             continue; // ตารางพาร์ทิชันเพี้ยน
         }
-        let part = Part { disk, start: start as u64, sectors: sectors as u64, keep: 0 };
+        let part = Part::new(disk, start as u64, sectors as u64);
         if let Some(result) = open_part(part, own, &place) {
             if !matches!(result, Mounted::Unusable(_)) {
                 serial_println!("disk: using {}", place);
@@ -458,6 +550,19 @@ fn open_part(part: Part, own: bool, place: &str) -> Option<Mounted> {
         *PROBLEM.lock() = Some(why);
         Some(Mounted::Unusable(why))
     };
+    // 0) เข้ารหัสไว้ หรือกำลังเปลี่ยนค้างอยู่ตอนไฟดับ
+    if let Some(moving) = Moving::find(&part) {
+        let mut head = alloc::vec![0u8; HEAD_SECTORS * SECTOR_SIZE];
+        part.raw_read(part.sectors - NOTE + 1, &mut head).ok()?;
+        *LOCKED.lock() = Some(Locked { part, head: Head(head), moving: Some(moving), place: String::from(place) });
+        return Some(Mounted::Locked);
+    }
+    if Head::is_ours(&first) {
+        let mut head = alloc::vec![0u8; HEAD_SECTORS * SECTOR_SIZE];
+        part.raw_read(0, &mut head).ok()?;
+        *LOCKED.lock() = Some(Locked { part, head: Head(head), moving: None, place: String::from(place) });
+        return Some(Mounted::Locked);
+    }
     // 1) แบบเดิม
     if first.starts_with(OLD_MAGIC) {
         let Some((reader, conversion)) = Conversion::find(&part, &first, place) else { return bad("all saved data on the disk is damaged") };
@@ -469,17 +574,9 @@ fn open_part(part: Part, own: bool, place: &str) -> Option<Mounted> {
     // 2) ext4: ดูชื่อดิสก์ก่อนเปิด เพราะการเปิด (เล่น journal ซ้ำ) เขียนลงดิสก์ได้
     let head = &first[1024..2048];
     if head[0x38..0x3A] == [0x53, 0xEF] && (own || &head[0x78..0x81] == b"MyRustOS\0") {
-        let sectors = part.sectors;
-        return match Volume::mount(part, sectors) {
-            Ok(v) if v.is_read_only() => bad("this ext4 disk uses features we can't write"),
-            Ok(v) => {
-                start_using(v, place);
-                Some(Mounted::Loaded)
-            }
-            Err(e) => {
-                serial_println!("disk: {:?}", e);
-                bad("the disk is damaged, run e2fsck on it in Linux")
-            }
+        return match open_ext4(part, place) {
+            Ok(()) => Some(Mounted::Loaded),
+            Err(why) => bad(why),
         };
     }
     // 3) ว่างเปล่าจริง: 34 sector แรกเป็นศูนย์ทั้งหมด (MBR, ตาราง GPT, boot sector ของระบบไฟล์ทุกแบบอยู่ในช่วงนี้)
@@ -487,7 +584,7 @@ fn open_part(part: Part, own: bool, place: &str) -> Option<Mounted> {
     if first.iter().any(|&b| b != 0) {
         return None;
     }
-    let sectors = part.sectors;
+    let sectors = usable(part.sectors);
     match Volume::format(part, sectors, now(), new_uuid(), None) {
         Ok(v) => {
             start_using(v, place);
@@ -496,6 +593,21 @@ fn open_part(part: Part, own: bool, place: &str) -> Option<Mounted> {
         Err(e) => {
             serial_println!("disk: {:?}", e);
             bad("could not make a file system on the disk")
+        }
+    }
+}
+
+fn open_ext4(part: Part, place: &str) -> Result<(), &'static str> {
+    let sectors = part.sectors;
+    match Volume::mount(part, sectors) {
+        Ok(v) if v.is_read_only() => Err("this ext4 disk uses features we can't write"),
+        Ok(v) => {
+            start_using(v, place);
+            Ok(())
+        }
+        Err(e) => {
+            serial_println!("disk: {:?}", e);
+            Err("the disk is damaged, run e2fsck on it in Linux")
         }
     }
 }
@@ -510,11 +622,418 @@ fn new_uuid() -> [u8; 16] {
 
 fn start_using(v: Volume<Part>, place: &str) {
     *READER.lock() = Some((v.dev.clone(), v.block_size()));
-    *INFO.lock() = Some(Info { disk_bytes: v.dev.sectors * SECTOR_SIZE as u64, place: String::from(place), capacity: 0, used: 0, generation: 0 });
+    find_reach(&v.dev);
+    *INFO.lock() = Some(Info { disk_bytes: v.dev.sectors * SECTOR_SIZE as u64, place: String::from(place), capacity: 0, used: 0, generation: 0, encrypted: Encrypted::No });
     publish(&v);
     *VOLUME.lock() = Some(v);
     CLOSED.store(true, Ordering::Relaxed); // บันทึกครั้งแรกจะจดเองว่ากำลังใช้
     READY.store(true, Ordering::Relaxed);
+}
+
+// ---------- ขยาย ----------
+
+// เพิ่มได้อีกกี่ไบต์ (0 = ไม่มี): ไฟล์ disk.img ถูกทำให้ใหญ่ขึ้น หรือเขียนแผ่น USB ลงแท่งที่ใหญ่กว่า
+pub fn spare() -> u64 {
+    if !ready() || info().is_some_and(|i| matches!(i.encrypted, Encrypted::Working { .. })) {
+        return 0;
+    }
+    let sectors = REACH.load(Ordering::Relaxed);
+    let have = info().map_or(0, |i| i.capacity as u64);
+    Some((usable(sectors) * SECTOR_SIZE as u64).saturating_sub(have)).filter(|&n| n >= 8 << 20).unwrap_or(0)
+}
+
+// ที่เก็บของเรายาวได้ถึงกี่ sector (ดูตอนเปิดดิสก์ครั้งเดียว หน้า Settings ถามบ่อย)
+static REACH: AtomicU64 = AtomicU64::new(0);
+
+fn find_reach(part: &Part) {
+    let sectors = if part.start == 0 { part.disk.sectors() as u64 } else { last_partition(part).map_or(part.sectors, |t| t.sectors) };
+    REACH.store(sectors, Ordering::Relaxed);
+}
+
+// ขยายระบบไฟล์ให้เต็มดิสก์ (หรือพาร์ทิชัน) ทำได้ทั้งที่กำลังใช้อยู่ คืนขนาดใหม่
+pub fn grow() -> Result<u64, &'static str> {
+    if spare() == 0 {
+        return Err("the disk has no unused space at its end");
+    }
+    let mut guard = VOLUME.lock();
+    let v = guard.as_mut().ok_or("no disk")?;
+    if v.dev.start != 0 {
+        if let Some(table) = last_partition(&v.dev).filter(|t| t.sectors > v.dev.sectors) {
+            table.write(&v.dev.disk).map_err(|_| "could not write the partition table")?;
+            v.dev.sectors = table.sectors;
+        }
+    } else {
+        v.dev.sectors = v.dev.disk.sectors() as u64;
+    }
+    let sectors = v.dev.sectors;
+    if let Some((part, _)) = READER.lock().as_mut() {
+        part.sectors = sectors;
+    }
+    if let Some(info) = INFO.lock().as_mut() {
+        info.disk_bytes = sectors * SECTOR_SIZE as u64;
+    }
+    let result = v.set_in_use(true, now()).and_then(|_| v.grow(usable(sectors), now()));
+    CLOSED.store(false, Ordering::Relaxed);
+    if let Err(e) = result {
+        serial_println!("disk: grow: {:?}", e);
+        if let Ok(again) = Volume::mount(v.dev.clone(), sectors) {
+            *v = again;
+        }
+        return Err("could not make it bigger, nothing was changed");
+    }
+    publish(v);
+    serial_println!("disk: grown to {} MB", v.total_bytes() >> 20);
+    Ok(v.total_bytes())
+}
+
+// ตารางพาร์ทิชัน GPT ที่แก้ให้พาร์ทิชันของเรายาวจนสุดดิสก์แล้ว
+struct Table {
+    sectors: u64, // ขนาดใหม่ของพาร์ทิชัน
+    mbr: Vec<u8>,
+    first: Vec<u8>,  // หัว (sector 1)
+    second: Vec<u8>, // หัวสำรอง (sector สุดท้าย)
+    entries: Vec<u8>,
+    end: u64, // sector สุดท้ายของดิสก์
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0u32, |c, &b| (0..8).fold(c ^ b as u32, |c, _| c >> 1 ^ if c & 1 != 0 { 0xEDB8_8320 } else { 0 }))
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u32_at(b, at) as u64 | (u32_at(b, at + 4) as u64) << 32
+}
+
+// ขยายพาร์ทิชันได้เฉพาะแผ่นที่ build.ps1 สร้างเท่านั้น: มีแค่พาร์ทิชันบูต (EFI) กับของเรา และของเราอยู่ท้ายสุด
+// ดิสก์ที่มีพาร์ทิชันอื่นแม้แต่อันเดียว (Windows ฯลฯ) = ไม่แตะตารางเลย
+fn last_partition(part: &Part) -> Option<Table> {
+    const EFI: [u8; 16] = [0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B];
+    let disk = &part.disk;
+    let end = disk.sectors() as u64 - 1;
+    let (mut mbr, mut first, mut entries) = (alloc::vec![0u8; 512], alloc::vec![0u8; 512], alloc::vec![0u8; 128 * 128]);
+    disk.read_sectors(0, &mut mbr).ok()?;
+    disk.read_sectors(1, &mut first).ok()?;
+    disk.read_sectors(2, &mut entries).ok()?;
+    let sum = |h: &[u8]| { let mut h = h[..92].to_vec(); h[16..20].fill(0); crc32(&h) };
+    let good = &first[..8] == b"EFI PART" && u32_at(&first, 12) == 92 && u32_at(&first, 16) == sum(&first) && u64_at(&first, 72) == 2 && u32_at(&first, 80) == 128 && u32_at(&first, 84) == 128 && u32_at(&first, 88) == crc32(&entries);
+    if !good || mbr[446 + 4] != 0xEE {
+        return None;
+    }
+    let mut ours = None;
+    for (i, e) in entries.chunks(128).enumerate().filter(|(_, e)| e[..16] != [0; 16]) {
+        match (e[..16] == PART_GUID, e[..16] == EFI) {
+            (true, _) if u64_at(e, 32) == part.start && ours.is_none() => ours = Some(i),
+            (_, true) if u64_at(e, 40) < part.start => {}
+            _ => return None,
+        }
+    }
+    let at = ours? * 128;
+    let last = end.checked_sub(33 + 2048)?; // ตารางสำรองอยู่ 33 sector สุดท้าย เว้นไว้อีก 1 MB
+    if last <= u64_at(&entries, at + 40) {
+        return None;
+    }
+    entries[at + 40..at + 48].copy_from_slice(&last.to_le_bytes());
+    let set = |b: &mut [u8], at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    let mut second = first.clone();
+    for (h, own, other, table) in [(&mut first, 1, end, 2), (&mut second, end, 1, end - 32)] {
+        set(h, 24, own);
+        set(h, 32, other);
+        set(h, 48, end - 33);
+        set(h, 72, table);
+        h[88..92].copy_from_slice(&crc32(&entries).to_le_bytes());
+        let c = sum(h);
+        h[16..20].copy_from_slice(&c.to_le_bytes());
+    }
+    mbr[446 + 12..446 + 16].copy_from_slice(&(end.min(u32::MAX as u64) as u32).to_le_bytes());
+    Some(Table { sectors: last - part.start + 1, mbr, first, second, entries, end })
+}
+
+impl Table {
+    // ชุดสำรองท้ายดิสก์ก่อน: ไฟดับระหว่างเขียนชุดหลัก ยังมีชุดที่ครบอยู่หนึ่งชุดเสมอ
+    fn write(&self, disk: &Disk) -> Result<(), DiskError> {
+        disk.write_sectors(self.end as u32 - 32, &self.entries)?;
+        disk.write_sectors(self.end as u32, &self.second)?;
+        disk.flush()?;
+        disk.write_sectors(2, &self.entries)?;
+        disk.write_sectors(1, &self.first)?;
+        disk.write_sectors(0, &self.mbr)?;
+        disk.flush()
+    }
+}
+
+// ---------- เข้ารหัสทั้งดิสก์ ----------
+//
+// เปลี่ยนดิสก์ที่ใช้อยู่ให้เป็น LUKS (หรือกลับ) โดยไม่ต้องหยุดใช้ ทีละ 1 MB จากท้ายมาต้น:
+//   อ่านก้อน [p-1MB, p) → เข้ารหัส → เขียนที่เดิม + 2 MB ซึ่งเป็นที่ของก้อนที่ย้ายไปแล้ว → จดว่าถึง p-1MB
+// ก้อนต้นทางยังอยู่ครบจนกว่าจะจดเสร็จ ไฟดับตอนไหนก็ทำก้อนนั้นซ้ำได้ ที่จดอยู่ 1 MB สุดท้ายของดิสก์พร้อมสำเนาหัว LUKS
+
+const STEP: u64 = 2048; // ย้ายทีละ 1 MB (ต้องหาร PAYLOAD ลงตัว)
+const NOTE: u64 = 2048; // ที่จดเริ่มห่างจากท้ายดิสก์กี่ sector
+const NOTE_MAGIC: &[u8; 8] = b"MYCRYPT1";
+
+#[derive(Clone, Copy)]
+struct Moving {
+    on: bool,  // true = กำลังเข้ารหัส, false = กำลังถอด
+    edge: u64, // ต่ำกว่านี้ยังไม่เข้ารหัส
+    total: u64,
+}
+
+struct Locked {
+    part: Part,
+    head: Head,
+    moving: Option<Moving>,
+    place: String,
+}
+
+static LOCKED: SpinLock<Option<Locked>> = SpinLock::new(None);
+static MOVING: SpinLock<Option<Moving>> = SpinLock::new(None);
+
+impl Moving {
+    fn find(part: &Part) -> Option<Moving> {
+        let mut note = [0u8; SECTOR_SIZE];
+        part.raw_read(part.sectors.checked_sub(NOTE)?, &mut note).ok()?;
+        let good = note.starts_with(NOTE_MAGIC) && u32_at(&note, 32) == crc32(&note[..32]);
+        good.then(|| Moving { on: note[8] == 1, edge: u64_at(&note, 16), total: u64_at(&note, 24) })
+    }
+
+    fn save(&self, part: &Part) -> Result<(), Error> {
+        let mut note = [0u8; SECTOR_SIZE];
+        note[..8].copy_from_slice(NOTE_MAGIC);
+        note[8] = self.on as u8;
+        note[16..24].copy_from_slice(&self.edge.to_le_bytes());
+        note[24..32].copy_from_slice(&self.total.to_le_bytes());
+        let sum = crc32(&note[..32]);
+        note[32..36].copy_from_slice(&sum.to_le_bytes());
+        part.raw_write(part.sectors - NOTE, &note)?;
+        part.flush()
+    }
+}
+
+fn state_of(part: &Part) -> Encrypted {
+    match *MOVING.lock() {
+        Some(m) => {
+            let done = if m.on { m.total - m.edge } else { m.edge };
+            Encrypted::Working { on: m.on, percent: (done * 100 / m.total.max(1)) as u8 }
+        }
+        None if part.lock.lock().key.is_some() => Encrypted::Yes,
+        None => Encrypted::No,
+    }
+}
+
+pub fn is_locked() -> bool {
+    LOCKED.lock().is_some()
+}
+
+// รหัสสำรองพิมพ์ตัวเล็ก/ไม่ใส่ขีดก็ได้
+fn open_head(head: &Head, password: &str) -> Option<(usize, [u8; 64])> {
+    let plain: String = password.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect();
+    head.open(password.as_bytes()).or_else(|| if plain.len() == 32 { head.open(grouped(&plain).as_bytes()) } else { None })
+}
+
+fn grouped(text: &str) -> String {
+    let parts: Vec<&str> = (0..text.len()).step_by(4).map(|i| &text[i..i + 4]).collect();
+    parts.join("-")
+}
+
+// เปิดดิสก์ที่เข้ารหัสไว้ (ช้าโดยตั้งใจ ~1 วินาที เรียกจากงานเบื้องหลัง) แล้ว with_volume ใช้ได้
+pub fn unlock(password: &str) -> Result<(), &'static str> {
+    let mut guard = LOCKED.lock();
+    let locked = guard.as_ref().ok_or("the disk is not locked")?;
+    let (_, key) = open_head(&locked.head, password).ok_or("Wrong password, try again")?;
+    *locked.part.lock.lock() = Layer { key: Some(Arc::new(Xts::new(&key))), edge: locked.moving.map_or(0, |m| m.edge) };
+    *MOVING.lock() = locked.moving;
+    if let Err(why) = open_ext4(locked.part.clone(), &locked.place) {
+        *PROBLEM.lock() = Some(why);
+        *locked.part.lock.lock() = Layer::default();
+        return Err(why);
+    }
+    serial_println!("disk: unlocked, using {}", locked.place);
+    *guard = None;
+    drop(guard);
+    resume();
+    Ok(())
+}
+
+// จำนวนรอบของ PBKDF2 ให้ลองรหัสหนึ่งครั้งใช้ราวครึ่งวินาทีบนเครื่องนี้
+fn rounds() -> u32 {
+    let mut out = [0u8; 32];
+    let start = crate::pic::ticks();
+    crate::luks::pbkdf2(b"speed", b"test", 100_000, &mut out);
+    let ticks = (crate::pic::ticks() - start).max(1);
+    (100_000 * crate::pic::TIMER_HZ / ticks / 4).clamp(100_000, 1_000_000) as u32
+}
+
+// เริ่มเข้ารหัสทั้งดิสก์ด้วยรหัสนี้ คืน "รหัสสำรอง" (ให้ผู้ใช้จดเก็บไว้ ลืมรหัสผ่านยังเปิดได้)
+pub fn encrypt(password: &str) -> Result<String, &'static str> {
+    if password.len() < 8 {
+        return Err("use at least 8 characters for the disk password");
+    }
+    let io = |_| "could not write to the disk";
+    let mut guard = VOLUME.lock();
+    let v = guard.as_mut().filter(|_| ready()).ok_or("no disk to encrypt")?;
+    if state_of(&v.dev) != Encrypted::No {
+        return Err("the disk is encrypted already");
+    }
+    let total = v.dev.sectors.saturating_sub(TAIL) / PAYLOAD * PAYLOAD;
+    if v.total_bytes() > total * SECTOR_SIZE as u64 {
+        return Err("no spare room at the end of the disk: make the disk a little bigger first (grow-disk.ps1)");
+    }
+    let mut key = [0u8; 64];
+    crate::random::fill(&mut key);
+    let mut random = |b: &mut [u8]| crate::random::fill(b);
+    // 32 ตัวจาก 32 แบบ = 160 บิต เดาไม่ได้ ไม่ใช้ตัวที่อ่านสับสน (0 O 1 I)
+    let mut dice = [0u8; 32];
+    random(&mut dice);
+    let spare = grouped(&dice.iter().map(|b| b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[*b as usize % 32] as char).collect::<String>());
+    let rounds = rounds();
+    let mut head = Head::new(&key, rounds, &mut random);
+    head.set_slot(0, password.as_bytes(), &key, rounds, &mut random);
+    head.set_slot(1, spare.as_bytes(), &key, rounds, &mut random);
+    v.dev.raw_write(v.dev.sectors - NOTE + 1, &head.0).map_err(io)?;
+    v.dev.flush().map_err(io)?;
+    let moving = Moving { on: true, edge: total, total };
+    moving.save(&v.dev).map_err(io)?;
+    *v.dev.lock.lock() = Layer { key: Some(Arc::new(Xts::new(&key))), edge: total };
+    *MOVING.lock() = Some(moving);
+    publish(v);
+    drop(guard);
+    resume();
+    Ok(spare)
+}
+
+// เลิกเข้ารหัส (ต้องรู้รหัส)
+pub fn decrypt(password: &str) -> Result<(), &'static str> {
+    let io = |_| "could not write to the disk";
+    let guard = VOLUME.lock();
+    let v = guard.as_ref().ok_or("no disk")?;
+    if state_of(&v.dev) != Encrypted::Yes {
+        return Err("the disk is not encrypted");
+    }
+    let mut head = alloc::vec![0u8; HEAD_SECTORS * SECTOR_SIZE];
+    v.dev.raw_read(0, &mut head).map_err(io)?;
+    let head = Head(head);
+    open_head(&head, password).ok_or("Wrong disk password")?;
+    v.dev.raw_write(v.dev.sectors - NOTE + 1, &head.0).map_err(io)?;
+    v.dev.flush().map_err(io)?;
+    let moving = Moving { on: false, edge: 0, total: v.dev.sectors.saturating_sub(TAIL) / PAYLOAD * PAYLOAD };
+    moving.save(&v.dev).map_err(io)?;
+    *MOVING.lock() = Some(moving);
+    publish(v);
+    drop(guard);
+    resume();
+    Ok(())
+}
+
+// เปลี่ยนรหัสผ่านของดิสก์: ช่องใหม่ต้องลงดิสก์ครบก่อนช่องเก่าจะถูกปิด
+pub fn change_password(old: &str, new: &str) -> Result<(), &'static str> {
+    if new.len() < 8 {
+        return Err("use at least 8 characters for the disk password");
+    }
+    let io = |_| "could not write to the disk";
+    let guard = VOLUME.lock();
+    let v = guard.as_ref().ok_or("no disk")?;
+    if state_of(&v.dev) != Encrypted::Yes {
+        return Err("the disk is not encrypted, or still working on it");
+    }
+    let mut head = alloc::vec![0u8; HEAD_SECTORS * SECTOR_SIZE];
+    v.dev.raw_read(0, &mut head).map_err(io)?;
+    let mut head = Head(head);
+    let (slot, key) = open_head(&head, old).ok_or("Wrong disk password")?;
+    let free = head.free_slot().ok_or("no free key slot")?;
+    let mut random = |b: &mut [u8]| crate::random::fill(b);
+    head.set_slot(free, new.as_bytes(), &key, rounds(), &mut random);
+    v.dev.raw_write(1, &head.0[SECTOR_SIZE..]).map_err(io)?;
+    v.dev.flush().map_err(io)?;
+    // ช่อง 1 = รหัสสำรอง: ใช้มันตั้งรหัสใหม่ได้ (ลืมรหัสเดิม) แต่ตัวมันเองยังอยู่ แล้วปิดช่องรหัสเดิมแทน
+    for i in (0..4).filter(|&i| i != free && i != 1) {
+        head.clear_slot(i, &mut random);
+    }
+    let _ = slot;
+    v.dev.raw_write(0, &head.0[..SECTOR_SIZE]).map_err(io)?; // sector เดียว: เปิดช่องใหม่และปิดช่องเก่าพร้อมกัน
+    v.dev.flush().map_err(io)?;
+    v.dev.raw_write(1, &head.0[SECTOR_SIZE..]).map_err(io)?;
+    v.dev.flush().map_err(io)
+}
+
+// งานเบื้องหลังที่เลื่อน edge จนสุด
+fn resume() {
+    if MOVING.lock().is_none() {
+        return;
+    }
+    let _root = crate::tasks::AsUser::root();
+    if let Some(task) = crate::tasks::spawn("encrypt", false, || {
+        if let Err(e) = keep_moving() {
+            serial_println!("disk: encryption stopped: {:?} (it goes on after a restart)", e);
+        }
+        String::new()
+    }) {
+        crate::tasks::release(task);
+    }
+}
+
+fn keep_moving() -> Result<(), Error> {
+    let part = READER.lock().as_ref().ok_or(Error::Io)?.0.clone();
+    let start = crate::pic::ticks();
+    let mut data = alloc::vec![0u8; STEP as usize * SECTOR_SIZE];
+    loop {
+        let Some(mut moving) = *MOVING.lock() else { return Ok(()) };
+        if moving.edge == if moving.on { 0 } else { moving.total } {
+            break;
+        }
+        {
+            // ถือกุญแจของชั้นนี้ตลอดหนึ่งก้อน: คนที่จะอ่าน/เขียนดิสก์รอไม่กี่มิลลิวินาที
+            let mut layer = part.lock.lock();
+            let key = layer.key.clone().ok_or(Error::Io)?;
+            if moving.on {
+                let from = moving.edge - STEP;
+                part.raw_read(from, &mut data)?;
+                crate::crypt::run(&key, from, &mut data, true);
+                part.raw_write(from + PAYLOAD, &data)?;
+                moving.edge = from;
+            } else {
+                part.raw_read(moving.edge + PAYLOAD, &mut data)?;
+                crate::crypt::run(&key, moving.edge, &mut data, false);
+                part.raw_write(moving.edge, &data)?;
+                moving.edge += STEP;
+            }
+            part.flush()?;
+            moving.save(&part)?;
+            layer.edge = moving.edge;
+        }
+        *MOVING.lock() = Some(moving);
+        if let Some(info) = INFO.lock().as_mut() {
+            info.encrypted = state_of(&part);
+        }
+        crate::tasks::sleep(1); // ให้คนอื่นได้ใช้ดิสก์บ้าง
+    }
+    let on = MOVING.lock().is_some_and(|m| m.on);
+    if on {
+        // หัว LUKS ลงที่ต้นดิสก์ (ที่เดิมของก้อนสุดท้าย) ที่เหลือของ 2 MB นั้นล้างทิ้ง
+        let mut head = alloc::vec![0u8; PAYLOAD as usize * SECTOR_SIZE];
+        part.raw_read(part.sectors - NOTE + 1, &mut head[..HEAD_SECTORS * SECTOR_SIZE])?;
+        part.raw_write(1, &head[SECTOR_SIZE..])?;
+        part.raw_write(0, &head[..SECTOR_SIZE])?;
+        part.flush()?;
+    }
+    // ลบที่จด และทุกอย่างที่ยังไม่เข้ารหัสในท้ายดิสก์ (อาจมีเศษไฟล์เก่า)
+    part.raw_write(part.sectors - NOTE, &[0u8; SECTOR_SIZE])?;
+    part.flush()?;
+    let tail = MOVING.lock().map_or(0, |m| m.total) + PAYLOAD;
+    let zero = alloc::vec![0u8; ((part.sectors - tail) as usize * SECTOR_SIZE).min(MOST)];
+    for at in (tail..part.sectors).step_by(MOST / SECTOR_SIZE) {
+        let n = ((part.sectors - at) as usize * SECTOR_SIZE).min(zero.len());
+        part.raw_write(at, &zero[..n])?;
+    }
+    part.flush()?;
+    if !on {
+        *part.lock.lock() = Layer::default();
+    }
+    *MOVING.lock() = None;
+    if let Some(info) = INFO.lock().as_mut() {
+        info.encrypted = state_of(&part);
+    }
+    serial_println!("disk: {} in {} s", if on { "encrypted" } else { "no longer encrypted" }, (crate::pic::ticks() - start) / crate::pic::TIMER_HZ);
+    Ok(())
 }
 
 // ---------- ดิสก์แบบเดิม ----------
@@ -597,7 +1116,7 @@ impl Conversion {
             self.part.write(0, &head).map_err(io)?;
             self.part.flush().map_err(io)?;
         }
-        let v = Volume::format(Part { keep: edge, ..self.part.clone() }, self.part.sectors, now(), new_uuid(), Some(edge)).map_err(|e| {
+        let v = Volume::format(Part { keep: edge, ..self.part.clone() }, usable(self.part.sectors), now(), new_uuid(), Some(edge)).map_err(|e| {
             serial_println!("disk: {:?}", e);
             "could not make ext4 on the disk"
         })?;
