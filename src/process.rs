@@ -211,6 +211,11 @@ pub fn mapped(address: u64, length: u64) -> bool {
         })
 }
 
+// ตารางหน้าที่ใช้อยู่ตอนนี้เป็นของโปรแกรม Linux ไหม (หน้าบนสุดของ stack มีเสมอ)
+pub fn linux_here() -> bool {
+    live_entry(USER_BASE + USER_SIZE - 4096).is_some_and(|(top, _)| top & LINUX_MARK != 0)
+}
+
 // หน้าสำรองที่ไม่มีใครสนใจเนื้อหา
 static mut SINK: Page = Page([0; 4096]);
 

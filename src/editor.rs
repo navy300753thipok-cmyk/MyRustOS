@@ -10,6 +10,7 @@ use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::gfx::{byte_at_cell, next_cluster, prev_char, prev_cluster, str_cells, Canvas, Rect, Rgb};
 use crate::theme::Tone;
 use crate::keyboard::Key;
+use crate::syntax::{self, Kind, Language, State};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -18,6 +19,7 @@ const VIEW_ROWS: usize = 24;
 const GUTTER: usize = 5; // ช่องเลขบรรทัด เช่น "  12 "
 const PADDING: i32 = 6;
 const STATUS_HEIGHT: i32 = 24;
+const MAX_COLORED: usize = 256 * 1024; // ไฟล์ใหญ่กว่านี้ไม่ใส่สี (ต้องอ่านทั้งไฟล์ใหม่ทุกครั้งที่แก้)
 const MAX_FILE: usize = 1 << 20; // ไม่ให้บันทึกไฟล์ใหญ่เกิน 1 MB (กันพิมพ์ค้างจน RAM หมด)
 
 pub const PIXEL_WIDTH: i32 = ((GUTTER + VIEW_COLS) * GLYPH_WIDTH) as i32 + 2 * PADDING;
@@ -48,6 +50,8 @@ const UNDO_BYTES: usize = 8 << 20; // รวมกันไม่เกิน 8 
 
 pub struct Editor {
     pub name: String,
+    language: Option<Language>, // ใส่สีแบบภาษาไหน None = ไม่ใส่
+    states: Vec<State>,         // สถานะของตัวแยกคำที่ต้นแต่ละบรรทัด (syntax.rs)
     lines: Vec<String>, // UTF-8 (ไทยได้) ตัวไทยกิน 3 ไบต์ จึงต้องแปลงไบต์ ↔ ช่องบนจอด้วยฟังก์ชันใน gfx
     row: usize,         // เคอร์เซอร์อยู่บรรทัดไหน
     col: usize,         // และไบต์ที่เท่าไรในบรรทัด (อยู่ต้นกลุ่มตัวอักษรเสมอ)
@@ -98,8 +102,10 @@ impl Editor {
         if lines.len() > 1 && lines.last().map_or(false, |l| l.is_empty()) {
             lines.pop();
         }
-        Editor {
+        let mut editor = Editor {
             name: String::from(name),
+            language: syntax::language(name, lines.first().map_or("", |l| l.as_str())),
+            states: Vec::new(),
             lines,
             row: 0,
             col: 0,
@@ -120,10 +126,33 @@ impl Editor {
             view_rows: VIEW_ROWS,
             width: PIXEL_WIDTH,
             height: PIXEL_HEIGHT,
+        };
+        editor.rescan();
+        editor
+    }
+
+    // อ่านทั้งไฟล์ใหม่ จำสถานะที่ต้นทุกบรรทัด (256 KB ใช้ไม่กี่มิลลิวินาที)
+    fn rescan(&mut self) {
+        self.states.clear();
+        let Some(language) = self.language else { return };
+        if self.lines.iter().map(|l| l.len() + 1).sum::<usize>() > MAX_COLORED {
+            return;
+        }
+        let mut state = 0;
+        for line in &self.lines {
+            self.states.push(state);
+            state = syntax::scan(language, line, state, |_, _, _| {});
         }
     }
 
     pub fn key(&mut self, key: Key) {
+        self.handle_key(key);
+        if matches!(key, Key::Char(_) | Key::Delete | Key::Ctrl(_)) {
+            self.rescan();
+        }
+    }
+
+    fn handle_key(&mut self, key: Key) {
         let quit_pressed = matches!(key, Key::Ctrl('q') | Key::Escape);
         match key {
             Key::Ctrl('z') => return self.undo_redo(true),
@@ -175,15 +204,33 @@ impl Editor {
             Key::Char('\u{8}') | Key::Delete if self.delete_selection() => {}
             Key::Char('\n') => {
                 self.delete_selection();
+                // บรรทัดใหม่เยื้องเท่าบรรทัดเดิม และลึกขึ้นหนึ่งขั้นหลัง : ของ Python หรือ {
+                let before = &self.lines[self.row][..self.col];
+                let mut indent = before.len() - before.trim_start_matches(' ').len();
+                let opens = match self.language {
+                    Some(Language::Python) => before.trim_end().ends_with(':'),
+                    Some(Language::Shell | Language::Lua) | None => false,
+                    Some(_) => before.trim_end().ends_with('{'),
+                };
+                if opens {
+                    indent += 4;
+                }
                 // ผ่าบรรทัดที่เคอร์เซอร์: split_off = ตัดส่วนท้ายออกมาเป็น String ใหม่
                 let rest = self.lines[self.row].split_off(self.col);
-                self.lines.insert(self.row + 1, rest);
+                self.lines.insert(self.row + 1, " ".repeat(indent) + &rest);
                 self.row += 1;
-                self.col = 0;
+                self.col = indent;
                 self.modified = true;
             }
             Key::Char('\u{8}') => {
-                if self.col > 0 {
+                let before = &self.lines[self.row][..self.col];
+                if self.language.is_some() && self.col > 0 && before.bytes().all(|b| b == b' ') {
+                    // ในช่องเยื้องต้นบรรทัดของโค้ด: ถอยทีละขั้น (4 ช่อง)
+                    let keep = (self.col - 1) / 4 * 4;
+                    self.lines[self.row].replace_range(keep..self.col, "");
+                    self.col = keep;
+                    self.modified = true;
+                } else if self.col > 0 {
                     // ลบทีละตัว (ไทย: ลบวรรณยุกต์/สระก่อน แล้วค่อยพยัญชนะ)
                     self.col = prev_char(&self.lines[self.row], self.col);
                     self.lines[self.row].remove(self.col);
@@ -532,7 +579,20 @@ impl Editor {
             let start = byte_at_cell(line, self.left);
             if start < line.len() {
                 let end = byte_at_cell(line, self.left + self.view_cols);
-                c.draw_text_mono(text_x, py, &line[start..end], TEXT.now());
+                match (self.language, self.states.get(index)) {
+                    (Some(language), Some(&state)) => {
+                        syntax::scan(language, line, state, |from, to, kind: Kind| {
+                            let (from, to) = (from.max(start), to.min(end));
+                            if from < to {
+                                let cell = str_cells(&line[start..from]) as i32;
+                                c.draw_text_mono(text_x + cell * gw, py, &line[from..to], kind.color());
+                            }
+                        });
+                    }
+                    _ => {
+                        c.draw_text_mono(text_x, py, &line[start..end], TEXT.now());
+                    }
+                }
             }
         }
         if focused {

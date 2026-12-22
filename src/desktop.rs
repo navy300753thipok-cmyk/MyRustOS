@@ -2257,6 +2257,10 @@ impl Desktop {
         let c = win.content();
         let (wx, wy) = (self.pointer_x - c.x, self.pointer_y - c.y);
         let moved = match &mut win.app {
+            App::Terminal(t) => {
+                t.wheel(lines);
+                true
+            }
             App::User(u) => {
                 push_wheel(u, wx, wy, lines);
                 false
@@ -4004,7 +4008,7 @@ impl Desktop {
             }
             Key::Char(c) if !c.is_control() && !c.is_whitespace() && c != '/' && c != '>' => {
                 if let Some((_, text)) = &mut self.renaming {
-                    // ชื่อยาวได้ไม่เกิน 24 ไบต์ (ไทยตัวละ 3 ไบต์) len_utf8 = ตัวนี้กินกี่ไบต์
+                    // ชื่อยาวได้จำกัดเป็นไบต์ (ไทยตัวละ 3 ไบต์) len_utf8 = ตัวนี้กินกี่ไบต์
                     if text.len() + c.len_utf8() <= crate::fs::MAX_NAME {
                         text.push(c);
                     }

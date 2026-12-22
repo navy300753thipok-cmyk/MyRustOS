@@ -48,14 +48,23 @@ pub struct Info {
     pub generation: u32,
 }
 
+// ความจุของฝั่งเดียว (0 = ไม่มีดิสก์) แยกจาก STORAGE เพราะกุญแจนั้นถูกถือตลอดที่กำลังเขียนดิสก์
+// ใครจะเขียนไฟล์ต้องรู้ความจุได้ทันที ไม่ต้องรอดิสก์
+static LIMIT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn limit() -> Option<usize> {
+    Some(LIMIT.load(core::sync::atomic::Ordering::Relaxed)).filter(|&n| n > 0)
+}
+
 pub static STORAGE: SpinLock<Option<Storage>> = SpinLock::new(None);
 
 // ผลของการเปิดดิสก์ตอนบูต
 pub enum Mounted {
     NoDisk,         // ไม่มีดิสก์: ไฟล์อยู่ใน RAM อย่างเดียว
     Fresh,          // ดิสก์ใหม่ (ยังไม่เคยใช้): ต้องสร้างไฟล์ตัวอย่างแล้วบันทึก
-    Loaded(Vec<u8>), // อ่านข้อมูลเดิมได้
-    Recovered(Vec<u8>), // ข้อมูลล่าสุดเสีย ใช้ของการบันทึกครั้งก่อนแทน
+    Loaded(Reader), // อ่านข้อมูลเดิมได้
+    Recovered(Reader), // ข้อมูลล่าสุดเสีย ใช้ของการบันทึกครั้งก่อนแทน
+    TooBig,         // ไฟล์รวมกันใหญ่กว่า RAM ของเครื่องนี้: ไม่โหลดและไม่เขียนทับ
     Damaged,        // เสียทั้งสองฝั่ง
     Foreign,        // ดิสก์มีข้อมูลของระบบอื่น (เช่น Windows) ไม่แตะเด็ดขาด ไฟล์อยู่ใน RAM
 }
@@ -68,8 +77,11 @@ pub fn foreign_disk() -> bool {
 }
 
 // FNV-1a: สูตร checksum แบบง่าย ไล่ทุกไบต์ XOR แล้วคูณด้วยเลขเฉพาะ ข้อมูลเปลี่ยนนิดเดียวผลก็เปลี่ยน
-fn checksum(data: &[u8]) -> u32 {
-    let mut hash: u32 = 0x811C_9DC5;
+const CHECK_START: u32 = 0x811C_9DC5;
+const CHUNK: usize = 1024 * 1024; // อ่าน/เขียนทีละ 1 MB
+
+// ทำต่อจากค่าเดิมได้ (hash) จึงคิดทีละก้อนโดยไม่ต้องมีข้อมูลทั้งหมดพร้อมกัน
+fn checksum(mut hash: u32, data: &[u8]) -> u32 {
     for &b in data {
         hash ^= b as u32;
         hash = hash.wrapping_mul(0x0100_0193); // wrapping_mul = คูณแล้วล้นได้ (ไม่ panic)
@@ -175,6 +187,10 @@ impl Storage {
             storage.active = active;
             storage.generation = generation;
             storage.copies = copies;
+            if copies[active as usize].0 + 32 * CHUNK > crate::heap::free_bytes() {
+                serial_println!("disk: {} MB of files do not fit in the memory of this computer", copies[active as usize].0 / CHUNK);
+                return Some(Mounted::TooBig); // ไม่เก็บ storage = ไม่มีทางเขียนทับ
+            }
             if let Some(data) = storage.read_copy(active) {
                 Mounted::Loaded(data)
             } else if let Some(data) = storage.read_copy(1 - active) {
@@ -195,25 +211,27 @@ impl Storage {
         }
     };
     serial_println!("disk: using {}", self.place);
+    LIMIT.store(self.capacity(), core::sync::atomic::Ordering::Relaxed);
     *STORAGE.lock() = Some(self);
     Some(result)
     }
 }
 
 // บันทึกข้อมูลก้อนใหม่ (ถ้าไม่มีดิสก์ ไม่ทำอะไร)
-pub fn save(data: &[u8]) -> Result<(), DiskError> {
+pub fn save(parts: &[crate::fs::Part]) -> Result<(), DiskError> {
     let mut guard = STORAGE.lock();
     let Some(storage) = guard.as_mut() else {
         return Err(DiskError::NoDisk);
     };
-    if data.len() > storage.capacity() {
+    let length: usize = parts.iter().map(|p| p.len()).sum();
+    if length > storage.capacity() {
         return Err(DiskError::OutOfRange);
     }
     let target = 1 - storage.active; // ฝั่งที่ไม่ได้ใช้
-    storage.write_region(target, data)?;
+    let sum = storage.write_region(target, parts)?;
     storage.disk.flush()?; // ให้แน่ใจว่าข้อมูลลงดิสก์จริงก่อนเปลี่ยนหัว
     let mut copies = storage.copies;
-    copies[target as usize] = (data.len(), checksum(data));
+    copies[target as usize] = (length, sum);
     let generation = storage.generation.wrapping_add(1);
     storage.write_header(target, generation, copies)?;
     storage.disk.flush()?;
@@ -301,35 +319,84 @@ impl Storage {
     }
 
     // อ่านข้อมูลฝั่งหนึ่งแล้วตรวจ checksum ไม่ผ่าน (หรือยังไม่เคยเขียน) คืน None
-    fn read_copy(&self, region: u32) -> Option<Vec<u8>> {
+    fn read_copy(&self, region: u32) -> Option<Reader> {
         let (length, sum) = self.copies[region as usize];
         if length == 0 || length > self.capacity() {
             return None;
         }
-        let data = self.read_region(region, length).ok()?;
-        if checksum(&data) == sum { Some(data) } else { None }
+        let reader = || Reader { disk: self.disk.clone(), next: self.start + self.region_start(region), left: length, buffer: Vec::new(), at: 0 };
+        // รอบแรกอ่านผ่าน ๆ เพื่อตรวจ รอบสอง (คนเรียก) ค่อยอ่านเอาไฟล์จริง
+        let mut check = reader();
+        let mut hash = CHECK_START;
+        while check.left > 0 {
+            check.fill()?;
+            hash = checksum(hash, &check.buffer);
+        }
+        (hash == sum).then(reader)
     }
 
-    fn read_region(&self, region: u32, length: usize) -> Result<Vec<u8>, DiskError> {
-        // อ่านทีเดียวทั้งก้อน (ปัดขึ้นเป็นเต็ม sector) แล้วตัดส่วนเกินท้ายทิ้ง
-        let mut data = alloc::vec![0u8; length.div_ceil(SECTOR_SIZE) * SECTOR_SIZE];
-        self.read(self.region_start(region), &mut data)?;
-        data.truncate(length);
-        Ok(data)
+    // เขียนทุกท่อนต่อกัน ผ่านที่พักขนาด 1 MB คืน checksum
+    fn write_region(&self, region: u32, parts: &[crate::fs::Part]) -> Result<u32, DiskError> {
+        let mut at = self.region_start(region);
+        let mut buffer = Vec::with_capacity(CHUNK);
+        let mut hash = CHECK_START;
+        for part in parts {
+            let mut rest = part.as_slice();
+            while !rest.is_empty() {
+                let n = rest.len().min(CHUNK - buffer.len());
+                buffer.extend_from_slice(&rest[..n]);
+                rest = &rest[n..];
+                if buffer.len() == CHUNK {
+                    hash = checksum(hash, &buffer);
+                    self.write(at, &buffer)?;
+                    at += (CHUNK / SECTOR_SIZE) as u32;
+                    buffer.clear();
+                }
+            }
+        }
+        if !buffer.is_empty() {
+            hash = checksum(hash, &buffer);
+            buffer.resize(buffer.len().div_ceil(SECTOR_SIZE) * SECTOR_SIZE, 0); // เศษท้ายเติม 0 ให้เต็ม sector
+            self.write(at, &buffer)?;
+        }
+        Ok(hash)
+    }
+}
+
+// อ่านข้อมูลที่บันทึกไว้ทีละท่อน ไม่ต้องมีทั้งก้อนใน RAM
+pub struct Reader {
+    disk: alloc::sync::Arc<Disk>,
+    next: u32,   // sector ถัดไปบนดิสก์
+    left: usize, // ไบต์ที่ยังไม่ได้อ่านจากดิสก์
+    buffer: Vec<u8>,
+    at: usize, // ใช้ใน buffer ไปถึงไหนแล้ว
+}
+
+impl Reader {
+    fn fill(&mut self) -> Option<()> {
+        let n = self.left.min(CHUNK);
+        self.buffer.resize(n.div_ceil(SECTOR_SIZE) * SECTOR_SIZE, 0);
+        self.disk.read_sectors(self.next, &mut self.buffer).ok()?;
+        self.next += (self.buffer.len() / SECTOR_SIZE) as u32;
+        self.buffer.truncate(n);
+        self.left -= n;
+        self.at = 0;
+        Some(())
     }
 
-    fn write_region(&self, region: u32, data: &[u8]) -> Result<(), DiskError> {
-        let whole = data.len() / SECTOR_SIZE * SECTOR_SIZE;
-        let start = self.region_start(region);
-        if whole > 0 {
-            self.write(start, &data[..whole])?; // ส่วนที่เต็ม sector เขียนทีเดียว
+    pub fn take(&mut self, n: usize) -> Option<Vec<u8>> {
+        if n > self.left + self.buffer.len() - self.at {
+            return None;
         }
-        if whole < data.len() {
-            // เศษท้ายเติม 0 ให้เต็ม sector
-            let mut sector = [0u8; SECTOR_SIZE];
-            sector[..data.len() - whole].copy_from_slice(&data[whole..]);
-            self.write(start + (whole / SECTOR_SIZE) as u32, &sector)?;
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            if self.at == self.buffer.len() {
+                self.fill()?;
+            }
+            let part = (n - out.len()).min(self.buffer.len() - self.at);
+            out.extend_from_slice(&self.buffer[self.at..self.at + part]);
+            self.at += part;
         }
-        Ok(())
+        Some(out)
     }
 }

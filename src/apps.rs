@@ -23,6 +23,7 @@ const DEFAULT_STORE: &str = "https://raw.githubusercontent.com/tonnamlevelup/MyR
 const STORE_CONFIG: &str = "etc/appstore.cfg"; // บรรทัดแรก = ที่อยู่คลังอื่น (เฉพาะ root แก้ได้)
 static PUBLIC_KEY: &[u8; 32] = include_bytes!("../store/public.key");
 const DIR: &str = ".apps";
+pub const LOCAL_BIN: &str = ".local/bin"; // คำสั่งที่ pip ติดตั้งให้ผู้ใช้คนนี้
 const MAX_SIZE: usize = 24 * 1024 * 1024; // ไฟล์ที่โหลด
 const MAX_UNPACKED: usize = 64 * 1024 * 1024;
 
@@ -253,17 +254,18 @@ pub fn commands() -> Vec<(String, String)> {
     out
 }
 
-// ตัวแปรแวดล้อมที่ชุดเครื่องมือขอ (บรรทัด "env ชื่อ=ค่า" ในไฟล์ commands, $HERE = โฟลเดอร์ของชุดนั้น)
+// ตัวแปรแวดล้อมที่ชุดเครื่องมือขอ (บรรทัด "env ชื่อ=ค่า" ในไฟล์ commands, $HERE = โฟลเดอร์ของชุดนั้น, $HOME = บ้าน)
 // และโฟลเดอร์ทั้งหมดสำหรับ PATH ให้ sh เรียกโปรแกรมของชุดอื่นได้
 pub fn environment() -> (Vec<String>, Vec<String>) {
     let dir = dir();
+    let home = format!("/{}", crate::users::home());
     let (mut vars, mut folders) = (Vec::new(), Vec::new());
     for app in installed().iter().filter(|a| a.tools) {
         let folder = fs::join(&dir, &app.id);
         let fs = FS.lock();
         let Ok(list) = fs.read(&fs::join(&folder, "commands")) else { continue };
         let here = format!("/{}", folder);
-        for var in String::from_utf8_lossy(list).lines().filter_map(|l| l.strip_prefix("env ")).map(|v| v.replace("$HERE", &here)) {
+        for var in String::from_utf8_lossy(list).lines().filter_map(|l| l.strip_prefix("env ")).map(|v| v.replace("$HERE", &here).replace("$HOME", &home)) {
             let Some((name, value)) = var.split_once('=') else { continue };
             // สองชุดตั้งชื่อเดียวกัน (LD_LIBRARY_PATH): ต่อกันด้วย : แบบ PATH ไม่ใช่ทับกัน
             match vars.iter_mut().find(|v: &&mut String| v.split_once('=').is_some_and(|(n, _)| n == name)) {
@@ -274,6 +276,7 @@ pub fn environment() -> (Vec<String>, Vec<String>) {
         }
         folders.push(here);
     }
+    folders.push(format!("{}/{}", home, LOCAL_BIN));
     (vars, folders)
 }
 

@@ -22,15 +22,16 @@ use crate::users::Cred;
 // alloc = ส่วนของไลบรารี Rust ที่ต้องใช้ heap (ไม่อยู่ใน core) ใช้ได้เพราะเรามี #[global_allocator] แล้ว
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
-pub const MAX_NAME: usize = 24; // ชื่อแต่ละท่อน (ไฟล์หรือโฟลเดอร์)
-pub const MAX_PATH: usize = 200; // path เต็ม (บนดิสก์เก็บความยาวชื่อใน 1 ไบต์ ต้องไม่เกิน 255)
+pub const MAX_NAME: usize = 100; // ชื่อแต่ละท่อน (ไฟล์หรือโฟลเดอร์)
+pub const MAX_PATH: usize = 240; // path เต็ม (บนดิสก์เก็บความยาวชื่อใน 1 ไบต์ ต้องไม่เกิน 255)
 
 struct File {
     name: String,  // ข้อความที่ยาวได้ไม่จำกัด (เก็บบน heap)
-    data: Vec<u8>, // array ที่โตได้เรื่อย ๆ (เก็บบน heap)
+    data: Arc<Vec<u8>>, // Arc = หลายที่ถือข้อมูลก้อนเดียวกันได้โดยไม่ก๊อป (ตอนบันทึกลงดิสก์) แก้เมื่อไรค่อยแยกสำเนา
     meta: Meta,
 }
 
@@ -105,7 +106,7 @@ impl fmt::Display for FsError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let text = match self {
             FsError::NotFound => "No such file",
-            FsError::InvalidName => "Invalid name (1-24 chars, no spaces, / or >)",
+            FsError::InvalidName => "Invalid name (1-100 bytes, no / or >)",
             FsError::Exists => "That name is already used",
             FsError::NoFolder => "No such folder",
             FsError::IsFolder => "Is a folder",
@@ -122,6 +123,8 @@ impl fmt::Display for FsError {
         f.write_str(text)
     }
 }
+
+pub type Part = Arc<Vec<u8>>;
 
 pub struct RamFs {
     files: Vec<File>,
@@ -143,11 +146,12 @@ pub fn sync() {
             return;
         }
         fs.dirty = false;
-        fs.to_bytes()
+        fs.to_parts()
     }; // ปลดล็อก FS ก่อนเขียนดิสก์ (เขียนดิสก์ช้า ไม่ควรถือล็อกนาน)
+    let bytes: usize = data.iter().map(|p| p.len()).sum();
     let start = crate::pic::ticks();
     match crate::storage::save(&data) {
-        Ok(()) => serial_println!("disk: saved {} bytes in {} ms", data.len(), (crate::pic::ticks() - start) * 1000 / crate::pic::TIMER_HZ),
+        Ok(()) => serial_println!("disk: saved {} bytes in {} ms", bytes, (crate::pic::ticks() - start) * 1000 / crate::pic::TIMER_HZ),
         Err(crate::ata::DiskError::NoDisk) => {} // ไม่มีดิสก์: อยู่ใน RAM อย่างเดียว
         Err(e) => serial_println!("disk: save failed: {}", e.message()),
     }
@@ -209,6 +213,7 @@ pub fn is_hidden(name: &str) -> bool {
 // ที่มาเดิมจดไว้ในไฟล์ ".trash/.origins" บรรทัดละ "ชื่อในถัง<Tab>path เดิม" (users::trash_dir บอก path เต็ม)
 pub const TRASH: &str = ".trash";
 const ORIGINS: &str = ".origins";
+const RESERVE: usize = 16 * 1024 * 1024; // RAM ที่กันไว้ให้เคอร์เนล
 const PERMS_ENTRY: &str = ".perms"; // มีเฉพาะบนดิสก์ บรรทัดละ "mode uid gid path" ไม่เคยโผล่เป็นไฟล์
 
 pub fn in_trash(path: &str) -> bool {
@@ -252,9 +257,10 @@ fn cred() -> Cred {
 impl RamFs {
     // แปลงไฟล์ทั้งหมดเป็นไบต์ก้อนเดียว: [จำนวนไฟล์ 4 ไบต์] แล้วต่อด้วยแต่ละไฟล์
     // [ความยาวชื่อ 1 ไบต์][ชื่อ][ความยาวข้อมูล 4 ไบต์][ข้อมูล]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        // จองให้พอทีเดียว: ของหลายสิบ MB ถ้าให้ Vec ค่อย ๆ โต จะก๊อปซ้ำหลายรอบทั้งที่ถือกุญแจ FS อยู่
-        let mut out = Vec::with_capacity(self.files.iter().map(|f| f.data.len() + f.name.len() + 64).sum::<usize>() + self.dirs.len() * 128 + 4096);
+    // ได้เป็นท่อน ๆ ต่อกัน: ข้อมูลไฟล์เป็นแค่ตัวชี้ (Arc) จึงเร็วและแทบไม่ใช้ RAM เพิ่ม ไม่ว่าไฟล์รวมกันจะใหญ่แค่ไหน
+    pub fn to_parts(&self) -> Vec<Part> {
+        let mut parts = Vec::with_capacity(self.files.len() * 2 + 2);
+        let mut out = Vec::new();
         out.extend_from_slice(&((self.files.len() + self.dirs.len() + 1) as u32).to_le_bytes());
         // โฟลเดอร์ก่อน (ชื่อลงท้าย / ไม่มีข้อมูล) ตอนอ่านกลับจะได้สร้างโฟลเดอร์แม่ก่อนไฟล์ข้างใน
         for d in &self.dirs {
@@ -267,7 +273,8 @@ impl RamFs {
             out.push(f.name.len() as u8);
             out.extend_from_slice(f.name.as_bytes());
             out.extend_from_slice(&(f.data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&f.data);
+            parts.push(Arc::new(core::mem::take(&mut out)));
+            parts.push(f.data.clone());
         }
         // สิทธิ์ของทุกอย่าง เป็นข้อความหนึ่งไฟล์ (ราก = ".")
         let mut perms = String::new();
@@ -279,18 +286,13 @@ impl RamFs {
         out.extend_from_slice(PERMS_ENTRY.as_bytes());
         out.extend_from_slice(&(perms.len() as u32).to_le_bytes());
         out.extend_from_slice(perms.as_bytes());
-        out
+        parts.push(Arc::new(out));
+        parts
     }
 
     // อ่านไบต์ก้อนนั้นกลับเป็นไฟล์ คืน false ถ้ารูปแบบไม่ถูกต้อง (ไม่แตะไฟล์เดิม)
-    pub fn load_bytes(&mut self, bytes: &[u8]) -> bool {
-        // closure ที่อ่านทีละท่อน: เลื่อนตำแหน่ง pos ไปเรื่อย ๆ ถ้าข้อมูลไม่พอคืน None
-        let mut pos = 0;
-        let mut take = |n: usize| -> Option<&[u8]> {
-            let part = bytes.get(pos..pos + n)?;
-            pos += n;
-            Some(part)
-        };
+    // take(n) = ขอ n ไบต์ถัดไปจากดิสก์ ข้อมูลไม่พอได้ None
+    pub fn load(&mut self, mut take: impl FnMut(usize) -> Option<Vec<u8>>) -> bool {
         let mut files: Vec<File> = Vec::new();
         let mut dirs: Vec<Dir> = Vec::new();
         let mut perms = Vec::new();
@@ -299,14 +301,14 @@ impl RamFs {
             let count = u32::from_le_bytes(take(4)?.try_into().ok()?);
             for _ in 0..count {
                 let name_len = take(1)?[0] as usize;
-                let name = core::str::from_utf8(take(name_len)?).ok()?;
+                let name = String::from_utf8(take(name_len)?).ok()?;
                 let size = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
                 let data = take(size)?;
                 // strip_suffix = ตัดท้ายถ้าลงท้ายด้วยสิ่งนี้ ได้ Some(ส่วนที่เหลือ) ไม่งั้น None
                 match name.strip_suffix('/') {
                     Some(dir) => dirs.push(Dir { path: String::from(dir), meta: Meta::DIR }),
-                    None if name == PERMS_ENTRY => perms = Vec::from(data),
-                    None => files.push(File { name: String::from(name), data: Vec::from(data), meta: Meta::FILE }),
+                    None if name == PERMS_ENTRY => perms = data,
+                    None => files.push(File { name, data: Arc::new(data), meta: Meta::FILE }),
                 }
             }
             Some(())
@@ -358,13 +360,15 @@ impl RamFs {
         );
     }
 
-    // ชื่อที่ใช้ได้: 1-24 ตัว ห้ามมีช่องว่าง / หรือ >
+    // ชื่อที่ใช้ได้: 1-100 ไบต์ ห้ามมี / หรือ > ช่องว่างมีได้แค่กลางชื่อ (แพ็กเกจของ Python บางตัวมี)
     fn check_name(name: &str) -> Result<(), FsError> {
         let bad = name.is_empty()
             || name == "."
             || name == ".."
             || name.len() > MAX_NAME
-            || name.chars().any(|c| c == '/' || c == '>' || c.is_whitespace() || c.is_control());
+            || name.chars().any(|c| c == '/' || c == '>' || c.is_whitespace() && c != ' ' || c.is_control())
+            || name.starts_with(' ')
+            || name.ends_with(' ');
         if bad { Err(FsError::InvalidName) } else { Ok(()) }
     }
 
@@ -545,7 +549,7 @@ impl RamFs {
         if let Some(i) = self.find(&origins) {
             let text = String::from_utf8_lossy(&self.files[i].data).into_owned();
             let fixed: String = text.lines().filter_map(|l| l.split_once('\t')).map(|(n, o)| alloc::format!("{}\t{}\n", n, join(home, o))).collect();
-            self.files[i].data = fixed.into_bytes();
+            self.files[i].data = Arc::new(fixed.into_bytes());
         }
         self.changed();
         kept
@@ -586,23 +590,39 @@ impl RamFs {
         self.check_path(name)?; // ? = ถ้าเป็น Err ให้คืน Err นั้นออกจากฟังก์ชันทันที
         // String::from = ก๊อปข้อความ &str (ที่ยืมมา) ไปเป็น String ของเราเองบน heap
         self.check_parent(name)?;
-        self.files.push(File { name: String::from(name), data: Vec::new(), meta: Meta::new(&cred(), 0o644) });
+        self.files.push(File { name: String::from(name), data: Arc::new(Vec::new()), meta: Meta::new(&cred(), 0o644) });
         self.changed();
         Ok(self.files.len() - 1)
     }
 
     // เขียนข้อมูลลงไฟล์ (สร้างให้ถ้ายังไม่มี) append = true ต่อท้าย, false เขียนทับ
+    // ไฟล์ทั้งหมดกินที่บนดิสก์เท่าไร (ประมาณเผื่อ: ข้อมูล + ชื่อ + บรรทัดสิทธิ์)
+    fn used(&self) -> usize {
+        self.files.iter().map(|f| f.data.len() + 2 * f.name.len() + 40).sum::<usize>() + self.dirs.iter().map(|d| 2 * d.path.len() + 40).sum::<usize>() + 8192
+    }
+
+    // เขียนเพิ่มอีก extra ไบต์ได้ไหม: ไฟล์อยู่ใน RAM ก็จริง แต่ถ้าเกินดิสก์จะบันทึกไม่ได้ทั้งหมด ปิดเครื่องแล้วหาย
+    pub fn has_room(&self, extra: usize) -> bool {
+        // RAM ก็ต้องพอ: ระหว่างเขียนมีสำเนาชั่วคราวได้ถึงสองชุด และต้องเหลือให้เคอร์เนลทำงาน (RAM หมด = ทั้งเครื่องล่ม)
+        crate::heap::free_bytes() > 2 * extra + RESERVE && crate::storage::limit().is_none_or(|limit| self.used() + extra <= limit)
+    }
+
     pub fn write(&mut self, name: &str, data: &[u8], append: bool) -> Result<(), FsError> {
+        let old = if append { 0 } else { self.find(name).map_or(0, |i| self.files[i].data.len()) };
+        if data.len() > old && !self.has_room(data.len() - old) {
+            return Err(FsError::DiskFull);
+        }
         let i = self.create(name)?;
         if !self.files[i].meta.allows(&cred(), W) {
             return Err(FsError::Denied);
         }
         let file = &mut self.files[i];
-        if !append {
-            file.data.clear();
+        if append {
+            // make_mut = ขอแก้ของใน Arc: ถ้าการบันทึกลงดิสก์ถืออยู่ ได้สำเนาใหม่มาแก้แทน
+            Arc::make_mut(&mut file.data).extend_from_slice(data);
+        } else {
+            file.data = Arc::new(data.to_vec());
         }
-        // extend_from_slice = ต่อท้ายด้วยข้อมูลชุดนี้ ถ้าที่ไม่พอ Vec จะขอที่ใหม่จาก heap ให้เอง
-        file.data.extend_from_slice(data);
         self.changed();
         Ok(())
     }
@@ -664,7 +684,10 @@ impl RamFs {
             self.check(from, R)?;
             self.check_path(to)?;
             self.check_parent(to)?;
-            let data = self.files[i].data.clone(); // clone = ก๊อปข้อมูลทั้งก้อนเป็นของใหม่
+            let data = self.files[i].data.clone(); // clone ของ Arc: ใช้ข้อมูลก้อนเดียวกันจนกว่าจะมีใครแก้
+            if !self.has_room(data.len()) {
+                return Err(FsError::DiskFull);
+            }
             // สำเนาเป็นของคนก๊อป สิทธิ์ตามต้นฉบับ (แต่ไม่ให้คนอื่นเขียน)
             let meta = Meta::new(&cred(), self.files[i].meta.mode & 0o755);
             self.files.push(File { name: String::from(to), data, meta });
@@ -691,12 +714,15 @@ impl RamFs {
             self.mkdir(&new)?;
         }
         let me = cred();
-        let files: Vec<(String, Vec<u8>, u16)> = self
+        let files: Vec<(String, Arc<Vec<u8>>, u16)> = self
             .files
             .iter()
             .filter(|f| f.name.starts_with(prefix.as_str()))
             .map(|f| (alloc::format!("{}/{}", to, &f.name[prefix.len()..]), f.data.clone(), f.meta.mode & 0o755))
             .collect();
+        if !self.has_room(files.iter().map(|(n, d, _)| d.len() + 2 * n.len() + 40).sum()) {
+            return Err(FsError::DiskFull);
+        }
         for (name, data, mode) in files {
             if name.len() > MAX_PATH {
                 return Err(FsError::InvalidName);
@@ -965,7 +991,15 @@ pub fn read_any(path: &str) -> Result<Vec<u8>, FsError> {
     match mounted(path) {
         Some(Mount::List) => Err(FsError::IsFolder),
         Some(Mount::In(v, inner)) => crate::fat::read_file(v, &inner),
-        None => FS.lock().read(path).map(Vec::from),
+        None => {
+            let fs = FS.lock();
+            let data = fs.read(path)?;
+            // ก๊อปไฟล์ใหญ่ตอน RAM ใกล้หมด = ทั้งเครื่องล่ม ให้คนขอได้ error แทน
+            if data.len() > RESERVE / 16 && crate::heap::free_bytes() < data.len() + RESERVE {
+                return Err(FsError::TooBig);
+            }
+            Ok(Vec::from(data))
+        }
     }
 }
 

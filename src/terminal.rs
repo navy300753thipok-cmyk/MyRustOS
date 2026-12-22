@@ -27,6 +27,7 @@ use crate::strbuf::StrBuf;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use alloc::collections::VecDeque;
 use core::fmt::{self, Write};
 
 // ขนาดเริ่มต้น 72x22 ช่อง ปรับได้เมื่อผู้ใช้ลากขอบหน้าต่าง (resize) สูงสุด MAX_COLS ช่องต่อแถว
@@ -114,7 +115,7 @@ User programs (ring 3, own memory, talk to the kernel by system calls):
 Linux programs (64-bit, PIE): ./FILE works too, linuxtest checks the support
 Apps: store (App Store), tools (commands from Linux Tools), cal [M Y], wallpaper [NAME]
 Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], netsurf [URL or words]
-Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears
+Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears, PageUp/PageDown or wheel scrolls
 Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 ";
 
@@ -157,8 +158,9 @@ fn installed_program(name: &str) -> Option<String> {
     if name.contains('/') {
         return None;
     }
+    let local = crate::fs::join(&users::home(), crate::apps::LOCAL_BIN); // ก่อนขอกุญแจ FS เสมอ
     let fs = FS.lock();
-    ["bin", "usr/bin", "sbin", "usr/sbin"].iter().map(|dir| alloc::format!("{}/{}", dir, name)).find(|p| fs.exists(p) && !fs.is_dir(p)).map(|p| alloc::format!("/{}", p))
+    ["bin", "usr/bin", "sbin", "usr/sbin", local.as_str()].iter().map(|dir| alloc::format!("{}/{}", dir, name)).find(|p| fs.exists(p) && !fs.is_dir(p)).map(|p| alloc::format!("/{}", p))
 }
 
 const MAX_LINE: usize = 160;
@@ -192,6 +194,16 @@ type Verdict = Arc<SpinLock<Option<bool>>>;
 
 const SUDO_TICKS: u64 = 5 * 60 * 100; // ถามรหัส sudo ครั้งเดียว ใช้ได้ 5 นาที (แบบ Linux)
 
+// แถวที่เลื่อนพ้นจอไปแล้ว เก็บเฉพาะช่องที่มีของ (แถวเต็มยาว 240 ช่อง ส่วนใหญ่ว่าง)
+struct Line {
+    chars: Vec<Glyph>,
+    marks: Vec<[Glyph; 2]>,
+    colors: Vec<Color>,
+}
+
+const MAX_PAST: usize = 5000; // จำย้อนหลังได้กี่แถว
+const BAR_W: i32 = 10; // แถบเลื่อนชิดขวา (กดลากได้)
+
 struct Picture {
     chars: Vec<[Glyph; MAX_COLS]>,
     marks: Vec<[[Glyph; 2]; MAX_COLS]>,
@@ -210,6 +222,10 @@ pub struct Terminal {
     chars: Vec<[Glyph; MAX_COLS]>,
     marks: Vec<[[Glyph; 2]; MAX_COLS]>, // สระบน/ล่าง วรรณยุกต์ ที่ซ้อนบนช่องนั้น (0 = ไม่มี) สูงสุด 2 ตัว เช่น "นี้"
     colors: Vec<[Color; MAX_COLS]>,
+    past: VecDeque<Line>, // แถวเก่าเหนือจอ (ตัวท้าย = ล่าสุด)
+    pushed: usize,        // เคยเลื่อนพ้นจอไปแล้วกี่แถว: แถวบนสุดของจอคือแถวที่เท่านี้นับแต่เปิดหน้าต่าง
+    view: usize,          // กำลังดูย้อนขึ้นไปกี่แถว (0 = ล่างสุด ตามของใหม่)
+    dragging_bar: bool,
     cols: usize,
     rows: usize,
     width: i32, // ขนาดพื้นที่วาด (พิกเซล)
@@ -228,7 +244,7 @@ pub struct Terminal {
     pub files_changed: bool,   // มีการแก้ไฟล์ ให้ desktop วาดแอป Files ใหม่
     pub request: Option<Request>,
     jobs: Vec<(u32, String)>,  // งานเบื้องหลังที่สั่งจาก terminal นี้: (pid, คำสั่ง)
-    select: Option<((usize, usize), (usize, usize))>, // ลากเมาส์เลือกข้อความบนจอ: (จุดเริ่ม, จุดปลาย) แบบ (แถว, ช่อง)
+    select: Option<((usize, usize), (usize, usize))>, // ลากเมาส์เลือกข้อความบนจอ: (จุดเริ่ม, จุดปลาย) แบบ (แถวนับแต่เปิดหน้าต่าง, ช่อง) เลื่อนจอแล้วยังชี้ที่เดิม
     cwd: String,               // โฟลเดอร์ปัจจุบัน (path เต็ม "" = ราก) แต่ละ terminal มีของตัวเอง แบบ shell ของ Unix
     escape: String,          // รหัสควบคุม VT100 ที่ยังมาไม่ครบ (ขึ้นต้นด้วย ESC)
     saved: Option<Picture>,  // จอเดิมระหว่างที่ vi ใช้ "จอสำรอง" ออกแล้วเอากลับมา
@@ -251,6 +267,10 @@ impl Terminal {
             chars: vec![[BLANK; MAX_COLS]; ROWS],
             marks: vec![[[0; 2]; MAX_COLS]; ROWS],
             colors: vec![[Color::Normal; MAX_COLS]; ROWS],
+            past: VecDeque::new(),
+            pushed: 0,
+            view: 0,
+            dragging_bar: false,
             cols: COLS,
             rows: ROWS,
             width: PIXEL_WIDTH,
@@ -663,6 +683,28 @@ impl Terminal {
                 }
             },
         };
+        // สคริปต์ที่บรรทัดแรกบอกโปรแกรมที่ใช้อ่าน: "#!/home/tom/.apps/python/python3" → python3 ไฟล์นี้ ตัวเลือกเดิม...
+        if elf.starts_with(b"#!") {
+            let first = String::from_utf8_lossy(elf[2..].split(|&b| b == b'\n').next().unwrap_or(&[])).trim().replace("/usr/bin/env ", "");
+            let (reader, options) = first.split_once(' ').unwrap_or((first.as_str(), ""));
+            let program = if reader.starts_with('/') && FS.lock().exists(reader.trim_start_matches('/')) { Some(String::from(reader)) } else { tool(crate::fs::base_name(reader)) };
+            match program {
+                Some(program) if !crate::fs::base_name(&program).contains(' ') => {
+                    let rest = args.split_once(' ').map_or("", |(_, r)| r);
+                    let line = alloc::format!("{} {} /{} {}", crate::fs::base_name(reader), options, self.path(name), rest);
+                    // ตัวอ่านต้องเป็นโปรแกรมจริง ไม่ใช่สคริปต์อีกชั้น (กันวนไม่รู้จบ)
+                    match self.read_program(&program) {
+                        Ok(data) if !data.starts_with(b"#!") => {
+                            self.start_program(&program, &line);
+                            self.quiet = true; // สคริปต์ก็เป็นเครื่องมือ: สำเร็จแล้วไม่ต้องบอก
+                        }
+                        _ => self.error(&alloc::format!("{}: can't run {}", name, reader)),
+                    }
+                }
+                _ => self.error(&alloc::format!("{}: needs {}, which is not installed", name, reader)),
+            }
+            return;
+        }
         let cwd = self.cwd.clone();
         let path = String::from(name);
         let task_name = String::from(args.split_whitespace().next().map_or(name, crate::fs::base_name));
@@ -1039,8 +1081,72 @@ impl Terminal {
         }
     }
 
+    // เก็บแถวบนสุดก่อนที่จะหายไปจากจอ (จอสำรองของ vi ไม่เก็บ)
+    fn keep_top_row(&mut self) {
+        if self.saved.is_some() {
+            return;
+        }
+        let used = (0..self.cols).rev().find(|&c| self.chars[0][c] != BLANK || self.colors[0][c] == Color::Inverse).map_or(0, |c| c + 1);
+        self.past.push_back(Line { chars: self.chars[0][..used].to_vec(), marks: self.marks[0][..used].to_vec(), colors: self.colors[0][..used].to_vec() });
+        self.pushed += 1;
+        if self.view > 0 {
+            self.view += 1; // กำลังอ่านของเก่าอยู่: ภาพที่เห็นไม่ขยับ
+        }
+        if self.past.len() > MAX_PAST {
+            self.past.pop_front();
+        }
+        self.view = self.view.min(self.past.len());
+    }
+
+    // แถวที่ index นับแต่เปิดหน้าต่าง None = เก่าจนลืมแล้ว
+    fn line_at(&self, index: usize) -> Option<(&[Glyph], &[[Glyph; 2]], &[Color])> {
+        if index >= self.pushed {
+            let r = index - self.pushed;
+            return (r < self.rows).then(|| (&self.chars[r][..self.cols], &self.marks[r][..self.cols], &self.colors[r][..self.cols]));
+        }
+        let l = self.past.get((index + self.past.len()).checked_sub(self.pushed)?)?;
+        let n = l.chars.len().min(self.cols);
+        Some((&l.chars[..n], &l.marks[..n], &l.colors[..n]))
+    }
+
+    // เลื่อนดู: ลบ = ขึ้นไปหาของเก่า, บวก = ลงมาหาของใหม่
+    pub fn scroll_view(&mut self, lines: i32) {
+        self.view = (self.view as i64 - lines as i64).clamp(0, self.past.len() as i64) as usize;
+    }
+
+    pub fn wheel(&mut self, lines: i32) {
+        if self.saved.is_some() && self.foreground.is_some() {
+            // โปรแกรมใช้ทั้งจอ (vi, less): ไม่มีของเก่าให้ดู ส่งเป็นลูกศรให้โปรแกรมเลื่อนเอง
+            for _ in 0..lines.unsigned_abs().min(9) {
+                self.key(if lines < 0 { Key::Up } else { Key::Down });
+            }
+        } else {
+            self.scroll_view(lines);
+        }
+    }
+
+    // แถบเลื่อน: (รางทั้งแถบ, ตัวเลื่อน) พิกัดในหน้าต่าง None = ยังไม่มีของเก่า
+    fn bar(&self) -> Option<(Rect, Rect)> {
+        if self.past.is_empty() || self.saved.is_some() {
+            return None;
+        }
+        let track = Rect::new(self.width - BAR_W, 2, BAR_W, self.height - 4);
+        let total = (self.past.len() + self.rows) as i32;
+        let h = (track.h * self.rows as i32 / total).max(28).min(track.h);
+        let y = track.y + (track.h - h) * (self.past.len() - self.view) as i32 / self.past.len() as i32;
+        Some((track, Rect::new(track.x + 2, y, BAR_W - 4, h)))
+    }
+
+    fn drag_bar(&mut self, y: i32) {
+        let Some((track, thumb)) = self.bar() else { return };
+        let room = (track.h - thumb.h).max(1);
+        let at = (y - track.y - thumb.h / 2).clamp(0, room);
+        self.view = self.past.len() - (self.past.len() as i64 * at as i64 / room as i64) as usize;
+    }
+
     // เลื่อนทุกแถวขึ้นหนึ่งแถว แล้วล้างแถวล่างสุด
     fn scroll(&mut self) {
+        self.keep_top_row();
         // copy_within = ก๊อปข้อมูลภายใน array เดียวกัน จากช่วง 1.. ไปเริ่มที่ 0
         self.chars.copy_within(1.., 0);
         self.marks.copy_within(1.., 0);
@@ -1098,6 +1204,22 @@ impl Terminal {
     // ---------- รับแป้นพิมพ์ ----------
 
     pub fn key(&mut self, key: Key) {
+        // Shift+PageUp/PageDown/Home/End เลื่อนดูของเก่า (ตอนไม่มีโปรแกรมใช้จออยู่ ไม่ต้องกด Shift ก็ได้)
+        let shift = crate::keyboard::shift_held();
+        if self.saved.is_none() && (shift || self.foreground.is_none()) {
+            let page = self.rows as i32 - 1;
+            match key {
+                Key::PageUp => return self.scroll_view(-page),
+                Key::PageDown => return self.scroll_view(page),
+                Key::Home if shift => return self.scroll_view(-(MAX_PAST as i32)),
+                Key::End if shift => return self.scroll_view(MAX_PAST as i32),
+                _ => {}
+            }
+        }
+        let copying = key == Key::Ctrl('c') && self.has_selection();
+        if !copying && !matches!(key, Key::LanguageChanged) {
+            self.view = 0; // พิมพ์อะไร = กลับมาที่บรรทัดคำสั่ง
+        }
         let old_len = str_cells(&self.line);
         // มีข้อความที่เลือกอยู่ + Ctrl+C = คัดลอก (แบบ Windows Terminal) ไม่ใช่ยกเลิกบรรทัด
         if key == Key::Ctrl('c') {
@@ -1343,7 +1465,13 @@ impl Terminal {
             "help" => {
                 let _ = write!(self, "{}", HELP);
             }
-            "clear" => self.clear(),
+            "clear" => {
+                self.clear();
+                // แบบ Linux: clear ลบของเก่าที่เลื่อนดูได้ด้วย (Ctrl+L แค่ล้างจอ)
+                self.past.clear();
+                self.view = 0;
+                self.select = None;
+            }
             "echo" => self.echo(args),
             "ls" => self.ls(args),
             "cd" => self.cd(args),
@@ -1720,7 +1848,15 @@ impl Terminal {
             }
             _ if tool(command).is_some() => {
                 let path = tool(command).unwrap_or_default();
-                self.start_program(&path, line);
+                // "python3 -m pip: pip" = คำสั่ง pip คือโปรแกรม python3 ที่มีตัวเลือก -m pip นำหน้า
+                match path.split_once(' ') {
+                    Some((program, options)) => {
+                        let rest = line.strip_prefix(command).unwrap_or("");
+                        let line = alloc::format!("{} {}{}", crate::fs::base_name(program), options, rest);
+                        self.start_program(program, &line);
+                    }
+                    None => self.start_program(&path, line),
+                }
                 self.quiet = true; // เครื่องมือแบบ Unix: สำเร็จแล้วไม่ต้องบอก
             }
             _ if command.contains('/') => self.start_program(command, line), // ./ไฟล์ หรือ /ที่/อยู่ แบบ Unix
@@ -2188,6 +2324,7 @@ impl Terminal {
         // แถวลดลง: ตัดแถวบนสุดทิ้ง ให้บรรทัดที่กำลังพิมพ์ยังอยู่ในจอ
         while self.rows > rows {
             if self.row + 1 >= self.rows {
+                self.keep_top_row();
                 self.chars.remove(0);
                 self.marks.remove(0);
                 self.colors.remove(0);
@@ -2230,15 +2367,28 @@ impl Terminal {
     fn cell_at(&self, x: i32, y: i32) -> (usize, usize) {
         let row = ((y - PADDING).max(0) / GLYPH_HEIGHT as i32) as usize;
         let col = ((x - PADDING).max(0) / GLYPH_WIDTH as i32) as usize;
-        (row.min(self.rows - 1), col.min(self.cols))
+        (self.pushed - self.view + row.min(self.rows - 1), col.min(self.cols))
     }
 
     pub fn press(&mut self, x: i32, y: i32) {
+        self.dragging_bar = x >= self.width - BAR_W && self.bar().is_some();
+        if self.dragging_bar {
+            return self.drag_bar(y);
+        }
         let p = self.cell_at(x, y);
         self.select = Some((p, p));
     }
 
     pub fn drag_to(&mut self, x: i32, y: i32) {
+        if self.dragging_bar {
+            return self.drag_bar(y);
+        }
+        // ลากเลือกเลยขอบบน/ล่าง = เลื่อนตาม
+        if y < 0 {
+            self.scroll_view(-1);
+        } else if y > self.height {
+            self.scroll_view(1);
+        }
         let p = self.cell_at(x, y);
         if let Some((start, _)) = self.select {
             self.select = Some((start, p));
@@ -2270,12 +2420,10 @@ impl Terminal {
             let from = if row == r1 { c1 } else { 0 };
             let to = if row == r2 { c2 } else { self.cols };
             let mut line = String::new();
-            for col in from..to.min(self.cols) {
-                line.push(glyph_char(self.chars[row][col]));
-                for &m in &self.marks[row][col] {
-                    if m != 0 {
-                        line.push(glyph_char(m));
-                    }
+            if let Some((chars, marks, _)) = self.line_at(row) {
+                for col in from..to.min(chars.len()) {
+                    line.push(glyph_char(chars[col]));
+                    line.extend(marks[col].iter().filter(|&&m| m != 0).map(|&m| glyph_char(m)));
                 }
             }
             out.push_str(line.trim_end()); // ช่องว่างท้ายบรรทัดไม่เอา
@@ -2291,10 +2439,11 @@ impl Terminal {
         canvas.fill_rect(Rect::new(x, y, w, h), BACKGROUND);
         let gw = GLYPH_WIDTH as i32;
         let gh = GLYPH_HEIGHT as i32;
+        let top = self.pushed - self.view; // แถวแรกที่เห็น
         if self.selection().is_some() {
             for row in 0..self.rows {
                 for col in 0..self.cols {
-                    if self.selected(row, col) {
+                    if self.selected(top + row, col) {
                         let px = x + PADDING + col as i32 * gw;
                         let py = y + PADDING + row as i32 * gh;
                         canvas.fill_rect(Rect::new(px, py, gw, gh), Rgb(60, 90, 150));
@@ -2303,33 +2452,36 @@ impl Terminal {
             }
         }
         for row in 0..self.rows {
-            for col in 0..self.cols {
-                let ch = self.chars[row][col];
+            let Some((chars, marks, colors)) = self.line_at(top + row) else { continue };
+            for col in 0..chars.len() {
                 let px = x + PADDING + col as i32 * gw;
                 let py = y + PADDING + row as i32 * gh;
-                let color = self.colors[row][col].rgb();
-                if self.colors[row][col] == Color::Inverse {
+                let color = colors[col].rgb();
+                if colors[col] == Color::Inverse {
                     canvas.fill_rect(Rect::new(px, py, gw, gh), Color::Normal.rgb());
                 }
-                if ch != BLANK {
-                    canvas.draw_glyph(px, py, ch, color, None);
+                if chars[col] != BLANK {
+                    canvas.draw_glyph(px, py, chars[col], color, None);
                 }
-                for &mark in &self.marks[row][col] {
+                for &mark in &marks[col] {
                     if mark != 0 {
                         canvas.draw_glyph(px, py, mark, color, None);
                     }
                 }
             }
         }
-        if focused && self.col < self.cols && !self.hide_cursor {
+        if focused && self.col < self.cols && !self.hide_cursor && self.row + self.view < self.rows {
             // เคอร์เซอร์เป็นขีดหนา 2 พิกเซลใต้ตำแหน่งที่จะพิมพ์ตัวถัดไป
             let px = x + PADDING + self.col as i32 * gw;
-            let py = y + PADDING + self.row as i32 * gh + gh - 3;
+            let py = y + PADDING + (self.row + self.view) as i32 * gh + gh - 3;
             canvas.fill_rect(Rect::new(px, py, gw, 2), Color::Normal.rgb());
+        }
+        if let Some((_, thumb)) = self.bar() {
+            let strong = self.view > 0 || self.dragging_bar;
+            canvas.blend_round(Rect::new(x + thumb.x, y + thumb.y, thumb.w, thumb.h), 3, Rgb(255, 255, 255), if strong { 120 } else { 50 });
         }
     }
 }
-
 
 // ให้ write!/writeln! เขียนลง terminal ได้
 impl fmt::Write for Terminal {

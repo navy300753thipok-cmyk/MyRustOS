@@ -6,7 +6,7 @@ work here (tkinter, idlelib, ensurepip, turtledemo, the tests, readline).
 
 Python 3.14.11 (PSF licence), OpenSSL 3.5.10 (Apache 2.0), zlib 1.4 (zlib), expat 2.11.0, libffi 3.8.3, musl 1.2.6 (MIT),
 bzip2 1.0.8, liblzma 5.8.5 (0BSD), mpdecimal 4.0.1 (BSD), ncurses 6.6 (X11), SQLite 3.54.1 (public domain),
-certificates (MPL 2.0).
+certificates (MPL 2.0), pip 26.3 (MIT licence; it contains other projects, and their licences are inside lib/pip.whl).
 
 
 Python

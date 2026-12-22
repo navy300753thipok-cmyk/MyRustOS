@@ -1,5 +1,5 @@
 MYSTORE1
-serial 1797946307
+serial 1797950655
 app calculator
 kind app
 name Calculator
@@ -51,15 +51,15 @@ sha256 c65a44092c5ac7510cd97a74697127ef7b95500042480be9b2a7404a5cf6226a
 app python
 kind tools
 name Python
-about Write and run Python
+about Write and run Python, pip
 by Python.org
-version 3.14.11
+version 3.14.11.1
 color 48 105 152
 accent 255 212 59
 art .....................######.........#.######........########............####......##########.+...###########.++..####........++..###.++++++++++..###.++++++++++...##.+++++++++.......++++............+++++++.........+++++.+..........+++++.....................
-file python-3.14.11.pkg
-size 10483404
-sha256 8c0a282217cc228f4ef3a0bdc1b798ce84dcb2122825cd60bed7138433a92d43
+file python-3.14.11.1.pkg
+size 12364220
+sha256 c38d0403328e2d30e120330af68a6a6f024239303137b51b103cb6e87acc3e5d
 app linux-tools
 kind tools
 name Linux Tools

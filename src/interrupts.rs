@@ -393,6 +393,16 @@ fn exception(frame: &mut InterruptFrame, fx: *mut u8) {
         // page fault: CR2 เก็บ address ที่พยายามเข้าถึงแล้วพลาด
         let address: u64;
         unsafe { asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags)) };
+        if frame.cs & 3 == 3 {
+            // stack ของโปรแกรม Linux โตเกินที่ให้ไว้: เติมหน้า แล้วกลับไปทำคำสั่งเดิมซ้ำ
+            // มาจาก ring 3 = เคอร์เนลไม่ได้ถือกุญแจอะไรอยู่ เปิด interrupt ได้เหมือนใน system call (คอร์อื่นอาจรอเราล้าง TLB)
+            unsafe { asm!("sti", options(nomem, nostack)) };
+            let grown = crate::linux::grow_stack(address, 1);
+            unsafe { asm!("cli", options(nomem, nostack)) };
+            if grown {
+                return;
+            }
+        }
         // เคอร์เนลกำลังอ่านหน่วยความจำของโปรแกรม แต่ thread อื่นของมันเพิ่งคืนหน้านั้นไป: ไม่ใช่ความผิดของเคอร์เนล
         if frame.cs & 3 == 0 && crate::process::fill_hole(address) {
             return;

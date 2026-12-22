@@ -63,7 +63,9 @@ mod socket;
 const PAGE: u64 = 4096;
 const MAP_BASE: u64 = USER_BASE + 0x0800_0000; // mmap เริ่มหาที่ว่างจากตรงนี้ (ต่ำกว่านี้ = ตัวโปรแกรม + brk 128 MiB)
 const STACK_BOTTOM: u64 = USER_BASE + USER_SIZE - LINUX_STACK * PAGE;
-const LINUX_STACK: u64 = STACK_PAGES * 4; // 1 MiB (โปรแกรม Linux ใช้ stack เยอะกว่าของเรา)
+const LINUX_STACK: u64 = STACK_PAGES * 4; // 1 MiB ที่ให้ตั้งแต่เริ่ม
+// stack โตลงมาได้ถึง 8 MiB เท่า Linux: โปรแกรมแตะต่ำกว่าที่มี → page fault → เติมหน้าให้แล้วทำคำสั่งเดิมซ้ำ (grow_stack)
+const STACK_LIMIT: u64 = USER_BASE + USER_SIZE - 2048 * PAGE;
 const MAX_FDS: usize = 256;
 
 // ช่วงหน่วยความจำของโปรแกรม None = มีหน้าที่ไม่มีจริง (ตอบ EFAULT)
@@ -71,7 +73,16 @@ fn user_slice<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
     if length == 0 {
         return Some(&mut []);
     }
-    if process::mapped(address, length) { process::user_slice(address, length) } else { None }
+    if process::mapped(address, length) || grow_stack(address, length) { process::user_slice(address, length) } else { None }
+}
+
+// ช่วงนี้อยู่ในส่วนที่ stack โตได้ไหม ถ้าใช่ขอหน้าให้ (ครั้งละอย่างน้อย 64 KiB จะได้ไม่ fault ทุกหน้า)
+pub fn grow_stack(address: u64, length: u64) -> bool {
+    let Some(end) = address.checked_add(length) else { return false };
+    if address < STACK_LIMIT || address >= STACK_BOTTOM || end > USER_BASE + USER_SIZE || !process::linux_here() {
+        return false;
+    }
+    back(address & !0xFFFF, page_up(end).min(STACK_BOTTOM)) && process::mapped(address, length)
 }
 
 fn page_up(x: u64) -> u64 {
@@ -842,6 +853,10 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
     if path == "proc/self/exe" {
         path = state(|s| s.exe.clone());
     }
+    // pip เรียกตัวโหลดของ musl ตรง ๆ เพื่อถามรุ่น: ใช้ตัวที่อยู่ข้างโปรแกรมที่รันอยู่ ถ้า /lib ไม่มี
+    if path.starts_with("lib/ld-musl-") && !FS.lock().exists(&path) {
+        path = fs::join(fs::parent(&state(|s| s.exe.clone())), fs::base_name(&path));
+    }
     let mut data;
     let mut hops = 0;
     loop {
@@ -964,7 +979,7 @@ fn place(space: &mut AddressSpace, elf: &[u8], base: u64) -> Result<Image, &'sta
             1 if in_memory > 0 => {
                 let bytes = bytes.ok_or(BAD)?;
                 let at = base.checked_add(address).ok_or(BAD)?;
-                if in_file > in_memory || !in_user(at, in_memory) || at + in_memory > STACK_BOTTOM {
+                if in_file > in_memory || !in_user(at, in_memory) || at + in_memory > STACK_LIMIT {
                     return Err("program wants memory outside the user area");
                 }
                 space.copy_in(at, bytes, (in_memory - in_file) as usize).ok_or("not enough memory for this program")?;
@@ -1442,6 +1457,10 @@ fn write(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
             if end > fs::MAX_FILE {
                 return -EFBIG;
             }
+            // เช็กที่ว่างทุก 64 KB ที่โตขึ้น: บอกโปรแกรมตอน write เลย (ENOSPC) ดีกว่ารอพังตอนปิดไฟล์
+            if end > f.data.len() && end >> 16 != f.data.len() >> 16 && !FS.lock().has_room(end) {
+                return errno(FsError::DiskFull);
+            }
             if end > f.data.len() {
                 f.data.resize(end, 0);
             }
@@ -1873,7 +1892,7 @@ fn find_gap(maps: &BTreeMap<u64, u64>, length: u64) -> Option<u64> {
         }
         at = at.max(e);
     }
-    (at + length <= STACK_BOTTOM - 16 * PAGE).then_some(at)
+    (at + length <= STACK_LIMIT - 16 * PAGE).then_some(at)
 }
 
 fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64) -> i64 {
@@ -1894,7 +1913,7 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
         }
     };
     let start = if fixed {
-        if hint % PAGE != 0 || !in_user(hint, length) || hint + length > STACK_BOTTOM {
+        if hint % PAGE != 0 || !in_user(hint, length) || hint + length > STACK_LIMIT {
             return -EINVAL;
         }
         release(hint, hint + length); // ทับของเดิม
@@ -2421,7 +2440,7 @@ fn change_owner(path: &str, uid: u64, gid: u64) -> i64 {
 
 fn limit(what: u64) -> Vec<u8> {
     let value = match what {
-        3 => LINUX_STACK * PAGE,
+        3 => USER_BASE + USER_SIZE - STACK_LIMIT,
         7 => MAX_FDS as u64,
         _ => u64::MAX,
     };

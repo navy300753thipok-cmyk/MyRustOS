@@ -146,7 +146,7 @@ APPS = [
     ("calendar", "Calendar", "Month view, any year", "1.3.0", (222, 72, 72), (255, 150, 140), CALENDAR),
     ("clock", "Clock", "Clock and stopwatch", "1.2.0", (24, 160, 140), (230, 90, 80), CLOCK),
     ("curl", "curl", "Download from the Terminal", "8.24.0", (20, 60, 90), (110, 220, 200), CURL),
-    ("python", "Python", "Write and run Python", "3.14.11", (48, 105, 152), (255, 212, 59), PYTHON),
+    ("python", "Python", "Write and run Python, pip", "3.14.11.1", (48, 105, 152), (255, 212, 59), PYTHON),
     ("linux-tools", "Linux Tools", "sh, vi, grep, find, awk", "1.38.0.1", (52, 58, 78), (120, 230, 140), TOOLS),
 ]
 

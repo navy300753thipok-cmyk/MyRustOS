@@ -46,7 +46,9 @@ PYTHON = {
         "lib/libmpdec.so.4": "usr/lib/libmpdec.so.4.0.1", "lib/libncursesw.so.6": "usr/lib/libncursesw.so.6.6", "lib/libpanelw.so.6": "usr/lib/libpanelw.so.6.6",
         "lib/libsqlite3.so.0": "usr/lib/libsqlite3.so.3.54.1", "terminfo/l/linux": "etc/terminfo/l/linux",
     },
-    "commands": "python3: python3 python\nenv PYTHONHOME=$HERE\nenv PYTHONDONTWRITEBYTECODE=1\nenv SSL_CERT_FILE=$HERE/cert.pem\n"
+    "commands": "python3: python3 python\npython3 -m pip: pip pip3\nenv PYTHONHOME=$HERE\nenv PYTHONDONTWRITEBYTECODE=1\nenv SSL_CERT_FILE=$HERE/cert.pem\n"
+                # pip installs into the home folder, so an update of this package does not remove what was installed
+                "env PYTHONUSERBASE=$HOME/.local\nenv PIP_USER=1\nenv PIP_NO_CACHE_DIR=1\nenv PIP_DISABLE_PIP_VERSION_CHECK=1\n"
                 "env TERMINFO=$HERE/terminfo\nenv LD_LIBRARY_PATH=$HERE/lib\n",
 }
 # parts of the standard library that cannot work here or only test Python itself
@@ -78,6 +80,10 @@ def add_python(files, apk):
             module = os.path.basename(path).split(".")[0]
             if not module.startswith(NO_MODULES):
                 files[f"lib/python3.14/lib-dynload/{module}.so"] = data
+    # pip: the wheel that comes with Python (ensurepip), used as it is; the .pth file puts it on the path of Python
+    wheel = [p for p in apk if "/ensurepip/_bundled/pip-" in p]
+    files["lib/pip.whl"] = apk[wheel[0]]
+    files["lib/python3.14/site-packages/pip.pth"] = b"../../pip.whl\n"
     # the modules written in Python: one zip, which Python can import from
     packed = io.BytesIO()
     with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:

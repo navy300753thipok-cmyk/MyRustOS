@@ -53,6 +53,7 @@ mod art;
 mod anim;
 mod letters;
 mod smooth;
+mod syntax;
 mod theme;
 mod theme_choice;
 mod heap;
@@ -136,19 +137,23 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
 
     // เปิดดิสก์: มีข้อมูลเดิมก็โหลดกลับมา ไม่มี (ดิสก์ใหม่) ก็ใส่ไฟล์ตัวอย่างแล้วบันทึก
     match storage::mount() {
-        storage::Mounted::Loaded(data) => {
-            if fs::FS.lock().load_bytes(&data) {
-                serial_println!("disk: loaded {} files ({} bytes)", fs::FS.lock().count(), data.len());
+        storage::Mounted::Loaded(mut data) => {
+            if fs::FS.lock().load(|n| data.take(n)) {
+                serial_println!("disk: loaded {} files ({} bytes)", fs::FS.lock().count(), storage::info().map_or(0, |d| d.used));
             } else {
                 serial_println!("disk: data is damaged, starting fresh");
                 fs::FS.lock().seed();
             }
         }
-        storage::Mounted::Recovered(data) => {
+        storage::Mounted::Recovered(mut data) => {
             serial_println!("disk: latest save was damaged, using the save before it");
-            if !fs::FS.lock().load_bytes(&data) {
+            if !fs::FS.lock().load(|n| data.take(n)) {
                 fs::FS.lock().seed();
             }
+        }
+        storage::Mounted::TooBig => {
+            serial_println!("disk: not loaded and not touched - files live in RAM only");
+            fs::FS.lock().seed();
         }
         storage::Mounted::Damaged => {
             serial_println!("disk: all saved data is damaged, starting fresh");
