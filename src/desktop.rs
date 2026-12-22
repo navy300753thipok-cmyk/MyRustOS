@@ -23,14 +23,12 @@ use crate::files::{self, Files};
 use crate::fs::FS;
 use crate::gfx::{text_width, Canvas, Rect, Rgb, ARROW, ARROW_HEIGHT, ARROW_WIDTH};
 use crate::keyboard::Key;
-use crate::mines::{self, Mines};
 use crate::settings::{self, Page, Settings};
 use crate::taskman::{self, TaskManager, WindowInfo};
 use crate::mouse::MouseEvent;
 use crate::net;
 use crate::port::{outb, outw};
 use crate::rtc::{self, DateTime};
-use crate::snake::{self, Snake};
 use crate::spin::SpinLock;
 use crate::strbuf::StrBuf;
 use crate::terminal::{self, Request, Terminal};
@@ -81,10 +79,8 @@ enum App {
     Terminal(Terminal),
     Files(Files),
     Editor(Editor),
-    Snake(Snake),
     Calculator(Calculator),
     TaskManager(TaskManager),
-    Mines(Mines),
     Calendar(Calendar),
     Clock(Clock),
     Browser(Browser),
@@ -99,10 +95,8 @@ enum AppKind {
     Terminal,
     Files,
     Editor,
-    Snake,
     Calculator,
     TaskManager,
-    Mines,
     Calendar,
     Clock,
     Browser,
@@ -124,10 +118,8 @@ impl AppKind {
             AppKind::Terminal => "Terminal",
             AppKind::Files => "Files",
             AppKind::Editor => "Text Editor",
-            AppKind::Snake => "Snake",
             AppKind::Calculator => "Calculator",
             AppKind::TaskManager => "Task Manager",
-            AppKind::Mines => "Minesweeper",
             AppKind::Calendar => "Calendar",
             AppKind::Clock => "Clock",
             AppKind::Browser => "Browser",
@@ -150,8 +142,6 @@ impl AppKind {
             AppKind::Clock => (Rgb(30, 150, 140), 'O'),
             AppKind::TaskManager => (Rgb(60, 160, 90), '%'),
             AppKind::Settings => (Rgb(96, 104, 122), '#'),
-            AppKind::Snake => (Rgb(90, 170, 60), 'S'),
-            AppKind::Mines => (Rgb(120, 120, 134), '*'),
             AppKind::Viewer => (Rgb(190, 70, 150), 'P'),
             AppKind::Web => (Rgb(16, 140, 120), 'W'),
             AppKind::User => (Rgb(110, 90, 200), 'C'),
@@ -169,7 +159,7 @@ enum MenuAction {
 }
 
 // รายการในเมนู Start (ชื่อสั้นให้พอดีช่องในตาราง)
-const START_APPS: [(&str, MenuAction); 12] = [
+const START_APPS: [(&str, MenuAction); 10] = [
     ("Terminal", MenuAction::Open(AppKind::Terminal)),
     ("Browser", MenuAction::Open(AppKind::Browser)),
     ("Files", MenuAction::Open(AppKind::Files)),
@@ -179,8 +169,6 @@ const START_APPS: [(&str, MenuAction); 12] = [
     ("Clock", MenuAction::Open(AppKind::Clock)),
     ("Tasks", MenuAction::Open(AppKind::TaskManager)),
     ("Settings", MenuAction::Open(AppKind::Settings)),
-    ("Snake", MenuAction::Open(AppKind::Snake)),
-    ("Mines", MenuAction::Open(AppKind::Mines)),
     ("Wallpaper", MenuAction::NextWallpaper),
 ];
 
@@ -363,7 +351,7 @@ struct DesktopIcon {
 }
 
 // แอปที่ปักไว้ใน Dock (หน้าต่างของแอปอื่นที่เปิดอยู่ต่อท้ายให้เอง)
-const DOCK_APPS: [AppKind; 12] = [
+const DOCK_APPS: [AppKind; 10] = [
     AppKind::Files,
     AppKind::Terminal,
     AppKind::Web,
@@ -374,8 +362,6 @@ const DOCK_APPS: [AppKind; 12] = [
     AppKind::Clock,
     AppKind::TaskManager,
     AppKind::Settings,
-    AppKind::Snake,
-    AppKind::Mines,
 ];
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -685,8 +671,6 @@ impl Desktop {
                 let path = crate::fs::join(&self.home, "untitled.txt");
                 self.open_editor(&path)
             }
-            AppKind::Snake => self.open_window(kind, "Snake", App::Snake(Snake::new()), snake::PIXEL_WIDTH, snake::PIXEL_HEIGHT),
-            AppKind::Mines => self.open_window(kind, "Minesweeper", App::Mines(Mines::new()), mines::PIXEL_WIDTH, mines::PIXEL_HEIGHT),
             AppKind::Calendar => {
                 self.open_window(kind, "Calendar", App::Calendar(Calendar::new()), calendar::PIXEL_WIDTH, calendar::PIXEL_HEIGHT)
             }
@@ -1453,7 +1437,6 @@ impl Desktop {
                                 }
                             }
                             App::Calculator(calc) => calc.click(cx, cy),
-                            App::Mines(m) => m.click(cx, cy),
                             App::Calendar(cal) => cal.click(cx, cy),
                             App::Clock(clock) => clock.click(cx, cy),
                             App::Browser(b) => {
@@ -1473,7 +1456,6 @@ impl Desktop {
                                 win.title = v.title();
                                 title_changed = true;
                             }
-                            _ => {}
                         }
                     }
                     if select {
@@ -1577,7 +1559,6 @@ impl Desktop {
     }
 
     // คลิกขวา: เปิดเมนูตามสิ่งที่ชี้ (พื้นหลัง, ไอคอน, แถบชื่อหน้าต่าง, ปุ่มบน taskbar)
-    // ในแอป Minesweeper = ปักธง
     fn right_click(&mut self) {
         let (x, y) = (self.pointer_x, self.pointer_y);
         if self.switcher.is_some() || self.drag.is_some() {
@@ -1664,7 +1645,6 @@ impl Desktop {
             } else if content.contains(x, y) {
                 let mut files_menu = None;
                 match self.windows.get_mut(slot) {
-                    Some(Some(Window { app: App::Mines(m), .. })) => m.right_click(x - content.x, y - content.y),
                     Some(Some(Window { app: App::Files(f), .. })) => files_menu = f.right_click(x - content.x, y - content.y),
                     _ => {}
                 }
@@ -1862,9 +1842,7 @@ impl Desktop {
                     close = e.wants_close;
                     files_changed = core::mem::take(&mut e.saved);
                 }
-                App::Snake(s) => s.key(key),
                 App::Calculator(c) => c.key(key),
-                App::Mines(m) => m.key(key),
                 App::Calendar(cal) => cal.key(key),
                 App::Clock(clock) => clock.key(key),
                 App::Viewer(v) => {
@@ -1923,10 +1901,8 @@ impl Desktop {
                 self.open_editor(&name)
             }
             Some(Request::View(path)) => self.open_path(&path),
-            Some(Request::Snake) => self.open(AppKind::Snake),
             Some(Request::Calculator) => self.open(AppKind::Calculator),
             Some(Request::TaskManager) => self.open(AppKind::TaskManager),
-            Some(Request::Mines) => self.open(AppKind::Mines),
             Some(Request::Calendar) => self.open(AppKind::Calendar),
             Some(Request::Clock) => self.open(AppKind::Clock),
             Some(Request::Wallpaper(index)) => self.set_wallpaper(index),
@@ -1971,7 +1947,6 @@ impl Desktop {
     // ---------- แอปที่ขยับเองตามเวลา ----------
 
     pub fn animate(&mut self, now: u64) {
-        let focused = self.active_window();
         let mut changed = NO_RECT;
         let mut title_changed = false;
         // Task Manager ต้องรู้ว่ามีหน้าต่างอะไรบ้าง: รวบรวมก่อน (ข้างในลูปยืม windows แบบแก้ไขอยู่ ถามซ้อนไม่ได้)
@@ -1984,10 +1959,9 @@ impl Desktop {
             }
         }
         // iter_mut = ไล่ดูทุกตัวแบบแก้ไขได้ (ช่องที่เป็น None คือหน้าต่างที่ปิดไปแล้ว ข้ามไป)
-        for (slot, win) in self.windows.iter_mut().enumerate() {
+        for win in self.windows.iter_mut() {
             let Some(win) = win else { continue };
             let moved = match &mut win.app {
-                App::Snake(game) => game.update(now, focused == Some(slot)),
                 App::Calculator(calc) => calc.update(now),
                 App::TaskManager(t) => {
                     let due = t.due(now);
@@ -1997,7 +1971,6 @@ impl Desktop {
                     due
                 }
                 App::Settings(s) => s.update(now),
-                App::Mines(m) => m.update(now),
                 App::Clock(clock) => clock.update(now),
                 App::Viewer(v) => v.update(now),
                 App::Web(w) => {
@@ -3529,11 +3502,9 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
             App::Terminal(t) => t.draw(c, content.x, content.y, focused),
             App::Files(f) => f.draw(c, content),
             App::Editor(e) => e.draw(c, content.x, content.y, focused),
-            App::Snake(s) => s.draw(c, content.x, content.y),
             App::Calculator(calc) => calc.draw(c, content.x, content.y),
             App::TaskManager(t) => t.draw(c, content.x, content.y),
             App::Settings(s) => s.draw(c, content.x, content.y),
-            App::Mines(m) => m.draw(c, content.x, content.y),
             App::Calendar(cal) => cal.draw(c, content.x, content.y),
             App::Clock(clock) => clock.draw(c, content.x, content.y),
             App::Browser(b) => b.draw(c, content.x, content.y, focused),

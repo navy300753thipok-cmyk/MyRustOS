@@ -90,7 +90,6 @@ const HELP: &str = "Commands:
   int3, crash       test CPU exceptions (crash stops the OS!)
   edit FILE         open FILE in the text editor
   view PICTURE      show a PNG/JPEG/BMP picture (Left/Right = next picture)
-  snake             play snake
   calc [EXPR]       calculate, e.g. calc (2+3)*4/3  (no EXPR = open app)
 Background jobs (run while you keep working):
   primes N, sleep N, spin, crashjob, panicjob
@@ -102,7 +101,7 @@ Disks: mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writin
 Sound (PC speaker): beep [HZ] [MS], play [NOTES]  e.g. play C D E F G:2 - C5
 User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint (C), lua [FILE]  or  run FILE [ARGS]  (Ctrl+C stops)
-Apps: cal [M Y], calendar, clock, mines, wallpaper [NAME]
+Apps: cal [M Y], calendar, clock, wallpaper [NAME]
 Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], browser [URL], web [URL]
 Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears
 Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
@@ -111,8 +110,8 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "snake", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "mount",
-    "crashjob", "panicjob", "cal", "calendar", "clock", "mines", "wallpaper",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "mount",
+    "crashjob", "panicjob", "cal", "calendar", "clock", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
 
@@ -122,10 +121,8 @@ const MAX_HISTORY: usize = 100;
 // สิ่งที่ terminal ขอให้ desktop ทำแทน (terminal เปิดหน้าต่างเองไม่ได้ เพราะอยู่ข้างใน desktop)
 pub enum Request {
     Edit(String),
-    Snake,
     Calculator,
     TaskManager,
-    Mines,
     Calendar,
     Clock,
     Wallpaper(usize),
@@ -1158,7 +1155,6 @@ impl Terminal {
                     self.request = Some(Request::View(path));
                 }
             }
-            "snake" => self.request = Some(Request::Snake),
             "calc" => {
                 if args.is_empty() {
                     self.request = Some(Request::Calculator);
@@ -1179,7 +1175,6 @@ impl Terminal {
             "ps" => self.ps(),
             "calendar" => self.request = Some(Request::Calendar),
             "clock" => self.request = Some(Request::Clock),
-            "mines" => self.request = Some(Request::Mines),
             "cal" => self.cal(args),
             "wallpaper" => {
                 if args.is_empty() {

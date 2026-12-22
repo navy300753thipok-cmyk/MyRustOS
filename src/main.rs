@@ -37,7 +37,6 @@ mod calendar;
 mod clock;
 mod css;
 mod fat;
-mod mines;
 mod wallpaper;
 mod jobs;
 mod taskman;
@@ -75,7 +74,6 @@ mod pic;
 mod port;
 mod ps2;
 mod rtc;
-mod snake;
 mod sound;
 mod storage;
 mod tasks;
@@ -341,7 +339,7 @@ fn run_desktop(screen: Screen) -> ! {
             desktop.tick();
         }
 
-        // ให้แอปที่เคลื่อนไหวเอง (เกมงู) ขยับตามเวลา
+        // ให้แอปที่เคลื่อนไหวเอง (นาฬิกา กราฟ) ขยับตามเวลา
         desktop.animate(now);
 
         desktop.present(&screen);
