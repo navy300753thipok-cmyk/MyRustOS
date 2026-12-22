@@ -208,6 +208,19 @@ struct Pipe {
     pid: u32,
     output: String,
     input: VecDeque<u8>,
+    ready: VecDeque<u8>, // บรรทัดที่กด Enter แล้วแต่โปรแกรมยังอ่านไม่หมด (อ่านทีละไม่กี่ไบต์ก็ได้)
+    size: (u16, u16),    // แถว, ช่อง ของหน้าต่าง terminal
+}
+
+// terminal บอกขนาดตัวเอง (โปรแกรมถามได้ จะได้ตัดบรรทัดถูก)
+pub fn set_size(pid: u32, rows: u16, columns: u16) {
+    if let Some(p) = PIPES.lock().iter_mut().find(|p| p.pid == pid) {
+        p.size = (rows, columns);
+    }
+}
+
+pub fn size(pid: u32) -> (u16, u16) {
+    PIPES.lock().iter().find(|p| p.pid == pid).map_or((22, 72), |p| p.size)
 }
 
 static PIPES: SpinLock<Vec<Pipe>> = SpinLock::new(Vec::new());
@@ -245,7 +258,29 @@ pub fn print(pid: u32, bytes: &[u8]) {
 
 // มีคนพิมพ์ครบบรรทัดรอให้อ่านไหม
 pub fn has_line(pid: u32) -> bool {
-    PIPES.lock().iter().any(|p| p.pid == pid && p.input.iter().any(|&b| b == b'\n' || b == b'\r'))
+    PIPES.lock().iter().any(|p| p.pid == pid && (!p.ready.is_empty() || p.input.iter().any(|&b| b == b'\n' || b == b'\r')))
+}
+
+pub fn has_key(pid: u32) -> bool {
+    PIPES.lock().iter().any(|p| p.pid == pid && !(p.input.is_empty() && p.ready.is_empty()))
+}
+
+// แบบ "raw": ได้แป้นทันทีที่กด ไม่รอ Enter ไม่ขึ้นจอให้ (shell และ editor วาดเอง)
+pub fn read_keys(pid: u32, buffer: &mut [u8]) -> i64 {
+    loop {
+        if let Some(p) = PIPES.lock().iter_mut().find(|p| p.pid == pid) {
+            let from = if p.ready.is_empty() { &mut p.input } else { &mut p.ready };
+            let n = from.len().min(buffer.len());
+            if n > 0 {
+                buffer.iter_mut().zip(from.drain(..n)).for_each(|(o, b)| *o = b);
+                return n as i64;
+            }
+        }
+        if tasks::should_stop() {
+            tasks::end(Exit::Stopped, Some(String::from("stopped")));
+        }
+        tasks::sleep(1);
+    }
 }
 
 pub fn forget(pid: u32) {
@@ -364,7 +399,7 @@ fn flush_all(pid: u32) {
 // งาน (task) ของโปรแกรมเรียกฟังก์ชันนี้: โหลด ELF แล้วกระโดดเข้า ring 3 (ไม่กลับมาอีก ยกเว้นโหลดไม่สำเร็จ)
 pub fn run(elf: Vec<u8>, cwd: String, args: String) -> String {
     let pid = tasks::current_id();
-    PIPES.lock().push(Pipe { pid, output: String::new(), input: VecDeque::new() });
+    PIPES.lock().push(Pipe { pid, output: String::new(), input: VecDeque::new(), ready: VecDeque::new(), size: (22, 72) });
     if crate::linux::is_linux(&elf) {
         return match crate::linux::prepare(&elf, &cwd, &args) {
             Ok((space, entry, rsp)) => {
@@ -559,7 +594,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         11 => {
             let Some(buffer) = user_slice(b, c) else { return -EINVAL };
             if a == 0 {
-                return read_line(pid, buffer);
+                return read_line(pid, buffer, true);
             }
             with_proc(pid, |p| match p.files.get_mut(a as usize) {
                 Some(Some(f)) if f.readable => {
@@ -1142,11 +1177,16 @@ fn add_file(pid: u32, file: OpenFile) -> i64 {
 // อ่านแป้นพิมพ์ทีละบรรทัดแบบ terminal ของ Unix ("cooked mode"): พิมพ์อะไรขึ้นจอ (echo), Backspace ลบ,
 // ได้บรรทัดครบ (Enter) ค่อยส่งให้โปรแกรม ระหว่างรอหลับไปก่อน ไม่กิน CPU
 // (terminal ส่งแต่ละตัวอักษรมาทั้งตัว ไทย 3 ไบต์มาพร้อมกัน จึงแปลงเป็นข้อความได้ทันที)
-pub fn read_line(pid: u32, buffer: &mut [u8]) -> i64 {
+pub fn read_line(pid: u32, buffer: &mut [u8], show: bool) -> i64 {
     let mut line: Vec<u8> = Vec::new();
     loop {
-        let mut done = false;
         if let Some(p) = PIPES.lock().iter_mut().find(|p| p.pid == pid) {
+            if !p.ready.is_empty() {
+                let n = p.ready.len().min(buffer.len());
+                buffer.iter_mut().zip(p.ready.drain(..n)).for_each(|(o, b)| *o = b);
+                return n as i64;
+            }
+            let mut done = false;
             let mut echo: Vec<u8> = Vec::new();
             while let Some(byte) = p.input.pop_front() {
                 match byte {
@@ -1169,20 +1209,22 @@ pub fn read_line(pid: u32, buffer: &mut [u8]) -> i64 {
                         done = true;
                         break;
                     }
-                    _ => {
+                    _ if line.len() < 4096 => {
                         line.push(byte);
                         echo.push(byte);
                     }
+                    _ => {}
                 }
             }
-            if !echo.is_empty() && p.output.len() < 64 * 1024 {
+            if done {
+                p.ready.extend(line.drain(..)); // รอบหน้าของ loop ส่งให้โปรแกรมเท่าที่มันขอ
+            }
+            if show && !echo.is_empty() && p.output.len() < 64 * 1024 {
                 p.output.push_str(&String::from_utf8_lossy(&echo));
             }
         }
-        if done || line.len() >= buffer.len() {
-            let n = line.len().min(buffer.len());
-            buffer[..n].copy_from_slice(&line[..n]);
-            return n as i64;
+        if has_line(pid) {
+            continue;
         }
         if tasks::should_stop() {
             tasks::end(Exit::Stopped, Some(String::from("stopped")));

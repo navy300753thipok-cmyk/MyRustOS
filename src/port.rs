@@ -32,3 +32,17 @@ pub fn inw(port: u16) -> u16 {
     unsafe { asm!("in ax, dx", out("ax") value, in("dx") port, options(nomem, nostack, preserves_flags)) }
     value
 }
+
+// อ่าน/เขียนหลายคำติดกันด้วยคำสั่งเดียว (rep insw / rep outsw): CPU วนให้เอง
+// ใน QEMU เร็วกว่าวนเองมาก เพราะทุกคำสั่ง I/O ต้องออกจาก CPU จริงไปหา QEMU หนึ่งรอบ
+pub fn read_words(port: u16, buffer: &mut [u8]) {
+    unsafe {
+        asm!("rep insw", in("dx") port, inout("rdi") buffer.as_mut_ptr() => _, inout("rcx") buffer.len() / 2 => _, options(nostack, preserves_flags))
+    }
+}
+
+pub fn write_words(port: u16, buffer: &[u8]) {
+    unsafe {
+        asm!("rep outsw", in("dx") port, inout("rsi") buffer.as_ptr() => _, inout("rcx") buffer.len() / 2 => _, options(nostack, preserves_flags, readonly))
+    }
+}

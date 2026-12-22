@@ -7,7 +7,7 @@
 //   พอเรียก ExitBootServices แล้ว firmware ถอยออก เครื่องเป็นของเราคนเดียว (ห้ามเรียกบริการอีก)
 // - งานของตัวบูตนี้ = ทำหน้าที่แทน GRUB:
 //   1) ก๊อปเคอร์เนล (ไฟล์ ELF ที่ฝังไว้ในตัวเรา) ไปวางที่ 16 MiB ตามที่เคอร์เนลถูกลิงก์ไว้ (linker.ld)
-//   2) ตั้งจอ 1024x768 ผ่าน GOP (Graphics Output Protocol)
+//   2) ตั้งจอ 1920x1080 ผ่าน GOP (Graphics Output Protocol)
 //   3) ขอแผนที่หน่วยความจำ แล้ว ExitBootServices
 //   4) เขียน "ข้อมูลบูต" ในรูปแบบเดียวกับ multiboot2 (จอ + แผนที่หน่วยความจำ) เคอร์เนลจะได้ไม่ต้องรู้ว่าบูตมาทางไหน
 //   5) กระโดดไปที่ _start64 ในเคอร์เนล (ทางเข้าแบบ 64 บิต ดู boot.s)
@@ -300,7 +300,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     let one_core = wants_one_core(st);
     let rsdp = find_rsdp(st);
 
-    // 2) จอ: หา GOP แล้วเลือกโหมด 1024x768 (ถ้ามี) ไม่งั้นโหมดใหญ่สุดที่ไม่เกิน 1920x1200
+    // 2) จอ: หา GOP แล้วเลือกโหมด 1920x1080 (ถ้ามี) ไม่งั้นโหมดใหญ่สุดที่ไม่เกิน 1920x1200
     let locate = boot_fn!(st, LOCATE_PROTOCOL, extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status);
     let mut gop: *mut c_void = null_mut();
     if locate(&GOP_GUID, null_mut(), &mut gop) != SUCCESS || gop.is_null() {
@@ -319,7 +319,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
             if format > 2 || w > 1920 || h > 1200 || w < 800 {
                 continue;
             }
-            let score = if w == 1024 && h == 768 { u32::MAX } else { w * h };
+            let score = if w == 1920 && h == 1080 { u32::MAX } else { w * h };
             if best.map_or(true, |(_, s)| score > s) {
                 best = Some((m, score));
             }

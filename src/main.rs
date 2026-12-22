@@ -43,6 +43,7 @@ mod jobs;
 mod taskman;
 mod settings;
 mod desktop;
+mod display;
 mod editor;
 mod font;
 mod font_thai;
@@ -297,7 +298,8 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
 
 // ---------- desktop แบบกราฟิก ----------
 // -> ! = ฟังก์ชันนี้ไม่มีวันจบ (วนรับเหตุการณ์ไปตลอด)
-fn run_desktop(screen: Screen) -> ! {
+fn run_desktop(mut screen: Screen) -> ! {
+    display::init(screen.width(), screen.height());
     let mouse_ok = ps2::init_mouse();
     serial_println!(
         "mouse: {}",
@@ -359,6 +361,11 @@ fn run_desktop(screen: Screen) -> ! {
         // ให้แอปที่เคลื่อนไหวเอง (นาฬิกา กราฟ) ขยับตามเวลา
         desktop.animate(now);
 
+        // มีคนเลือกความละเอียดใหม่ (Settings > Display หรือค่าที่จำไว้ตอนล็อกอิน)
+        if let Some((width, height)) = display::take_request() {
+            screen = screen.resized(width, height);
+            desktop.screen_resized(width, height);
+        }
         desktop.present(&screen);
 
         // ไม่มีงานแล้ว: หลับจนกว่าจะมี interrupt (timer ปลุกอย่างช้า 1/100 วินาที)

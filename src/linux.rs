@@ -98,6 +98,7 @@ struct State {
     maps: BTreeMap<u64, u64>, // ช่วงที่ mmap จองไว้: ต้น → ท้าย
     fds: Vec<Option<Fd>>,
     umask: u16,
+    terminal: u32, // ธงของ terminal (termios c_lflag): บิต 1 = รับทีละบรรทัด, บิต 3 = ขึ้นจอให้
 }
 
 static STATES: SpinLock<Vec<State>> = SpinLock::new(Vec::new());
@@ -236,8 +237,21 @@ fn place(space: &mut AddressSpace, elf: &[u8], base: u64) -> Result<Image, &'sta
 // แยกบรรทัดคำสั่งเป็นคำ ("..." และ '...' = คำเดียว)
 fn split_words(line: &str) -> Vec<String> {
     let (mut words, mut word, mut quote, mut any) = (Vec::new(), String::new(), None, false);
-    for c in line.chars() {
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
         match quote {
+            // \ = เอาตัวถัดไปตามตัวอักษร (ใน '...' ไม่มีความหมายพิเศษ, ใน "..." เฉพาะหน้า " และ \)
+            None if c == '\\' => {
+                word.extend(chars.next());
+                any = true;
+            }
+            Some('"') if c == '\\' => match chars.next() {
+                Some(next @ ('"' | '\\')) => word.push(next),
+                next => {
+                    word.push(c);
+                    word.extend(next);
+                }
+            },
             Some(q) if c == q => quote = None,
             Some(_) => word.push(c),
             None if c == '"' || c == '\'' => (quote, any) = (Some(c), true),
@@ -340,7 +354,7 @@ pub fn prepare(elf: &[u8], cwd: &str, line: &str) -> Result<(AddressSpace, u64, 
     let brk = page_up(program.end);
     let terminal = || Some(Fd { object: Object::Terminal, cloexec: false, flags: 2 });
     let pid = tasks::current_id();
-    STATES.lock().push(State { pid, cwd: String::from(cwd), exe, brk_start: brk, brk, maps, fds: alloc::vec![terminal(), terminal(), terminal()], umask: 0o022 });
+    STATES.lock().push(State { pid, cwd: String::from(cwd), exe, brk_start: brk, brk, maps, fds: alloc::vec![terminal(), terminal(), terminal()], umask: 0o022, terminal: 0x8A3B });
     Ok((space, start, rsp))
 }
 
@@ -416,6 +430,15 @@ fn special(path: &str) -> Option<Object> {
     })
 }
 
+// โฟลเดอร์ที่ไม่มีอยู่จริงบนดิสก์: ชื่อของข้างใน
+fn special_folder(path: &str) -> Option<&'static [&'static str]> {
+    match path {
+        "dev" => Some(&["null", "random", "tty", "urandom", "zero"]),
+        "proc" => Some(&["cpuinfo", "loadavg", "meminfo", "mounts", "uptime", "version"]),
+        _ => None,
+    }
+}
+
 // ไฟล์ใน /proc ที่สร้างขึ้นตอนถูกอ่าน
 fn proc_file(path: &str) -> Option<String> {
     let memory = crate::heap::stats();
@@ -444,13 +467,14 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
     let (create, only_new, truncate) = (flags & 0x40 != 0, flags & 0x80 != 0, flags & 0x200 != 0);
     let (is_dir, exists) = {
         let fs = FS.lock();
-        (path.is_empty() || fs.is_dir(&path), fs.exists(&path))
+        (path.is_empty() || special_folder(&path).is_some() || fs.is_dir(&path), fs.exists(&path))
     };
     if is_dir {
         if writable || create {
             return -EISDIR;
         }
-        if let Err(e) = FS.lock().check(&path, fs::R) {
+        let allowed = if special_folder(&path).is_some() { Ok(()) } else { FS.lock().check(&path, fs::R) };
+        if let Err(e) = allowed {
             return errno(e);
         }
         return add_fd(Object::Folder { path, at: Arc::new(SpinLock::new(0)) }, flags, 0);
@@ -508,7 +532,11 @@ fn read(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
         return 0;
     }
     match object {
-        Object::Terminal => process::read_line(tasks::current_process(), out),
+        Object::Terminal => {
+            let flags = state(|s| s.terminal);
+            let pid = tasks::current_process();
+            if flags & 2 != 0 { process::read_line(pid, out, flags & 8 != 0) } else { process::read_keys(pid, out) }
+        }
         Object::File(file) => {
             let mut f = file.lock();
             if !f.readable {
@@ -710,8 +738,8 @@ fn stat_path(path: &str) -> Result<Stat, i64> {
     if let Some(text) = proc_file(path) {
         return Ok(Stat { mode: 0o100444, size: text.len() as u64, uid: 0, gid: 0, inode: inode(path) });
     }
-    if path.is_empty() {
-        return Ok(Stat { mode: 0o040755, size: 4096, uid: 0, gid: 0, inode: 2 });
+    if path.is_empty() || special_folder(path).is_some() {
+        return Ok(Stat { mode: 0o040755, size: 4096, uid: 0, gid: 0, inode: inode(path) });
     }
     let e = FS.lock().stat(path).map_err(errno)?;
     let kind = if e.is_dir { 0o040000 } else { 0o100000 };
@@ -786,6 +814,7 @@ fn stat_at(folder: u64, name: u64, flags: u64) -> Result<Stat, i64> {
 fn list_folder(fd: u64, address: u64, room: u64) -> i64 {
     let Some(Object::Folder { path, at }) = object(fd) else { return -ENOTDIR };
     let mut names: Vec<(String, u8)> = alloc::vec![(String::from("."), 4), (String::from(".."), 4)];
+    names.extend(special_folder(&path).unwrap_or(&[]).iter().map(|n| (String::from(*n), if path == "dev" { 2 } else { 8 })));
     names.extend(FS.lock().list_dir(&path).into_iter().map(|e| (e.name, if e.is_dir { 4 } else { 8 })));
     let mut out = Vec::new();
     let mut i = *at.lock();
@@ -820,7 +849,7 @@ fn access(folder: u64, name: u64, mode: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if path.is_empty() || special(&path).is_some() || proc_file(&path).is_some() {
+    if path.is_empty() || special_folder(&path).is_some() || special(&path).is_some() || proc_file(&path).is_some() {
         return 0;
     }
     let fs = FS.lock();
@@ -836,14 +865,27 @@ fn control(fd: u64, request: u64, argument: u64) -> i64 {
         // TCGETS: ถามว่าเป็น terminal ไหม (isatty) ตอบค่ามาตรฐาน: รับทีละบรรทัด มี echo
         (Some(Object::Terminal), 0x5401) => {
             let mut t = [0u8; 36];
-            for (i, v) in [0x500u32, 0x5, 0xBF, 0x8A3B].into_iter().enumerate() {
+            for (i, v) in [0x500u32, 0x5, 0xBF, state(|s| s.terminal)].into_iter().enumerate() {
                 t[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
+            t[17 + 6] = 1; // VMIN: อ่านได้ตั้งแต่หนึ่งแป้น
             put(argument, &t)
         }
-        (Some(Object::Terminal), 0x5402..=0x5404 | 0x5410) => 0, // ตั้งค่า terminal / กลุ่มงาน: รับไว้เฉย ๆ
+        // TCSETS: shell และ editor ปิด "รับทีละบรรทัด" เพื่อรับทุกแป้นเอง
+        (Some(Object::Terminal), 0x5402..=0x5404) => match user_slice(argument, 36) {
+            Some(t) => {
+                let flags = u32_at(t, 12).unwrap_or(0x8A3B);
+                state(|s| s.terminal = flags);
+                0
+            }
+            None => -EFAULT,
+        },
+        (Some(Object::Terminal), 0x5410) => 0, // กลุ่มงานหน้าจอ: มีกลุ่มเดียว
         (Some(Object::Terminal), 0x540F) => put(argument, &tasks::current_process().to_le_bytes()),
-        (Some(Object::Terminal), 0x5413) => put(argument, &[22, 0, 72, 0, 0, 0, 0, 0]), // 22 แถว 72 ช่อง
+        (Some(Object::Terminal), 0x5413) => {
+            let (rows, columns) = process::size(tasks::current_process());
+            put(argument, &(rows as u64 | (columns as u64) << 16).to_le_bytes())
+        }
         _ => -ENOTTY,
     }
 }
@@ -904,6 +946,11 @@ fn make_pipe(address: u64, flags: u64) -> i64 {
     put(address, &[(r as u32).to_le_bytes(), (w as u32).to_le_bytes()].concat())
 }
 
+fn terminal_ready() -> bool {
+    let pid = tasks::current_process();
+    if state(|s| s.terminal) & 2 != 0 { process::has_line(pid) } else { process::has_key(pid) }
+}
+
 // poll: fd ไหนพร้อมบ้าง (อ่านจาก terminal ต้องรอจนมีคนกด Enter)
 fn poll(address: u64, count: u64, milliseconds: i64) -> i64 {
     if count > MAX_FDS as u64 {
@@ -921,7 +968,7 @@ fn poll(address: u64, count: u64, milliseconds: i64) -> i64 {
             } else {
                 match object(fd as u64) {
                     None => 0x20,
-                    Some(Object::Terminal) => wanted & 4 | if process::has_line(tasks::current_process()) { wanted & 1 } else { 0 },
+                    Some(Object::Terminal) => wanted & 4 | if terminal_ready() { wanted & 1 } else { 0 },
                     Some(Object::PipeRead(p)) => {
                         if !p.lock().data.is_empty() { wanted & 1 } else if writer_open(&p) { 0 } else { 0x10 }
                     }
@@ -1387,7 +1434,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             }
             None => -EFAULT,
         },
-        334 => -ENOSYS, // rseq: libc รู้ว่าอาจไม่มี
+        334 | 40 | 326 => -ENOSYS, // rseq, sendfile, copy_file_range: โปรแกรมรู้ว่าอาจไม่มี และทำเองแทน
         _ => {
             serial_println!("linux: system call {} is not supported yet", number);
             -ENOSYS
@@ -1397,7 +1444,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
 
 fn change_folder(path: &str) -> i64 {
     let fs = FS.lock();
-    if !path.is_empty() {
+    if !path.is_empty() && special_folder(path).is_none() {
         match fs.stat(path) {
             Ok(e) if !e.is_dir => return -ENOTDIR,
             Ok(_) => {}

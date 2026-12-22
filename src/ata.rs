@@ -9,7 +9,7 @@
 // - ใน QEMU: -drive file=disk.img,format=raw,index=0,media=disk = ไฟล์ disk.img กลายเป็นดิสก์ช่องนี้
 //   (แผ่น CD ที่บูตอยู่ช่องที่สอง 0x170 จึงไม่ชนกัน)
 
-use crate::port::{inb, inw, outb, outw};
+use crate::port::{inb, inw, outb, read_words, write_words};
 
 const DATA: u16 = 0x1F0;
 const SECTOR_COUNT: u16 = 0x1F2;
@@ -92,21 +92,15 @@ impl AtaDisk {
     pub fn read(&self, lba: u32, buffer: &mut [u8; SECTOR_SIZE]) -> Result<(), DiskError> {
         self.start(lba, CMD_READ)?;
         wait_data()?;
-        // ข้อมูลมาทีละ 2 ไบต์ (little endian: ไบต์ต่ำมาก่อน)
-        for i in 0..SECTOR_SIZE / 2 {
-            let word = inw(DATA);
-            buffer[i * 2] = word as u8;
-            buffer[i * 2 + 1] = (word >> 8) as u8;
-        }
+        // ข้อมูลมาทีละ 2 ไบต์ (little endian: ไบต์ต่ำมาก่อน) สั่งครั้งเดียวได้ทั้ง sector
+        read_words(DATA, buffer);
         Ok(())
     }
 
     pub fn write(&self, lba: u32, buffer: &[u8; SECTOR_SIZE]) -> Result<(), DiskError> {
         self.start(lba, CMD_WRITE)?;
         wait_data()?;
-        for i in 0..SECTOR_SIZE / 2 {
-            outw(DATA, buffer[i * 2] as u16 | (buffer[i * 2 + 1] as u16) << 8);
-        }
+        write_words(DATA, buffer);
         wait_not_busy()?;
         Ok(())
     }

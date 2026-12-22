@@ -7,6 +7,7 @@
 
 use crate::audio;
 use crate::bluetooth;
+use crate::display;
 use crate::gfx::{text_width, Canvas, Rect, Rgb};
 use crate::keyboard::{self, Key};
 use crate::netsettings::{self, NetSettings};
@@ -42,6 +43,7 @@ pub enum Page {
     Network,
     Sound,
     Bluetooth,
+    Display,
     Personalization,
     Language,
     Storage,
@@ -49,10 +51,11 @@ pub enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, Rgb, char); 8] = [
+const PAGES: [(Page, &str, Rgb, char); 9] = [
     (Page::Network, "Network", Rgb(80, 110, 220), 'N'),
     (Page::Sound, "Sound", Rgb(236, 92, 134), '♪'),
     (Page::Bluetooth, "Bluetooth", Rgb(0, 110, 220), 'B'),
+    (Page::Display, "Display", Rgb(40, 130, 200), 'D'),
     (Page::Personalization, "Personalization", Rgb(130, 90, 200), 'P'),
     (Page::Language, "Keyboard & Language", Rgb(60, 140, 160), 'K'),
     (Page::Storage, "Storage", Rgb(77, 150, 40), 'S'),
@@ -216,6 +219,33 @@ impl Settings {
         Rect::new(b.x + 150, b.y + 236 + self.sound.outputs.len().min(4) as i32 * 26 + i as i32 * 28, 160, 8)
     }
 
+    fn mode_rect(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.x, b.y + 72 + i as i32 * 36, 300, 32)
+    }
+
+    fn draw_display(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
+        c.draw_text(b.x, b.y + 46, "Display resolution", TEXT);
+        let now = display::current();
+        if !display::can_change() {
+            c.draw_text(b.x, b.y + 74, &format!("{} x {}", now.0, now.1), DIM);
+            c.draw_text(b.x, b.y + 98, "This graphics card is set once, when the computer starts.", DIM);
+            c.draw_text(b.x, b.y + 116, "1920 x 1080 is used if the screen can show it.", DIM);
+            return;
+        }
+        for (i, &mode) in display::MODES.iter().enumerate() {
+            let r = self.mode_rect(i);
+            let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
+            let on = mode == now;
+            c.fill_rect(r, if on { SELECT } else { BUTTON });
+            if on {
+                c.stroke_rect(r, ACCENT);
+            }
+            let note = if mode == display::RECOMMENDED { "  (Recommended)" } else { "" };
+            c.draw_text(r.x + 12, r.y + 8, &format!("{} x {}{}", mode.0, mode.1, note), TEXT);
+        }
+    }
+
     fn search_rect(&self) -> Rect {
         let b = self.body();
         Rect::new(b.x, b.y + 64, 150, 30)
@@ -344,6 +374,12 @@ impl Settings {
         match self.page {
             Page::Network => self.network.click(x - SIDE_W, y, now),
             Page::Sound => self.click_sound(x, y),
+            Page::Display => {
+                if let Some(i) = (0..display::MODES.len()).find(|&i| self.mode_rect(i).contains(x, y)) {
+                    let (w, h) = display::MODES[i];
+                    display::choose(w, h);
+                }
+            }
             Page::Bluetooth => {
                 if self.search_rect().contains(x, y) {
                     bluetooth::search();
@@ -512,6 +548,7 @@ impl Settings {
         match self.page {
             Page::Sound => self.draw_sound(c, x, y, b),
             Page::Bluetooth => self.draw_bluetooth(c, x, y, b),
+            Page::Display => self.draw_display(c, x, y, b),
             Page::Personalization => self.draw_papers(c, x, y, b),
             Page::Language => self.draw_language(c, x, y, b),
             Page::Storage => self.draw_storage(c, b),

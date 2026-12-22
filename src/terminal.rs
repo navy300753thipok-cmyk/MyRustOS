@@ -117,6 +117,15 @@ const COMMANDS: &[&str] = &[
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
 
+// หาโปรแกรมที่ติดตั้งไว้ในโฟลเดอร์มาตรฐานของ Unix
+fn installed_program(name: &str) -> Option<String> {
+    if name.contains('/') {
+        return None;
+    }
+    let fs = FS.lock();
+    ["bin", "usr/bin", "sbin", "usr/sbin"].iter().map(|dir| alloc::format!("{}/{}", dir, name)).find(|p| fs.exists(p) && !fs.is_dir(p)).map(|p| alloc::format!("/{}", p))
+}
+
 const MAX_LINE: usize = 160;
 const MAX_HISTORY: usize = 100;
 
@@ -637,6 +646,7 @@ impl Terminal {
     // ดึงข้อความที่โปรแกรมพิมพ์มาแสดง และเช็กว่าจบหรือยัง (คืน true ถ้ามีอะไรขึ้นจอ)
     fn poll_program(&mut self) -> bool {
         let Some((pid, _)) = self.foreground else { return false };
+        crate::process::set_size(pid, self.rows as u16, self.cols as u16);
         let output = crate::process::take_output(pid);
         let mut printed = !output.is_empty();
         self.program_text(&output);
@@ -1406,6 +1416,11 @@ impl Terminal {
             }
             // ชื่อโปรแกรมที่มากับ OS พิมพ์ตรง ๆ ได้ (แบบ /bin ของ Unix)
             _ if crate::programs::find(command).is_some() => self.start_program(command, line),
+            _ if installed_program(command).is_some() => {
+                // โปรแกรมใน /bin (แบบ PATH ของ Unix)
+                let path = installed_program(command).unwrap_or_default();
+                self.start_program(&path, line)
+            }
             _ if command.contains('/') => self.start_program(command, line), // ./ไฟล์ หรือ /ที่/อยู่ แบบ Unix
             _ if crate::apps::installed().iter().any(|a| a.id == command) => self.request = Some(Request::App(String::from(command))),
             _ => {

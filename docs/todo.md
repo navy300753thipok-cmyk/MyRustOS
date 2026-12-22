@@ -39,8 +39,8 @@
    - เหลือ: ฟังบนเครื่องจริง, MP3, ไมค์, HDMI
 - 🔨 **รันโปรแกรม Linux** (ผู้ใช้เลือก 2026-12-22)
    - ✅ ขั้น 1: โหลดไฟล์ Linux + system call พื้นฐาน (ไฟล์ หน่วยความจำ เวลา) คำสั่งทดสอบ: `linuxtest`
-   - ⬜ ขั้น 2: ลองกับโปรแกรมจริง (busybox: ls cat grep vi ฯลฯ)
-   - ⬜ ขั้น 3: fork/exec/wait + signal + terminal เต็มรูปแบบ → shell และ bash
+   - ✅ ขั้น 2: โปรแกรมจริงจาก Alpine (busybox: ls cat grep find sort awk sed gzip sh ฯลฯ)
+   - ⬜ ขั้น 3: fork/exec/wait + signal + terminal เต็มรูปแบบ → ท่อ (|), vi และ bash
    - ⬜ ขั้น 4: thread และเครือข่าย → Python, curl
 7. ⬜ **ลองบูตบนเครื่องจริง** (ผู้ใช้สั่ง 2026-12-22, ต้องผ่านก่อนข้อ 8-10)
    - ผู้ใช้บูต os-uefi.img จาก USB ตาม docs/real-hardware.md แล้วถ่ายรูปผลส่งมา

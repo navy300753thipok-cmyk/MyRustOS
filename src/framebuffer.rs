@@ -70,6 +70,14 @@ impl Screen {
         Rect::new(0, 0, self.width as i32, self.height as i32)
     }
 
+    // เปลี่ยนความละเอียดระหว่างใช้งาน (เฉพาะการ์ดจอที่ display.rs เปลี่ยนโหมดได้) ที่อยู่ของหน่วยความจำจอเท่าเดิม
+    pub fn resized(&self, width: usize, height: usize) -> Screen {
+        let screen = Screen { stride: width, width: width.min(MAX_WIDTH), height: height.min(MAX_HEIGHT), ..*self };
+        screen.use_write_combining(true); // ภาพใหญ่ขึ้น = ใช้หน่วยความจำจอมากขึ้น
+        *PANIC_SCREEN.lock() = Some(screen);
+        screen
+    }
+
     // Canvas ที่วาดลงจอจริงตรง ๆ
     // unsafe: สร้าง slice จาก address ดิบ เรารับรองว่าหน่วยความจำจอมีอยู่จริงและ map ไว้แล้ว (boot.s map 4 GiB)
     pub fn front(&self) -> Canvas<'static> {

@@ -555,6 +555,38 @@ impl Desktop {
         self.mark_all();
     }
 
+    // จอเปลี่ยนขนาด: จัดหน้าต่างและไอคอนให้อยู่ในจอใหม่ทั้งหมด
+    pub fn screen_resized(&mut self, width: usize, height: usize) {
+        self.width = width as i32;
+        self.height = height as i32;
+        self.pointer_x = self.pointer_x.min(self.width - 1);
+        self.pointer_y = self.pointer_y.min(self.height - 1);
+        self.drag = None;
+        self.snap = None;
+        self.drawn_pointer = None; // ลูกศรเก่าอยู่บนภาพของโหมดเก่า ไม่ต้องลบ
+        let work = self.work();
+        let fit = |r: Rect, resizable: bool| {
+            let (w, h) = if resizable { (r.w.min(work.w), r.h.min(work.h)) } else { (r.w, r.h) };
+            Rect::new(r.x.clamp(0, (work.w - w).max(0)), r.y.clamp(work.y, (work.bottom() - h).max(work.y)), w, h)
+        };
+        for slot in 0..self.windows.len() {
+            let Some(win) = &self.windows[slot] else { continue };
+            let (placement, resizable) = (win.placement, win.resizable());
+            let placed = self.placement_rect(placement);
+            let Some(win) = &mut self.windows[slot] else { continue };
+            win.normal_rect = fit(win.normal_rect, resizable);
+            win.set_rect(if placement == Placement::Normal { fit(win.rect, resizable) } else { placed });
+        }
+        // ไอคอนที่ตกขอบจอ: หาช่องว่างให้ใหม่
+        let cols = ((self.width - ICON_MARGIN) / ICON_W).max(1);
+        for i in 0..self.icons.len() {
+            if self.icons[i].row >= self.icon_rows() || self.icons[i].col >= cols {
+                (self.icons[i].col, self.icons[i].row) = self.free_cell();
+            }
+        }
+        self.mark_all();
+    }
+
     // ล็อกอินสำเร็จ: desktop (และทุกอย่างที่เปิดจากมัน) ทำในนามของผู้ใช้คนนี้
     fn start_session(&mut self, user: User) {
         crate::tasks::set_cred(users::cred_of(&user));
@@ -564,6 +596,7 @@ impl Desktop {
         self.home = user.home;
         self.wallpaper = wallpaper::load();
         audio::load_settings();
+        crate::display::load();
         self.sync_icons();
         self.open(AppKind::Terminal);
         self.mark_all();
