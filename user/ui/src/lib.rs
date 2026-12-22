@@ -15,6 +15,9 @@ pub mod font_thai;
 #[allow(dead_code)]
 #[path = "../../../src/gfx.rs"]
 pub mod gfx;
+#[allow(dead_code)]
+#[path = "../../../src/theme.rs"]
+pub mod theme; // สีชุดเดียวกับแอปในเคอร์เนล
 mod memory;
 pub mod rtc;
 
@@ -53,6 +56,13 @@ pub trait App {
     fn click(&mut self, x: i32, y: i32);
     fn update(&mut self, now: u64) -> bool; // เรียกเป็นระยะ คืน true = ต้องวาดใหม่
     fn draw(&self, c: &mut Canvas);
+    // สองอันนี้มีตัวเดิมให้แล้ว (ไม่ทำอะไร) แอปที่ไม่ใช้จึงไม่ต้องเขียน คืน true = ต้องวาดใหม่
+    fn hover(&mut self, _x: i32, _y: i32) -> bool {
+        false
+    }
+    fn wheel(&mut self, _lines: i32) -> bool {
+        false
+    }
 }
 
 // ตรงกับ Event ใน src/usergfx.rs ทุกไบต์
@@ -117,6 +127,8 @@ pub fn run<A: App>(title: &str, w: i32, h: i32, mut app: A) -> i32 {
         changed = false;
         if got > 0 {
             match event.kind {
+                1 => changed = app.hover(event.x, event.y),
+                4 => changed = app.wheel(event.button),
                 2 if event.button == 1 => {
                     app.click(event.x, event.y);
                     changed = true;

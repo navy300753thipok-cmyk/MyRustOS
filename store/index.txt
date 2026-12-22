@@ -1,5 +1,5 @@
 MYSTORE1
-serial 1797928621
+serial 1797935378
 app calculator
 kind app
 name Calculator
@@ -17,13 +17,13 @@ kind app
 name Calendar
 about Month view, any year
 by My Rust OS
-version 1.0.0
+version 1.1.0
 color 222 72 72
 accent 255 150 140
 art ...................oo......oo....##oo######oo##..#+oo++++++oo+#..#++++++++++++#..##############..##############..##oooooooo####..##oooooooo####..########oo####..#######oo#####..######oo######..#####oo#######..#####oo#######..##############.................
-file calendar-1.0.0.elf
-size 41216
-sha256 3f20111897305cea8adaa70b1b1339e1f06c178d020c0f296ac676584b87fc49
+file calendar-1.1.0.elf
+size 45488
+sha256 8246fcc59dc2c436b2e3f632cacdf0b7e35cf5c1e3b61e7f0333b20ff9bd1411
 app clock
 kind app
 name Clock
