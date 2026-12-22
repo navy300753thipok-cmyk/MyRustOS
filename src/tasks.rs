@@ -13,8 +13,11 @@
 //   + ให้ desktop (งาน 0) ได้ก่อนทันทีที่มีแป้นพิมพ์/เมาส์/เวลาปลุก หน้าจอจึงลื่นแม้มีงานหนักอยู่เบื้องหลัง
 // - งาน "idle" (งาน 1) ทำงานเมื่อไม่มีใครพร้อมเลย: สั่ง hlt ให้ CPU พัก เวลาที่ idle ได้ = CPU ว่าง
 //
-// งานทุกตัวอยู่ใน ring 0 และใช้หน่วยความจำร่วมกัน (เรียกว่า kernel thread) ยังไม่ใช่ process แบบ Linux
-// ที่มีหน่วยความจำแยกกัน (ต้องมี page table แยกและ user mode ซึ่งยังไม่ได้ทำ)
+// งานของเคอร์เนลอยู่ใน ring 0 และใช้หน่วยความจำร่วมกัน (เรียกว่า kernel thread)
+// งานของโปรแกรมผู้ใช้ (process.rs) อยู่ ring 3 มีหน่วยความจำของตัวเอง หนึ่งโปรแกรมมีได้หลาย thread:
+// - thread = งานหนึ่งช่องในตารางนี้ มีรีจิสเตอร์ + stack ของตัวเอง แต่ใช้ตารางหน้า (cr3) ชุดเดียวกับโปรแกรม
+// - ช่อง process = หมายเลขของ thread แรก (= pid ของโปรแกรม) ใช้บอกว่าช่องไหนเป็นพวกเดียวกัน
+// - thread แรกจบ หรือ thread ไหน crash = ทั้งโปรแกรมจบ (แบบ Linux)
 //
 // กฎสำคัญ: ตารางงานถูกแตะทั้งใน interrupt และในงานปกติ จึงต้องปิด interrupt (cli) ทุกครั้งที่แตะ (ฟังก์ชัน with)
 // CPU มีตัวเดียว ปิด interrupt แล้วจึงไม่มีใครแทรกได้ ห้ามขอ/คืน heap ระหว่างนั้น (ถ้า heap ถูกล็อกอยู่จะค้างตลอดกาล)
@@ -23,12 +26,14 @@ use crate::interrupts::InterruptFrame;
 use crate::strbuf::StrBuf;
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::arch::asm;
 use core::fmt::Write;
 
-pub const MAX_TASKS: usize = 16;
+pub const MAX_TASKS: usize = 128;
+pub const MAX_THREADS: usize = 64; // thread ต่อโปรแกรม (stack เคอร์เนลตัวละ 512 KiB)
 // 512 KiB ต่องาน: งานเข้ารหัส HTTPS (rustls) ใช้ stack เยอะ และเราไม่มี guard page ถ้าล้นจะทับ heap เงียบ ๆ
 const STACK_SIZE: usize = 512 * 1024;
 pub const YIELD_VECTOR: u64 = 0x30;
@@ -48,6 +53,7 @@ pub enum State {
     Ready,         // พร้อมทำงาน (หรือกำลังทำอยู่)
     Sleeping(u64), // หลับถึง tick ที่เท่าไร
     Waiting,       // desktop รอ interrupt ถัดไป (แป้นพิมพ์ เมาส์ หรือ timer)
+    Futex { address: u64, until: u64 }, // thread หลับรอให้ thread อื่นปลุกที่ address นี้ (until = tick ที่เลิกรอ)
     Done(Exit),    // จบแล้ว รอคนมารับผล (ถ้ายังไม่มีใครรับ เรียกว่า zombie แบบ Unix)
 }
 
@@ -57,7 +63,7 @@ impl State {
             State::Free => "free",
             State::Ready => "running",
             State::Sleeping(_) => "sleeping",
-            State::Waiting => "waiting",
+            State::Waiting | State::Futex { .. } => "waiting",
             State::Done(Exit::Finished) => "done",
             State::Done(Exit::Stopped) => "stopped",
             State::Done(Exit::Crashed) => "crashed",
@@ -72,6 +78,13 @@ impl State {
 pub struct Context {
     pub fx: [u8; 512],
     pub frame: InterruptFrame,
+}
+
+// ทำไมทั้งโปรแกรมถึงจบ (จดไว้ที่ช่องของ thread แรก เพราะ terminal รอผลจากช่องนั้น)
+#[derive(Clone, Copy)]
+enum GroupEnd {
+    Code(i32), // thread ไหนก็ได้เรียก exit(code)
+    Crashed,   // thread ไหนก็ได้ทำผิด (เหตุอยู่ใน note)
 }
 
 struct Slot {
@@ -93,7 +106,12 @@ struct Slot {
     // ---- โปรแกรมผู้ใช้ (process.rs) ----
     user: bool,                     // งานนี้เป็นโปรแกรม ring 3
     cr3: u64,                       // ตารางหน้าของงานนี้ (0 = ของเคอร์เนล)
-    space: Option<crate::process::AddressSpace>, // หน่วยความจำของโปรแกรม (คืนตอน reap)
+    space: Option<Arc<crate::process::Space>>, // หน่วยความจำของโปรแกรม ทุก thread ถือร่วมกัน (คืนตอนคนสุดท้ายถูก reap)
+    process: u32,                   // หมายเลขโปรแกรมที่ thread นี้สังกัด (0 = งานของเคอร์เนล)
+    fs_base: u64,                   // ที่อยู่ข้อมูลส่วนตัวของ thread (TLS): โปรแกรมอ่านผ่านรีจิสเตอร์ fs
+    clear_tid: u64,                 // จบแล้วเขียน 0 ที่นี่และปลุกคนรอ (pthread_join รอที่ช่องนี้)
+    futex_woken: bool,              // ตื่นเพราะมีคนปลุก (ไม่ใช่หมดเวลา)
+    group_end: Option<GroupEnd>,
     user_context: Context,          // รีจิสเตอร์ของโปรแกรมตอนเรียก system call
 }
 
@@ -118,13 +136,19 @@ impl Slot {
         user: false,
         cr3: 0,
         space: None,
+        process: 0,
+        fs_base: 0,
+        clear_tid: 0,
+        futex_woken: false,
+        group_end: None,
         user_context: unsafe { core::mem::zeroed() },
     };
 }
 
 struct Scheduler {
-    slots: [Slot; MAX_TASKS],
+    slots: &'static mut [Slot], // MAX_TASKS ช่อง จองจาก heap ใน init (เป็น static ตรง ๆ จะทำให้ไฟล์เคอร์เนลโตขึ้น 180 KB)
     current: usize,
+    last: usize, // งานล่าสุดที่ไม่ใช่ desktop/idle (จุดเริ่มของการวนรอบถัดไป)
     next_id: u32,
     running: bool,
     window_start: u64,
@@ -132,8 +156,9 @@ struct Scheduler {
 }
 
 static mut SCHEDULER: Scheduler = Scheduler {
-    slots: [Slot::EMPTY; MAX_TASKS],
+    slots: &mut [],
     current: 0,
+    last: 0,
     next_id: 0,
     running: false,
     window_start: 0,
@@ -176,8 +201,12 @@ pub fn kernel_cr3() -> u64 {
 pub fn init() {
     KERNEL_CR3.store(read_cr3(), core::sync::atomic::Ordering::Relaxed);
     let idle_stack = alloc_stack();
+    let mut slots: Vec<Slot> = Vec::with_capacity(MAX_TASKS);
+    slots.resize_with(MAX_TASKS, || Slot::EMPTY);
+    let slots = slots.leak(); // leak = ไม่คืนหน่วยความจำนี้อีกเลย จึงได้ &'static mut (อยู่ตลอดอายุของ OS)
     let now = crate::pic::ticks();
     with(|s| {
+        s.slots = slots;
         let desktop = &mut s.slots[DESKTOP];
         desktop.id = 0;
         set_name(&mut desktop.name, "desktop");
@@ -266,6 +295,10 @@ pub fn spawn(name: &str, killable: bool, job: impl FnOnce() -> String + Send + '
         slot.note = StrBuf::new();
         slot.user = false;
         slot.cr3 = 0;
+        slot.process = 0;
+        slot.fs_base = 0;
+        slot.clear_tid = 0;
+        slot.group_end = None;
         Some(id)
     });
     if id.is_none() {
@@ -295,27 +328,244 @@ pub fn current_id() -> u32 {
 
 // งานที่ CPU กำลังทำเป็นโปรแกรม user ไหม (ใช้ใน interrupt ได้: ไม่แตะ heap)
 pub fn current_is_user() -> bool {
-    with(|s| s.slots[s.current].user)
+    with(|s| s.running && s.slots[s.current].user)
 }
 
 // งานนี้กลายเป็นโปรแกรมผู้ใช้: จำ address space ไว้ ตั้งแต่นี้ scheduler สลับ CR3 ให้ทุกครั้งที่สลับมางานนี้
-pub fn become_user(space: crate::process::AddressSpace) {
+pub fn become_user(space: Arc<crate::process::Space>) {
     with(|s| {
         let slot = &mut s.slots[s.current];
-        slot.cr3 = space.cr3();
+        slot.cr3 = space.cr3;
         slot.space = Some(space); // ย้าย (move) เข้าช่อง ไม่ได้ขอ heap ใหม่
         slot.user = true;
+        slot.process = slot.id;
     });
 }
 
-// ยืม address space ของงานนี้ออกมาแก้ (เช่น system call brk ขอหน่วยความจำเพิ่ม) แล้วคืนด้วย put_space
-// ทำนอก with เพราะการจองหน้าใหม่ต้องใช้ heap (ห้ามใน with) ย้าย struct ไม่ได้ย้ายตารางหน้าจริง (อยู่ใน Box) CR3 จึงยังถูก
-pub fn take_space() -> Option<crate::process::AddressSpace> {
-    with(|s| s.slots[s.current].space.take())
+// หมายเลขโปรแกรม (pid) ของงานที่กำลังทำ: ทุก thread ของโปรแกรมเดียวกันได้เลขเดียวกัน
+pub fn current_process() -> u32 {
+    with(|s| s.slots[s.current].process)
 }
 
-pub fn put_space(space: crate::process::AddressSpace) {
-    with(|s| s.slots[s.current].space = Some(space));
+// หน่วยความจำของโปรแกรมที่กำลังทำ (Arc::clone = เพิ่มตัวนับผู้ใช้ ไม่ได้ก๊อปหน่วยความจำ)
+pub fn current_space() -> Option<Arc<crate::process::Space>> {
+    with(|s| s.slots[s.current].space.clone())
+}
+
+// ---------- thread ของโปรแกรมผู้ใช้ ----------
+
+pub struct NewThread {
+    pub entry: u64,     // ฟังก์ชันแรกใน ring 3
+    pub stack: u64,     // rsp เริ่มต้น
+    pub argument: u64,  // ไปทาง rdi
+    pub fs_base: u64,   // TLS
+    pub clear_tid: u64, // ดูที่ Slot
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ThreadError {
+    Full,     // thread หรือช่องงานเต็ม
+    NoMemory,
+}
+
+// สร้าง thread ใหม่ในโปรแกรมเดียวกับงานที่กำลังทำ คืนหมายเลข thread
+pub fn spawn_thread(new: NewThread) -> Result<u32, ThreadError> {
+    // thread ที่จบแล้วยังกินช่องจนกว่าจะมีคนล้าง โปรแกรมที่สร้าง thread รัว ๆ รอ desktop ล้างให้ไม่ทัน
+    reap();
+    let layout = Layout::from_size_align(STACK_SIZE, 16).unwrap();
+    if crate::heap::free_bytes() < crate::process::KERNEL_RESERVE + STACK_SIZE {
+        return Err(ThreadError::NoMemory);
+    }
+    let stack = unsafe { alloc::alloc::alloc(layout) };
+    if stack.is_null() {
+        return Err(ThreadError::NoMemory);
+    }
+    // สถานะเริ่มต้น = เหมือนถูก interrupt ตอนกำลังจะทำคำสั่งแรกใน ring 3 (scheduler พาเข้า ring 3 ด้วย iretq เอง)
+    let mut context: Context = unsafe { core::mem::zeroed() };
+    context.fx[0..2].copy_from_slice(&0x037Fu16.to_le_bytes()); // x87 สะอาด (เท่ากับ fninit)
+    context.fx[24..28].copy_from_slice(&0x1F80u32.to_le_bytes()); // MXCSR มาตรฐาน
+    context.frame.rip = new.entry;
+    context.frame.cs = crate::gdt::USER_CODE_SELECTOR as u64;
+    context.frame.rflags = 0x202;
+    context.frame.rsp = new.stack;
+    context.frame.ss = crate::gdt::USER_DATA_SELECTOR as u64;
+    context.frame.rdi = new.argument;
+    let now = crate::pic::ticks();
+    let id = with(|s| {
+        let (process, cr3, name, stop) = {
+            let me = &s.slots[s.current];
+            (me.process, me.cr3, me.name, me.stop)
+        };
+        let alive = s.slots.iter().filter(|t| t.process == process && !matches!(t.state, State::Free | State::Done(_))).count();
+        if stop || alive >= MAX_THREADS {
+            return None;
+        }
+        let free = s.slots.iter().position(|slot| slot.state == State::Free)?;
+        let space = s.slots[s.current].space.clone();
+        let id = s.next_id;
+        s.next_id += 1;
+        let slot = &mut s.slots[free];
+        slot.id = id;
+        slot.name = name;
+        slot.state = State::Ready;
+        slot.context = context;
+        slot.stack = stack;
+        slot.killable = true;
+        slot.stop = false;
+        slot.detached = true; // ไม่มีใครเรียก collect: คนรอใช้ futex ที่ clear_tid แทน
+        slot.cpu_ticks = 0;
+        slot.window_ticks = 0;
+        slot.cpu_percent = 0;
+        slot.progress = 0;
+        slot.started = now;
+        slot.note = StrBuf::new();
+        slot.user = true;
+        slot.cr3 = cr3;
+        slot.space = space;
+        slot.process = process;
+        slot.fs_base = new.fs_base;
+        slot.clear_tid = new.clear_tid;
+        slot.group_end = None;
+        Some(id)
+    });
+    if id.is_none() {
+        free_stack(stack);
+    }
+    id.ok_or(ThreadError::Full)
+}
+
+// thread นี้จบ (โปรแกรมยังอยู่): บอกคนที่รอ join แล้วไม่กลับมาอีก
+pub fn end_thread() -> ! {
+    finish(Exit::Finished, None)
+}
+
+// ทั้งโปรแกรมจบด้วย exit(code) จาก thread ไหนก็ได้
+pub fn end_process(code: i32) -> ! {
+    with(|s| {
+        let process = s.slots[s.current].process;
+        s.end_group(process, GroupEnd::Code(code));
+    });
+    finish(Exit::Finished, None)
+}
+
+// จำนวน thread ที่ยังไม่จบของโปรแกรมนี้
+pub fn thread_count() -> usize {
+    with(|s| {
+        let process = s.slots[s.current].process;
+        s.slots.iter().filter(|t| t.process == process && !matches!(t.state, State::Free | State::Done(_))).count()
+    })
+}
+
+// ที่อยู่ข้อมูลส่วนตัวของ thread: CPU บวกค่านี้ให้ทุกครั้งที่โปรแกรมอ่านหน่วยความจำผ่าน fs
+// เก็บใน MSR (รีจิสเตอร์พิเศษ เขียนได้เฉพาะ ring 0) หมายเลข 0xC0000100
+pub fn set_fs_base(address: u64) {
+    with(|s| {
+        s.slots[s.current].fs_base = address;
+        load_fs_base(address);
+    });
+}
+
+fn load_fs_base(address: u64) {
+    unsafe {
+        asm!("wrmsr", in("ecx") 0xC000_0100u32, in("eax") address as u32, in("edx") (address >> 32) as u32,
+             options(nostack, preserves_flags))
+    };
+}
+
+#[derive(PartialEq, Eq)]
+pub enum FutexWait {
+    Woken,
+    Changed, // ค่าไม่ใช่ที่คาดไว้แล้ว ไม่ต้องหลับ
+    TimedOut,
+    Stopped,
+}
+
+// futex (fast userspace mutex): "ถ้าค่าที่ address ยังเป็น expected ให้หลับจนกว่าจะมีคนปลุก"
+// ต้องเช็กค่ากับหลับในจังหวะเดียว (ปิด interrupt) ไม่งั้นคนปลุกอาจมาระหว่างกลาง แล้วเราหลับไปตลอด
+// ผู้เรียกตรวจแล้วว่า address อยู่ในโปรแกรม หาร 4 ลงตัว และมีหน้าจริง (process.rs)
+pub fn futex_wait(address: u64, expected: u32, until: u64) -> FutexWait {
+    with(|s| {
+        if s.slots[s.current].stop {
+            return FutexWait::Stopped;
+        }
+        if unsafe { (address as *const u32).read_volatile() } != expected {
+            return FutexWait::Changed;
+        }
+        let me = s.current; // ช่องของเราไม่ย้าย จำไว้ใช้หลังตื่น
+        s.slots[me].futex_woken = false;
+        s.slots[me].state = State::Futex { address, until };
+        yield_inside(); // กลับมาตรงนี้ตอนตื่น
+        let slot = unsafe { &(&*(&raw const SCHEDULER)).slots[me] };
+        if slot.stop {
+            FutexWait::Stopped
+        } else if slot.futex_woken {
+            FutexWait::Woken
+        } else {
+            FutexWait::TimedOut
+        }
+    })
+}
+
+// ปลุก thread ของโปรแกรมนี้ที่หลับรอ address อยู่ ไม่เกิน limit ตัว คืนจำนวนที่ปลุก
+pub fn futex_wake(address: u64, limit: usize) -> usize {
+    with(|s| {
+        let process = s.slots[s.current].process;
+        s.wake(process, address, limit)
+    })
+}
+
+impl Scheduler {
+    fn wake(&mut self, process: u32, at: u64, limit: usize) -> usize {
+        let mut woken = 0;
+        // เริ่มหาจากช่องถัดจากเรา วนรอบ: ไม่ให้ช่องต้น ๆ ถูกปลุกก่อนเสมอจนช่องท้ายอดได้ทำ
+        for step in 1..=MAX_TASKS {
+            if woken >= limit {
+                break;
+            }
+            let slot = &mut self.slots[(self.current + step) % MAX_TASKS];
+            if slot.process == process && matches!(slot.state, State::Futex { address, .. } if address == at) {
+                slot.state = State::Ready;
+                slot.futex_woken = true;
+                woken += 1;
+            }
+        }
+        woken
+    }
+
+    // สั่งทุก thread ของโปรแกรมให้หยุด (ปลุกตัวที่หลับอยู่ด้วย) แต่ละตัวจบเองที่ system call หรือที่ timer ถัดไป
+    fn stop_group(&mut self, process: u32) {
+        if process == 0 {
+            return;
+        }
+        for slot in self.slots.iter_mut().filter(|t| t.process == process) {
+            slot.request_stop();
+        }
+    }
+
+    // จดเหตุที่โปรแกรมจบ (คนแรกที่จดได้ไป) แล้วหยุดทุก thread
+    fn end_group(&mut self, process: u32, end: GroupEnd) {
+        if process == 0 {
+            return;
+        }
+        if let Some(first) = self.slots.iter_mut().find(|t| t.id == process && t.state != State::Free) {
+            if first.group_end.is_none() && !matches!(first.state, State::Done(_)) {
+                first.group_end = Some(end);
+            }
+        }
+        self.stop_group(process);
+    }
+}
+
+impl Slot {
+    fn request_stop(&mut self) {
+        if matches!(self.state, State::Free | State::Done(_)) {
+            return;
+        }
+        self.stop = true;
+        if matches!(self.state, State::Sleeping(_) | State::Futex { .. }) {
+            self.state = State::Ready; // ปลุกให้มาเห็นคำสั่งหยุด
+        }
+    }
 }
 
 // เรียกใน interrupt (int 0x80): จดรีจิสเตอร์ของโปรแกรมไว้ คืนยอด stack เคอร์เนลของงานนี้
@@ -336,6 +586,19 @@ pub fn user_context() -> Context {
 
 fn finish(exit: Exit, result: Option<String>) -> ! {
     with(|s| {
+        let (id, process, clear_tid) = {
+            let me = &s.slots[s.current];
+            (me.id, me.process, me.clear_tid)
+        };
+        if process != 0 && id == process {
+            s.stop_group(process); // thread แรกจบ = ทั้งโปรแกรมจบ
+        }
+        if clear_tid != 0 {
+            // เราจะไม่แตะ stack ของโปรแกรมอีกแล้ว คนที่ join คืนหน่วยความจำของมันได้เลย
+            // (process.rs ตรวจหน้านี้ตอนสร้าง thread แล้ว และหน้าของโปรแกรมไม่เคยถูกถอด)
+            unsafe { (clear_tid as *mut u32).write_volatile(0) };
+            s.wake(process, clear_tid, usize::MAX);
+        }
         let slot = &mut s.slots[s.current];
         let exit = if exit == Exit::Finished && slot.stop { Exit::Stopped } else { exit };
         slot.result = result; // ย้าย String เข้าช่อง (ไม่ได้ขอ heap ใหม่)
@@ -348,6 +611,11 @@ fn finish(exit: Exit, result: Option<String>) -> ! {
 // software interrupt 0x30 → scheduler เลือกงานถัดไป (ใช้ได้แม้ interrupt ปิดอยู่)
 fn yield_inside() {
     unsafe { asm!("int 0x30") };
+}
+
+// ยก CPU ให้งานอื่นหนึ่งรอบ แล้วค่อยกลับมาทำต่อ (sched_yield ของ C)
+pub fn yield_now() {
+    yield_inside();
 }
 
 // หลับไป ticks ครั้งของ timer (100 = 1 วินาที)
@@ -393,10 +661,9 @@ pub fn stop(id: u32) -> Result<(), &'static str> {
         if let State::Done(_) = slot.state {
             return Err("task has already ended");
         }
-        slot.stop = true;
-        if let State::Sleeping(_) = slot.state {
-            slot.state = State::Ready; // ปลุกให้มาเห็นคำสั่งหยุด
-        }
+        slot.request_stop();
+        let process = slot.process;
+        s.stop_group(process); // เป็นโปรแกรม: หยุดทุก thread
         Ok(())
     })
 }
@@ -409,7 +676,8 @@ pub enum Outcome {
 }
 
 pub fn collect(id: u32) -> Outcome {
-    with(|s| {
+    let mut end = None;
+    let outcome = with(|s| {
         let Some(slot) = s.slots.iter_mut().find(|slot| slot.state != State::Free && slot.id == id) else {
             return Outcome::NotFound;
         };
@@ -419,8 +687,17 @@ pub fn collect(id: u32) -> Outcome {
         // take = เอาค่าออกมา ทิ้ง None ไว้ (ย้าย ไม่ได้ขอ heap)
         let outcome = Outcome::Ended { exit, result: slot.result.take(), note: slot.note };
         slot.detached = true; // reap() คืน stack แล้วล้างช่องให้
+        end = slot.group_end.take();
         outcome
-    })
+    });
+    // thread อื่นเป็นคนทำให้โปรแกรมจบ: ใช้เหตุนั้นแทน (จัดข้อความนอก with เพราะต้องใช้ heap)
+    match (outcome, end) {
+        (Outcome::Ended { note, .. }, Some(GroupEnd::Code(code))) => {
+            Outcome::Ended { exit: Exit::Finished, result: Some(alloc::format!("exit code {}", code)), note }
+        }
+        (Outcome::Ended { result, note, .. }, Some(GroupEnd::Crashed)) => Outcome::Ended { exit: Exit::Crashed, result, note },
+        (outcome, _) => outcome,
+    }
 }
 
 // ไม่มีใครรอผลของงานนี้ (ผลส่งทางอื่น) แต่ให้ทำต่อจนเสร็จ: จบเมื่อไร reap() ล้างช่องทิ้งเลย
@@ -438,10 +715,9 @@ pub fn detach(id: u32) {
     with(|s| {
         if let Some(slot) = s.slots.iter_mut().find(|slot| slot.state != State::Free && slot.id == id) {
             slot.detached = true;
-            slot.stop = true;
-            if let State::Sleeping(_) = slot.state {
-                slot.state = State::Ready;
-            }
+            slot.request_stop();
+            let process = slot.process;
+            s.stop_group(process);
         }
     });
 }
@@ -452,7 +728,7 @@ pub fn reap() {
     let mut stacks = [core::ptr::null_mut::<u8>(); MAX_TASKS];
     // [const { None }; N] = สร้าง array ของ Option<String> ที่ก๊อปไม่ได้ ด้วยค่าคงที่
     let mut results: [Option<String>; MAX_TASKS] = [const { None }; MAX_TASKS];
-    let mut spaces: [Option<crate::process::AddressSpace>; MAX_TASKS] = [const { None }; MAX_TASKS];
+    let mut spaces: [Option<Arc<crate::process::Space>>; MAX_TASKS] = [const { None }; MAX_TASKS];
     with(|s| {
         for (i, slot) in s.slots.iter_mut().enumerate() {
             if let State::Done(_) = slot.state {
@@ -486,30 +762,47 @@ pub struct TaskInfo {
     pub progress: u8,
     pub killable: bool,
     pub age_seconds: u64,
+    pub threads: u32, // จำนวน thread (งานของเคอร์เนล = 1)
 }
 
-// รายชื่องานทั้งหมด (สำหรับ ps และ System Monitor)
+// รายชื่องานทั้งหมด (สำหรับ ps และ System Monitor) โปรแกรมหนึ่งตัว = หนึ่งแถว รวม CPU ของทุก thread
 pub fn list() -> Vec<TaskInfo> {
     let now = crate::pic::ticks();
-    let mut copies: [Option<TaskInfo>; MAX_TASKS] = [None; MAX_TASKS];
+    // จองที่ไว้ก่อนเข้า with: push ข้างในจึงไม่ขอ heap (ความจุพอเสมอ)
+    let mut list: Vec<TaskInfo> = Vec::with_capacity(MAX_TASKS);
     with(|s| {
-        for (i, slot) in s.slots.iter().enumerate() {
-            if slot.state != State::Free {
-                copies[i] = Some(TaskInfo {
-                    id: slot.id,
-                    name: slot.name,
-                    state: slot.state,
-                    cpu_percent: slot.cpu_percent,
-                    cpu_seconds: slot.cpu_ticks / crate::pic::TIMER_HZ,
-                    progress: slot.progress,
-                    killable: slot.killable,
-                    age_seconds: (now - slot.started) / crate::pic::TIMER_HZ,
-                });
+        for slot in s.slots.iter() {
+            if slot.state == State::Free || (slot.process != 0 && slot.process != slot.id) {
+                continue; // ช่องว่าง หรือ thread รอง (นับรวมที่แถวของโปรแกรม)
             }
+            let mut info = TaskInfo {
+                id: slot.id,
+                name: slot.name,
+                state: slot.state,
+                cpu_percent: slot.cpu_percent,
+                cpu_seconds: slot.cpu_ticks,
+                progress: slot.progress,
+                killable: slot.killable,
+                age_seconds: (now - slot.started) / crate::pic::TIMER_HZ,
+                threads: 1,
+            };
+            if slot.process != 0 {
+                for t in s.slots.iter().filter(|t| t.process == slot.process && t.id != slot.id && t.state != State::Free) {
+                    info.cpu_percent += t.cpu_percent;
+                    info.cpu_seconds += t.cpu_ticks;
+                    if !matches!(t.state, State::Done(_)) {
+                        info.threads += 1;
+                    }
+                    // มี thread ไหนทำงานอยู่ = โปรแกรมทำงานอยู่ (thread แรกมักหลับรอตัวอื่น)
+                    if t.state == State::Ready && !matches!(info.state, State::Done(_)) {
+                        info.state = State::Ready;
+                    }
+                }
+            }
+            info.cpu_seconds /= crate::pic::TIMER_HZ;
+            list.push(info);
         }
     });
-    // flatten = ข้าม None เอาแต่ค่าใน Some
-    let mut list: Vec<TaskInfo> = copies.into_iter().flatten().collect();
     list.sort_by_key(|t| t.id);
     list
 }
@@ -562,6 +855,7 @@ pub fn on_interrupt(frame: &mut InterruptFrame, fx: *mut u8, event: Event) {
     for (i, slot) in s.slots.iter_mut().enumerate() {
         match slot.state {
             State::Sleeping(wake) if wake <= now => slot.state = State::Ready,
+            State::Futex { until, .. } if until <= now => slot.state = State::Ready, // หมดเวลารอ
             State::Waiting if event != Event::Yield => {
                 slot.state = State::Ready;
                 desktop_woke |= i == DESKTOP;
@@ -580,15 +874,23 @@ pub fn on_interrupt(frame: &mut InterruptFrame, fx: *mut u8, event: Event) {
     switch_to(s, next, frame, fx);
 }
 
-// วนหางานพร้อมตัวถัดไปจากงานปัจจุบัน (ไม่นับ idle) ไม่มีเลยก็ให้ idle
+// เลือกงานถัดไป: desktop กับงานเบื้องหลังผลัดกัน และงานเบื้องหลังวนกันเองทีละตัว ไม่มีใครพร้อมเลยก็ให้ idle
+// - นับรอบจาก "งานเบื้องหลังล่าสุด" (last) ไม่ใช่งานปัจจุบัน: desktop ตื่นทุก tick ถ้านับจาก desktop (ช่อง 0)
+//   งานช่องแรก ๆ จะได้ CPU ซ้ำทุกรอบ ส่วนช่องท้ายไม่ได้ทำเลย
+// - desktop ที่ยก CPU ให้ (เช่นรอกุญแจที่งานเบื้องหลังถืออยู่) ต้องได้งานเบื้องหลังมาแทนเสมอ
+//   ถ้าเลือก desktop ซ้ำ เจ้าของกุญแจจะไม่ได้ทำต่อ = ค้างทั้งเครื่อง
 fn pick_round_robin(s: &Scheduler) -> usize {
+    let desktop_ready = s.slots[DESKTOP].state == State::Ready;
+    if desktop_ready && s.current != DESKTOP {
+        return DESKTOP;
+    }
     for step in 1..=MAX_TASKS {
-        let i = (s.current + step) % MAX_TASKS;
-        if i != IDLE && s.slots[i].state == State::Ready {
+        let i = (s.last + step) % MAX_TASKS;
+        if i != IDLE && i != DESKTOP && s.slots[i].state == State::Ready {
             return i;
         }
     }
-    IDLE
+    if desktop_ready { DESKTOP } else { IDLE }
 }
 
 fn switch_to(s: &mut Scheduler, next: usize, frame: &mut InterruptFrame, fx: *mut u8) {
@@ -605,7 +907,14 @@ fn switch_to(s: &mut Scheduler, next: usize, frame: &mut InterruptFrame, fx: *mu
         core::ptr::copy_nonoverlapping(new.fx.as_ptr(), fx, 512);
     }
     s.current = next;
+    if next != DESKTOP && next != IDLE {
+        s.last = next;
+    }
     s.switches += 1;
+    // TLS ของ thread ใหม่ (เคอร์เนลเองไม่ใช้ fs จึงสลับเฉพาะตอนเป็นงานของโปรแกรม)
+    if s.slots[next].user {
+        load_fs_base(s.slots[next].fs_base);
+    }
     // งานใหม่ใช้ตารางหน้าคนละชุด: เปลี่ยน CR3 (โค้ดเคอร์เนลตรงนี้ map เหมือนกันทุกชุด จึงทำต่อได้)
     let cr3 = if s.slots[next].cr3 != 0 { s.slots[next].cr3 } else { kernel_cr3() };
     if cr3 != 0 && cr3 != read_cr3() {
@@ -623,7 +932,17 @@ pub fn crash_current(frame: &mut InterruptFrame, fx: *mut u8, reason: core::fmt:
     let slot = &mut s.slots[s.current];
     slot.note = StrBuf::new();
     let _ = slot.note.write_fmt(reason);
+    let (note, process) = (slot.note, slot.process);
     slot.state = State::Done(Exit::Crashed);
+    if process != 0 {
+        // thread เดียวพัง หน่วยความจำที่ใช้ร่วมกันเชื่อไม่ได้แล้ว: ปิดทั้งโปรแกรม (Linux ก็ทำแบบนี้)
+        if let Some(first) = s.slots.iter_mut().find(|t| t.id == process && t.state != State::Free) {
+            if first.group_end.is_none() {
+                first.note = note;
+            }
+        }
+        s.end_group(process, GroupEnd::Crashed);
+    }
     let next = pick_round_robin(s);
     switch_to(s, next, frame, fx);
     true

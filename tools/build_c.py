@@ -18,12 +18,13 @@ LLD = os.path.join(LLVM, "ld.lld.exe")
 OBJ = os.path.join(USER, "obj")
 
 CFLAGS = ["--target=x86_64-unknown-none-elf", "-ffreestanding", "-nostdlibinc", "-fPIC", "-fno-stack-protector",
-          "-fno-asynchronous-unwind-tables", "-fno-math-errno", "-ffunction-sections", "-fdata-sections", "-std=gnu11",
+          "-fno-asynchronous-unwind-tables", "-fno-math-errno", "-ffunction-sections", "-fdata-sections", "-std=gnu11", "-ftls-model=local-exec",
           "-I", os.path.join(USER, "libc", "include"), "-Wall", "-Wno-unused-function"]
 
 PROGRAMS = {
     # name: (source files, extra flags, optimisation)
     "chello": (["chello/hello.c"], [], "-O2"),
+    "threads": (["threads/threads.c"], [], "-O2"),
     "paint": (["paint/paint.c"], [], "-O2"),
     "fetch": (["fetch/fetch.c"], [], "-O2"),
     "lua": ([f for f in sorted(glob.glob(os.path.join(USER, "lua", "src", "*.c")))], ["-DLUA_COMPAT_5_3"], "-Os"),

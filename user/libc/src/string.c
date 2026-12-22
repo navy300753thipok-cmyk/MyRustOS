@@ -106,6 +106,12 @@ char *strtok(char *s, const char *d) {
 char *strerror(int e) {
     switch (e) {
     case 0: return "No error";
+    case EAGAIN: return "Resource temporarily unavailable";
+    case EBUSY: return "Device or resource busy";
+    case EDEADLK: return "Resource deadlock avoided";
+    case EPERM: return "Operation not permitted";
+    case ETIMEDOUT: return "Connection timed out";
+    case EINTR: return "Interrupted system call";
     case ENOENT: return "No such file or directory";
     case EIO: return "Input/output error";
     case EBADF: return "Bad file descriptor";

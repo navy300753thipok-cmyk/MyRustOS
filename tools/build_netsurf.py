@@ -28,7 +28,7 @@ LLD = os.path.join(LLVM, "ld.lld.exe")
 TARGET_FLAGS = [
     "--target=x86_64-unknown-none-elf", "-ffreestanding", "-nostdlibinc", "-fPIC",
     "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fno-math-errno",
-    "-ffunction-sections", "-fdata-sections", "-mno-red-zone", "-Os", "-std=gnu11",
+    "-ffunction-sections", "-fdata-sections", "-ftls-model=local-exec", "-mno-red-zone", "-Os", "-std=gnu11",
     "-w",  # third-party code: their warnings are not ours to fix
     "-D__myos__", "-D_POSIX_C_SOURCE=200809L", "-D_XOPEN_SOURCE=700", "-D_DEFAULT_SOURCE",
 ]

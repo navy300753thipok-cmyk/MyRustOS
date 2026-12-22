@@ -1,6 +1,9 @@
 #ifndef _ERRNO_H
 #define _ERRNO_H
-extern int errno;
+/* every thread has its own errno */
+int *__errno_location(void) __attribute__((const));
+#define errno (*__errno_location())
+#define EDEADLK 35
 #define EPERM 1
 #define ENOENT 2
 #define EIO 5

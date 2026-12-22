@@ -237,7 +237,13 @@ int vsnprintf(char *s, size_t n, const char *fmt, va_list ap) {
     return (int)o.len;
 }
 int vsprintf(char *s, const char *fmt, va_list ap) { return vsnprintf(s, (size_t)-1 >> 1, fmt, ap); }
-int vfprintf(FILE *f, const char *fmt, va_list ap) { Out o = { 0, 0, 0, f }; return format(&o, fmt, ap); }
+int vfprintf(FILE *f, const char *fmt, va_list ap) {
+    Out o = { 0, 0, 0, f };
+    flockfile(f); /* one printf = one piece, also with threads */
+    int r = format(&o, fmt, ap);
+    funlockfile(f);
+    return r;
+}
 int vprintf(const char *fmt, va_list ap) { return vfprintf(stdout, fmt, ap); }
 int snprintf(char *s, size_t n, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vsnprintf(s, n, fmt, ap); va_end(ap); return r; }
 int sprintf(char *s, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = vsprintf(s, fmt, ap); va_end(ap); return r; }

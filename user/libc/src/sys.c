@@ -7,8 +7,7 @@
 #include <string.h>
 #include <signal.h>
 #include <locale.h>
-
-int errno;
+#include "lock.h"
 
 /* The kernel returns -errno on failure; C programs expect -1 with errno set. */
 static long check(long r) {
@@ -55,14 +54,22 @@ void __stdio_flush_all(void);
 
 static void (*exit_handlers[32])(void);
 static int exit_count;
+static volatile int exit_lock;
 
 int atexit(void (*f)(void)) {
-    if (exit_count >= 32) return -1;
-    exit_handlers[exit_count++] = f;
-    return 0;
+    __lock(&exit_lock);
+    int full = exit_count >= 32;
+    if (!full) exit_handlers[exit_count++] = f;
+    __unlock(&exit_lock);
+    return full ? -1 : 0;
 }
 
 _Noreturn void exit(int code) {
+    /* two threads in exit: the first one does it, the others wait to be ended (a handler may call exit again) */
+    static volatile int exiting;
+    int nobody = 0, me = (int)__syscall(SYS_GETTID, 0, 0, 0, 0);
+    if (!__atomic_compare_exchange_n(&exiting, &nobody, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE) && nobody != me)
+        for (;;) myos_sleep_ms(1000);
     while (exit_count > 0) exit_handlers[--exit_count]();
     __stdio_flush_all();
     for (int fd = 3; fd < 32; fd++) __syscall(SYS_CLOSE, fd, 0, 0, 0); /* saves files the program left open */
@@ -85,6 +92,7 @@ void __assert_fail(const char *expr, const char *file, int line) {
 extern unsigned long __program_start_ms;
 
 _Noreturn void __libc_start_main(void) {
+    __init_first_thread(); /* before anything that could touch errno */
     static char line[1024];
     __program_start_ms = myos_uptime_ms();
     static char *argv[64];
@@ -132,8 +140,10 @@ struct lconv *localeconv(void) { return &c_locale; }
 static unsigned long rand_state = 88172645463325252UL;
 void srand(unsigned seed) { rand_state = seed ? seed : 1; }
 int rand(void) {
-    rand_state ^= rand_state << 13;
-    rand_state ^= rand_state >> 7;
-    rand_state ^= rand_state << 17;
-    return (int)(rand_state & RAND_MAX);
+    unsigned long x = rand_state; /* threads may mix here: still random, and never stuck at 0 */
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    rand_state = x;
+    return (int)(x & RAND_MAX);
 }

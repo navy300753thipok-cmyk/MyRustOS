@@ -8,6 +8,10 @@
 #include <string.h>
 #include <myos.h>
 #include <stdint.h>
+#include "lock.h"
+
+/* one lock for the whole allocator: the public functions take it, take()/give() below expect it to be held */
+static volatile int heap_lock;
 
 typedef struct Block {
     size_t size;          /* bytes after the header */
@@ -38,7 +42,7 @@ static Block *carve(size_t size) {
     return b;
 }
 
-void *malloc(size_t n) {
+static void *take(size_t n) {
     if (n == 0) n = 1;
     if (n > (size_t)1 << 40) return 0;
     size_t size = round16(n);
@@ -71,8 +75,7 @@ void *malloc(size_t n) {
     return b ? (char *)b + HEADER : 0;
 }
 
-void free(void *p) {
-    if (!p) return;
+static void give(void *p) {
     Block *b = (Block *)((char *)p - HEADER);
     if (b->size <= SMALL_LIMIT) {
         b->next = small[b->size / 16];
@@ -91,6 +94,20 @@ void free(void *p) {
         prev->size += HEADER + b->size;
         prev->next = b->next;
     }
+}
+
+void *malloc(size_t n) {
+    __lock(&heap_lock);
+    void *p = take(n);
+    __unlock(&heap_lock);
+    return p;
+}
+
+void free(void *p) {
+    if (!p) return;
+    __lock(&heap_lock);
+    give(p);
+    __unlock(&heap_lock);
 }
 
 void *calloc(size_t n, size_t size) {
@@ -117,8 +134,9 @@ void *realloc(void *p, size_t n) {
 void *aligned_alloc(size_t align, size_t n) {
     if (align <= 16) return malloc(n);
     size_t size = round16(n ? n : 1);
-    char *p = malloc(size + align + HEADER + 16);
-    if (!p) return 0;
+    __lock(&heap_lock);
+    char *p = take(size + align + HEADER + 16);
+    if (!p) { __unlock(&heap_lock); return 0; }
     Block *b = (Block *)(p - HEADER);
     size_t total = b->size;
     uintptr_t at = ((uintptr_t)p + HEADER + 16 + align - 1) & ~(uintptr_t)(align - 1);
@@ -127,6 +145,7 @@ void *aligned_alloc(size_t align, size_t n) {
     front->size = gap - HEADER;                  /* front part: data from p to the new header */
     Block *aligned = (Block *)(at - HEADER);
     aligned->size = total - gap;
-    free(p);                                     /* give the front part back */
+    give(p);                                     /* give the front part back */
+    __unlock(&heap_lock);
     return (void *)at;
 }

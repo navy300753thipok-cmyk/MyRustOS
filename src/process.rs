@@ -19,6 +19,7 @@ use crate::gfx::Rect;
 use alloc::format;
 use crate::spin::SpinLock;
 use crate::tasks::{self, Context, Exit};
+use alloc::sync::Arc;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
@@ -27,7 +28,7 @@ use alloc::vec::Vec;
 pub const USER_BASE: u64 = 0x4000_0000_0000; // ช่องที่ 128 ของ P4
 const USER_SIZE: u64 = 0x4000_0000; // โปรแกรมใช้ได้ 1 GiB (เช็ก pointer ด้วยช่วงนี้)
 const STACK_PAGES: u64 = 64; // stack ของโปรแกรม 256 KiB อยู่ท้ายช่วง (Lua เรียกฟังก์ชันซ้อนลึก)
-const KERNEL_RESERVE: usize = 24 << 20;
+pub const KERNEL_RESERVE: usize = 24 << 20;
 const MAX_PAGES: usize = 65536; // โปรแกรมหนึ่งใช้ RAM ได้ไม่เกิน 256 MiB (เว็บเบราว์เซอร์กินเยอะ) ถ้าเครื่องมีพอ
 const STACK_GUARD: u64 = 16 * 4096; // heap (brk) ห้ามโตเข้าใกล้ stack เกินนี้
 
@@ -46,6 +47,13 @@ pub struct AddressSpace {
     tables: Vec<Box<Page>>, // P3/P2/P1 ที่สร้างเพิ่ม
     // ที่อยู่ของโปรแกรม → หน้า RAM จริง  BTreeMap = ตารางเรียงตาม key หาเร็ว (log n) โปรแกรมใหญ่มีเป็นหมื่นหน้า
     frames: BTreeMap<u64, Box<Page>>,
+}
+
+// หน่วยความจำของโปรแกรมที่ทุก thread ใช้ร่วมกัน (อยู่ใน Arc: thread สุดท้ายถูกล้างเมื่อไร หน่วยความจำคืนเมื่อนั้น)
+// cr3 แยกออกมานอกกุญแจ เพราะ scheduler อ่านใน interrupt (ห้ามรอกุญแจ) และค่านี้ไม่เปลี่ยน
+pub struct Space {
+    pub cr3: u64,
+    pub memory: SpinLock<AddressSpace>, // ขอหน้าเพิ่มทีละ thread
 }
 
 impl AddressSpace {
@@ -248,6 +256,8 @@ const EROFS: i64 = 30;
 const ENOTEMPTY: i64 = 39;
 const ERANGE: i64 = 34;
 const EAGAIN: i64 = 11;
+const EINTR: i64 = 4;
+const ETIMEDOUT: i64 = 110;
 
 fn errno(e: crate::fs::FsError) -> i64 {
     use crate::fs::FsError::*;
@@ -312,7 +322,7 @@ pub fn run(elf: Vec<u8>, cwd: String, args: String) -> String {
     files.resize_with(3, || None); // fd 0 1 2 ไม่ใช่ไฟล์
     PROCS.lock().push(Proc { pid, cwd, args, heap_start, brk: heap_start, files });
     let cr3 = space.cr3();
-    tasks::become_user(space); // จำ address space ไว้ที่งานนี้ (scheduler สลับ CR3 ให้ทุกครั้งที่สลับงาน)
+    tasks::become_user(Arc::new(Space { cr3, memory: SpinLock::new(space) })); // จำ address space ไว้ที่งานนี้ (scheduler สลับ CR3 ให้ทุกครั้งที่สลับงาน)
     // ABI ของ x86-64: ตอนเข้าฟังก์ชัน rsp ต้อง = 8 (mod 16) (เหมือนเพิ่งถูก call) ไม่งั้นคำสั่ง SSE แบบ movaps โดน fault
     let stack_top = USER_BASE + USER_SIZE - 16 - 8;
     unsafe {
@@ -388,26 +398,39 @@ fn user_slice<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
     if length > 64 << 20 || address < USER_BASE || address.checked_add(length)? > USER_BASE + USER_SIZE {
         return None;
     }
-    // หน้าที่ยังไม่ map จะ page fault ในเคอร์เนล → ปิดโปรแกรมนี้ (งานนี้ killable) ระบบไม่เป็นไร
+    // แตะทุกหน้าก่อนหนึ่งครั้ง: หน้าที่ยังไม่ map จะ page fault ตรงนี้ → ปิดโปรแกรมนี้ ระบบไม่เป็นไร
+    // ต้องทำก่อนถือกุญแจใด ๆ ไม่งั้นงานตายทั้งที่ถือกุญแจ (เช่น PROCS) แล้วโปรแกรมอื่นค้างหมด
+    let mut page = address & !0xFFF;
+    while page < address + length {
+        unsafe { (page.max(address) as *const u8).read_volatile() };
+        page += 4096;
+    }
     Some(unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length as usize) })
 }
 
+// ช่วงที่อยู่นี้อยู่ในพื้นที่ของโปรแกรมไหม (ไม่ได้เช็กว่ามีหน้าจริง)
+fn in_user(address: u64, length: u64) -> bool {
+    address >= USER_BASE && address.checked_add(length).map_or(false, |end| end <= USER_BASE + USER_SIZE)
+}
+
 fn path_of(pid: u32, raw: &[u8]) -> Option<String> {
-    let name = core::str::from_utf8(raw).ok()?;
+    // ก๊อปออกมาก่อนตรวจ: thread อื่นของโปรแกรมอาจแก้ข้อความระหว่างที่เราใช้อยู่
+    let name = String::from_utf8(raw.to_vec()).ok()?;
     let cwd = with_proc(pid, |p| p.cwd.clone()).unwrap_or_default();
-    Some(crate::fs::resolve(&cwd, name))
+    Some(crate::fs::resolve(&cwd, &name))
 }
 
 fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
-    let pid = tasks::current_id();
+    let pid = tasks::current_process(); // ทุก thread ใช้ไฟล์/หน้าต่าง/ช่องข้อความของโปรแกรมร่วมกัน
     match number {
         0 => {
             flush_all(pid); // ไฟล์ที่ลืมปิด: บันทึกให้ (แบบ Unix ที่ปิดทุก fd ตอนโปรแกรมจบ)
-            tasks::end(Exit::Finished, Some(alloc::format!("exit code {}", a as i32)))
+            tasks::end_process(a as i32) // หยุดทุก thread ด้วย
         }
         1 => {
             let Some(bytes) = user_slice(a, b) else { return -1 };
-            let text = String::from_utf8_lossy(bytes);
+            let copy = bytes.to_vec();
+            let text = String::from_utf8_lossy(&copy);
             if let Some(p) = PIPES.lock().iter_mut().find(|p| p.pid == pid) {
                 if p.output.len() < 64 * 1024 {
                     p.output.push_str(&text);
@@ -670,6 +693,59 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             out[..data.len()].copy_from_slice(&data);
             data.len() as i64
         }
+        // ---------- thread (ใช้ผ่าน pthread ใน libc) ----------
+        // 32 thread_create(ตาราง u64 5 ช่อง: entry, stack, argument, tls, tid) คืนหมายเลข thread
+        // tid = ที่อยู่ u32 ที่เคอร์เนลเขียนหมายเลขลงไปตอนสร้าง และเขียน 0 + ปลุกคนรอตอน thread จบ
+        32 => {
+            let Some(raw) = user_slice(a, 40) else { return -EINVAL };
+            let raw = raw.to_vec();
+            let v = |i: usize| u64_at(&raw, i * 8);
+            if !in_user(v(0), 1) || !in_user(v(1), 0) || !in_user(v(3), 8) || v(4) % 4 != 0 || user_slice(v(4), 4).is_none() {
+                return -EINVAL;
+            }
+            let new = tasks::NewThread { entry: v(0), stack: v(1), argument: v(2), fs_base: v(3), clear_tid: v(4) };
+            // ใส่ค่าที่ไม่ใช่ 0 ก่อนสร้าง: thread อาจจบ (เขียน 0) ก่อนที่เราจะได้หมายเลขกลับมา
+            unsafe { (v(4) as *mut u32).write_volatile(1) };
+            match tasks::spawn_thread(new) {
+                Ok(id) => id as i64,
+                Err(tasks::ThreadError::Full) => -EAGAIN,
+                Err(tasks::ThreadError::NoMemory) => -ENOMEM,
+            }
+        }
+        33 => {
+            if tasks::current_id() == pid {
+                return -EINVAL; // thread แรกต้องใช้ exit
+            }
+            tasks::end_thread()
+        }
+        // 34 futex_wait(address, expected, ms) ms = u64::MAX คือรอไม่จำกัด
+        34 => {
+            if a % 4 != 0 || user_slice(a, 4).is_none() {
+                return -EINVAL;
+            }
+            let ticks = c.checked_mul(crate::pic::TIMER_HZ).map(|t| t.div_ceil(1000));
+            let until = ticks.map_or(u64::MAX, |t| (crate::pic::ticks() + 1).saturating_add(t));
+            match tasks::futex_wait(a, b as u32, until) {
+                tasks::FutexWait::Woken => 0,
+                tasks::FutexWait::Changed => -EAGAIN,
+                tasks::FutexWait::TimedOut => -ETIMEDOUT,
+                tasks::FutexWait::Stopped => -EINTR,
+            }
+        }
+        35 => tasks::futex_wake(a, b as usize) as i64,
+        36 => {
+            if !in_user(a, 8) {
+                return -EINVAL; // ค่าที่ CPU ไม่ยอมรับจะทำให้ wrmsr เกิด exception ในเคอร์เนล
+            }
+            tasks::set_fs_base(a);
+            0
+        }
+        37 => tasks::current_id() as i64,
+        38 => tasks::thread_count() as i64,
+        39 => {
+            tasks::yield_now();
+            0
+        }
         _ => -1, // ไม่รู้จักบริการนี้
     }
 }
@@ -685,7 +761,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
 // (รูปในหน้าเว็บ CSS ฯลฯ) จำกัด MAX_FETCHES งานพร้อมกันทั้งระบบ เกินคืน -EAGAIN ให้ลองใหม่ทีหลัง
 fn http_request(table: u64, flags: u64) -> i64 {
     let follow = flags & 1 != 0;
-    let pid = tasks::current_id();
+    let pid = tasks::current_process();
     let Some(raw) = user_slice(table, 64) else { return -EINVAL };
     let mut v = [0u64; 8];
     for (i, x) in v.iter_mut().enumerate() {
@@ -695,7 +771,7 @@ fn http_request(table: u64, flags: u64) -> i64 {
         if len == 0 {
             return Some(String::new());
         }
-        user_slice(ptr, len).and_then(|b| core::str::from_utf8(b).ok()).map(String::from)
+        user_slice(ptr, len).and_then(|b| String::from_utf8(b.to_vec()).ok())
     };
     let (Some(method), Some(url), Some(headers)) = (text(v[0], v[1].min(16)), text(v[2], v[3].min(8192)), text(v[4], v[5].min(65536)))
     else {
@@ -734,7 +810,7 @@ fn http_request(table: u64, flags: u64) -> i64 {
             return -EAGAIN; // งานเต็มทั้งระบบ
         };
         // ผลส่งกลับทาง FETCHES ไม่มีใครเรียก collect: บอก scheduler ว่าจบแล้วล้างช่องงานทิ้งได้เลย
-        // (ไม่งั้นงาน "done" ค้างเต็มตาราง 16 ช่อง แล้วโหลดอะไรต่อไม่ได้อีก)
+        // (ไม่งั้นงาน "done" ค้างเต็มตาราง แล้วโหลดอะไรต่อไม่ได้อีก)
         tasks::release(task);
         if let Some(f) = FETCHES.lock().iter_mut().find(|f| f.id == id) {
             f.task = Some(task);
@@ -757,7 +833,7 @@ struct Fetch {
 }
 static FETCHES: SpinLock<Vec<Fetch>> = SpinLock::new(Vec::new());
 static NEXT_FETCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
-const MAX_FETCHES: usize = 6; // ตารางงานมี 16 ช่อง ต้องเหลือให้งานอื่นด้วย
+const MAX_FETCHES: usize = 6; // โหลดพร้อมกันมากกว่านี้เว็บไม่เร็วขึ้น แต่กิน stack 512 KiB ต่องาน
 
 // syscall 28: งานโหลดเสร็จหรือยัง เสร็จ = คืน fd ของผล (แบบเดียวกับแบบรอ), ยัง = -EAGAIN
 // 31 http_cancel(id): เลิกโหลด (เช่นผู้ใช้เปลี่ยนหน้า) หยุดงานเบื้องหลังทันที ช่องโหลดว่างให้คำขอใหม่
@@ -815,17 +891,18 @@ fn brk(pid: u32, address: u64) -> i64 {
         return old as i64;
     }
     if address > old {
-        let Some(mut space) = tasks::take_space() else { return old as i64 };
+        let Some(space) = tasks::current_space() else { return old as i64 };
+        let mut memory = space.memory.lock();
         let mut page = (old + 0xFFF) & !0xFFF;
         let mut ok = true;
         while page < address {
-            if space.page(page).is_none() {
+            if memory.page(page).is_none() {
                 ok = false; // เกินโควตา RAM ของโปรแกรม
                 break;
             }
             page += 4096;
         }
-        tasks::put_space(space);
+        drop(memory);
         if !ok {
             return old as i64;
         }

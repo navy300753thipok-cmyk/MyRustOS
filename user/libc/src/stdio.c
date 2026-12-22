@@ -6,6 +6,7 @@
 #include <string.h>
 #include <errno.h>
 #include <myos.h>
+#include "lock.h"
 
 #define F_READ 1
 #define F_WRITE 2
@@ -23,7 +24,28 @@ struct FILE {
     size_t wlen;         /* writing: bytes waiting in the buffer */
     unsigned char own[BUFSIZ];
     struct FILE *next;   /* all open files (exit flushes them) */
+    volatile int lock;   /* one thread at a time; the owner may lock it again (depth) */
+    struct __thread_data *owner;
+    int depth;
 };
+
+void flockfile(FILE *f) {
+    struct __thread_data *me = __self();
+    if (__atomic_load_n(&f->owner, __ATOMIC_RELAXED) != me) {
+        __lock(&f->lock);
+        __atomic_store_n(&f->owner, me, __ATOMIC_RELAXED);
+    }
+    f->depth++;
+}
+void funlockfile(FILE *f) {
+    if (--f->depth) return;
+    __atomic_store_n(&f->owner, 0, __ATOMIC_RELAXED);
+    __unlock(&f->lock);
+}
+/* LOCKED(f): hold the file until the end of the function, whichever way it returns */
+static inline void unlock_later(FILE **f) { funlockfile(*f); }
+#define LOCKED(f) flockfile(f); __attribute__((cleanup(unlock_later))) FILE *locked_file = (f); (void)locked_file
+static volatile int list_lock; /* for the list of open files */
 
 static FILE std_in = { 0, F_READ, _IOLBF, EOF, std_in.own, BUFSIZ, 0, 0, 0, {0}, 0 };
 static FILE std_out = { 1, F_WRITE, _IOLBF, EOF, std_out.own, BUFSIZ, 0, 0, 0, {0}, &std_in };
@@ -51,9 +73,17 @@ static void drop_read(FILE *f) {
 
 int fflush(FILE *f) {
     if (!f) {
-        for (FILE *g = files; g; g = g->next) fflush(g);
+        /* exit() lands here: do not wait forever for a file some other thread holds */
+        for (FILE *g = files; g; g = g->next) {
+            int c = 0;
+            if (g->owner == __self() || __atomic_compare_exchange_n(&g->lock, &c, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                if (g->wlen) flush_write(g);
+                if (g->owner != __self()) __unlock(&g->lock);
+            }
+        }
         return 0;
     }
+    LOCKED(f);
     if (f->wlen) return flush_write(f);
     return 0;
 }
@@ -78,8 +108,10 @@ FILE *fopen(const char *path, const char *mode) {
     f->ungot = EOF;
     f->buf = f->own;
     f->size = BUFSIZ;
+    __lock(&list_lock);
     f->next = files;
     files = f;
+    __unlock(&list_lock);
     return f;
 }
 
@@ -87,8 +119,10 @@ int fclose(FILE *f) {
     int r = fflush(f);
     if (f->fd > 2 && close(f->fd) < 0) r = EOF;
     if (f == stdin || f == stdout || f == stderr) return r;
+    __lock(&list_lock);
     for (FILE **link = &files; *link; link = &(*link)->next)
         if (*link == f) { *link = f->next; break; }
+    __unlock(&list_lock);
     free(f);
     return r;
 }
@@ -99,17 +133,20 @@ FILE *freopen(const char *path, const char *mode, FILE *f) {
     if (!g) return 0;
     fflush(f);
     if (f->fd > 2) close(f->fd);
-    FILE *keep = f->next;
+    __lock(&list_lock);
+    FILE *keep = f->next == g ? g->next : f->next;
+    for (FILE **link = &files; *link; link = &(*link)->next)
+        if (*link == g) { *link = g->next; break; }
     *f = *g;
     f->buf = f->own;
     f->next = keep;
-    for (FILE **link = &files; *link; link = &(*link)->next)
-        if (*link == g) { *link = g->next; break; }
+    __unlock(&list_lock);
     free(g);
     return f;
 }
 
 int setvbuf(FILE *f, char *buf, int mode, size_t size) {
+    LOCKED(f);
     (void)buf; (void)size; /* we keep our own buffer */
     fflush(f);
     f->mode = mode;
@@ -117,6 +154,7 @@ int setvbuf(FILE *f, char *buf, int mode, size_t size) {
 }
 
 int fgetc(FILE *f) {
+    LOCKED(f);
     if (f->ungot != EOF) { int c = f->ungot; f->ungot = EOF; return c; }
     if (f->rpos >= f->rlen) {
         if (f->wlen) flush_write(f);
@@ -132,12 +170,14 @@ int getc(FILE *f) { return fgetc(f); }
 int getchar(void) { return fgetc(stdin); }
 int ungetc(int c, FILE *f) {
     if (c == EOF) return EOF;
+    LOCKED(f);
     f->ungot = (unsigned char)c;
     f->flags &= ~F_EOF;
     return c;
 }
 
 char *fgets(char *s, int n, FILE *f) {
+    LOCKED(f);
     int i = 0;
     while (i < n - 1) {
         int c = fgetc(f);
@@ -154,6 +194,7 @@ size_t fread(void *p, size_t size, size_t n, FILE *f) {
     size_t total = size * n, got = 0;
     unsigned char *out = p;
     if (!total) return 0;
+    LOCKED(f);
     while (got < total) {
         if (f->ungot == EOF && f->rpos >= f->rlen && total - got >= f->size && f != stdin) {
             /* big read: straight into the caller's memory, no buffer */
@@ -179,6 +220,7 @@ size_t fwrite(const void *p, size_t size, size_t n, FILE *f) {
     size_t total = size * n;
     const unsigned char *in = p;
     if (!total) return 0;
+    LOCKED(f);
     if (f->rlen || f->ungot != EOF) drop_read(f);
     for (size_t i = 0; i < total; i++) {
         f->buf[f->wlen++] = in[i];
@@ -193,9 +235,10 @@ int fputc(int c, FILE *f) { unsigned char b = (unsigned char)c; return fwrite(&b
 int putc(int c, FILE *f) { return fputc(c, f); }
 int putchar(int c) { return fputc(c, stdout); }
 int fputs(const char *s, FILE *f) { size_t n = strlen(s); return fwrite(s, 1, n, f) == n ? 0 : EOF; }
-int puts(const char *s) { return fputs(s, stdout) == 0 && fputc('\n', stdout) != EOF ? 0 : EOF; }
+int puts(const char *s) { LOCKED(stdout); return fputs(s, stdout) == 0 && fputc('\n', stdout) != EOF ? 0 : EOF; }
 
 int fseek(FILE *f, long off, int whence) {
+    LOCKED(f);
     if (fflush(f)) return -1;
     if (whence == SEEK_CUR) off -= (long)(f->rlen - f->rpos) + (f->ungot != EOF);
     f->rpos = f->rlen = 0;
@@ -205,6 +248,7 @@ int fseek(FILE *f, long off, int whence) {
     return 0;
 }
 long ftell(FILE *f) {
+    LOCKED(f);
     long pos = lseek(f->fd, 0, SEEK_CUR);
     if (pos < 0) return -1;
     return pos - (long)(f->rlen - f->rpos) - (f->ungot != EOF) + (long)f->wlen;
@@ -240,8 +284,10 @@ FILE *fdopen(int fd, const char *mode) {
     f->ungot = EOF;
     f->buf = f->own;
     f->size = BUFSIZ;
+    __lock(&list_lock);
     f->next = files;
     files = f;
+    __unlock(&list_lock);
     return f;
 }
 

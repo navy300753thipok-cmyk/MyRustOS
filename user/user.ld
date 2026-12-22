@@ -14,6 +14,10 @@ SECTIONS {
         KEEP(*(.init_array .ctors))
         __init_array_end = .;
     }
+    /* ตัวแปรแบบ __thread (แต่ละ thread มีของตัวเอง): ตรงนี้คือ "ต้นแบบ" ที่ libc ก๊อปให้ทุก thread */
+    .tdata : ALIGN(64) { __tdata_start = .; *(.tdata .tdata.*) }
+    .tbss : ALIGN(64) { *(.tbss .tbss.*) }
+    .tlsinfo : ALIGN(8) { __tls_info = .; QUAD(__tdata_start) QUAD(SIZEOF(.tdata)) QUAD(SIZEOF(.tbss)) }
     .data : { *(.data .data.*) *(.got .got.*) }
     .bss : { *(.bss .bss.*) *(COMMON) }
     /DISCARD/ : { *(.eh_frame*) *(.note*) *(.comment) }

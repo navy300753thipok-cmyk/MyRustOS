@@ -37,4 +37,5 @@ int asprintf(char **out, const char *fmt, ...); int vasprintf(char **out, const 
 long getline(char **line, size_t *cap, FILE *f); long getdelim(char **line, size_t *cap, int delim, FILE *f);
 int vsscanf(const char *s, const char *fmt, va_list ap);
 int fscanf(FILE *f, const char *fmt, ...);
+void flockfile(FILE *f); void funlockfile(FILE *f); /* several printf in a row without another thread in between */
 #endif

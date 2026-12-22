@@ -95,7 +95,7 @@ Background jobs (run while you keep working):
 Disks: mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
 Sound (PC speaker): beep [HZ] [MS], play [NOTES]  e.g. play C D E F G:2 - C5
 User programs (ring 3, own memory, talk to the kernel by system calls):
-  hello, count, segv, loop, chello, paint (C), lua [FILE]  or  run FILE [ARGS]  (Ctrl+C stops)
+  hello, count, segv, loop, chello, threads, paint (C), lua [FILE]  or  run FILE [ARGS]  (Ctrl+C stops)
 Apps: cal [M Y], calendar, clock, mines, wallpaper [NAME]
 Network: ifconfig, netsettings, ping HOST, nslookup NAME, wget URL [FILE], browser [URL], web [URL]
 Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears
@@ -105,7 +105,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "snake", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "paint", "lua", "df", "ps", "kill", "top", "netsettings", "primes", "sleep", "spin", "beep", "play", "mount",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "snake", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "netsettings", "primes", "sleep", "spin", "beep", "play", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "mines", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
@@ -397,15 +397,16 @@ impl Terminal {
     }
 
     fn ps(&mut self) {
-        let _ = writeln!(self, "  PID  NAME          STATE      CPU%   TIME  AGE  PROGRESS");
+        let _ = writeln!(self, "  PID  NAME          STATE     THR  CPU%   TIME  AGE  PROGRESS");
         for t in tasks::list() {
             let progress = if t.killable { alloc::format!("{}%", t.progress) } else { String::from("-") };
             let _ = writeln!(
                 self,
-                "{:5}  {:<12}  {:<9} {:4}% {:5}s {:4}s  {}",
+                "{:5}  {:<12}  {:<9} {:3} {:4}% {:5}s {:4}s  {}",
                 t.id,
                 t.name.as_str(),
                 t.state.name(),
+                t.threads,
                 t.cpu_percent,
                 t.cpu_seconds,
                 t.age_seconds,
