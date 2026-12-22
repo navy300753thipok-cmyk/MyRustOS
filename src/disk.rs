@@ -60,13 +60,7 @@ impl Disk {
         READ_BYTES.fetch_add(buffer.len() as u64, Ordering::Relaxed);
         let _io = IO.lock(); // _io ปล่อยกุญแจเองตอนจบฟังก์ชัน
         match self {
-            Disk::Ata(d) => {
-                for (i, chunk) in buffer.chunks_exact_mut(SECTOR_SIZE).enumerate() {
-                    // try_into = แปลง &mut [u8] (ยาวไม่รู้) เป็น &mut [u8; 512] (ยาวตายตัว) ถ้ายาวไม่ตรงได้ Err
-                    d.read(lba + i as u32, chunk.try_into().unwrap())?;
-                }
-                Ok(())
-            }
+            Disk::Ata(d) => d.read_many(lba, buffer),
             Disk::Ahci(d) => d.read(lba as u64, buffer),
             Disk::Usb(d) => d.read(lba, buffer),
         }
@@ -77,12 +71,7 @@ impl Disk {
         WRITTEN_BYTES.fetch_add(buffer.len() as u64, Ordering::Relaxed);
         let _io = IO.lock();
         match self {
-            Disk::Ata(d) => {
-                for (i, chunk) in buffer.chunks_exact(SECTOR_SIZE).enumerate() {
-                    d.write(lba + i as u32, chunk.try_into().unwrap())?;
-                }
-                Ok(())
-            }
+            Disk::Ata(d) => d.write_many(lba, buffer),
             Disk::Ahci(d) => d.write(lba as u64, buffer),
             Disk::Usb(d) => d.write(lba, buffer),
         }

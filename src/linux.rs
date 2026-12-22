@@ -1112,8 +1112,9 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Address
     let exe = fs::resolve(cwd, path);
     let user = crate::users::by_uid(tasks::cred().uid);
     let (user_name, home) = user.map_or((String::from("root"), String::from("root")), |u| (u.name, u.home));
-    let environment = [
-        String::from("PATH=/bin:/usr/bin:/sbin:/usr/sbin"),
+    let (vars, folders) = crate::apps::environment();
+    let mut environment = alloc::vec![
+        format!("PATH=/bin:/usr/bin:/sbin:/usr/sbin{}", folders.iter().map(|f| format!(":{}", f)).collect::<String>()),
         format!("HOME=/{}", home),
         format!("USER={}", user_name),
         format!("LOGNAME={}", user_name),
@@ -1122,6 +1123,7 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Address
         String::from("LANG=C.UTF-8"),
         String::from("SHELL=/bin/sh"),
     ];
+    environment.extend(vars);
     let program = build(elf, &exe, &words, &environment)?;
     let terminal = || Some(Fd { object: Object::Terminal, cloexec: false, flags: 2 });
     let pid = tasks::current_id();

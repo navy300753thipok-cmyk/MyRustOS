@@ -145,8 +145,9 @@ pub fn sync() {
         fs.dirty = false;
         fs.to_bytes()
     }; // ปลดล็อก FS ก่อนเขียนดิสก์ (เขียนดิสก์ช้า ไม่ควรถือล็อกนาน)
+    let start = crate::pic::ticks();
     match crate::storage::save(&data) {
-        Ok(()) => serial_println!("disk: saved {} bytes", data.len()),
+        Ok(()) => serial_println!("disk: saved {} bytes in {} ms", data.len(), (crate::pic::ticks() - start) * 1000 / crate::pic::TIMER_HZ),
         Err(crate::ata::DiskError::NoDisk) => {} // ไม่มีดิสก์: อยู่ใน RAM อย่างเดียว
         Err(e) => serial_println!("disk: save failed: {}", e.message()),
     }
@@ -252,7 +253,8 @@ impl RamFs {
     // แปลงไฟล์ทั้งหมดเป็นไบต์ก้อนเดียว: [จำนวนไฟล์ 4 ไบต์] แล้วต่อด้วยแต่ละไฟล์
     // [ความยาวชื่อ 1 ไบต์][ชื่อ][ความยาวข้อมูล 4 ไบต์][ข้อมูล]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        // จองให้พอทีเดียว: ของหลายสิบ MB ถ้าให้ Vec ค่อย ๆ โต จะก๊อปซ้ำหลายรอบทั้งที่ถือกุญแจ FS อยู่
+        let mut out = Vec::with_capacity(self.files.iter().map(|f| f.data.len() + f.name.len() + 64).sum::<usize>() + self.dirs.len() * 128 + 4096);
         out.extend_from_slice(&((self.files.len() + self.dirs.len() + 1) as u32).to_le_bytes());
         // โฟลเดอร์ก่อน (ชื่อลงท้าย / ไม่มีข้อมูล) ตอนอ่านกลับจะได้สร้างโฟลเดอร์แม่ก่อนไฟล์ข้างใน
         for d in &self.dirs {

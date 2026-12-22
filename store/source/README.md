@@ -12,3 +12,17 @@ To build it the same way: unpack both, apply the patches in the order `APKBUILD`
 (on Alpine: `abuild` in `main/busybox`).
 
 The package also contains the musl 1.2.6 loader (MIT licence, https://musl.libc.org).
+
+# Source code for curl
+
+`curl-8.24.0.pkg` contains two libraries under the GNU LGPL (version 3 or later), as built by Alpine Linux 3.25 (x86_64), unchanged.
+Their complete source code, with the build script of Alpine (it uses no patches):
+
+| File | What it is | SHA-256 |
+|---|---|---|
+| `libidn2-2.3.8.tar.gz` | the original release from https://ftp.gnu.org/gnu/libidn/ | `f557911bf6171621e1f72ff35f5b1825bb35b52ed45325dcdee931e5d3c0787a` |
+| `libunistring-1.4.2.tar.xz` | the original release from https://ftp.gnu.org/gnu/libunistring/ | `5b46e74377ed7409c5b75e7a96f95377b095623b689d8522620927964a41499c` |
+| `alpine-libidn2-APKBUILD`, `alpine-libunistring-APKBUILD` | build scripts from aports, branch 3.25-stable | |
+
+The rest of that package, and everything in `python-3.14.11.pkg`, has licences that do not ask for the source code
+(see `LICENSES.txt` inside each package).

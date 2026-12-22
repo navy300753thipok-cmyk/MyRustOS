@@ -18,7 +18,7 @@ $iso = Join-Path $PSScriptRoot "os.iso"
 $disk = Join-Path $PSScriptRoot "disk.img"
 if (-not (Test-Path $disk)) {
     $stream = [System.IO.File]::Create($disk)
-    $stream.SetLength(64MB)
+    $stream.SetLength(128MB)
     $stream.Close()
 }
 $cores = [Math]::Min(4, [Environment]::ProcessorCount)

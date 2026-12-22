@@ -46,3 +46,10 @@ pub fn write_words(port: u16, buffer: &[u8]) {
         asm!("rep outsw", in("dx") port, inout("rsi") buffer.as_ptr() => _, inout("rcx") buffer.len() / 2 => _, options(nostack, preserves_flags, readonly))
     }
 }
+
+pub fn outl(port: u16, value: u32) {
+    // SAFETY: เหมือน outb แต่ส่งทีละ 4 ไบต์
+    unsafe {
+        core::arch::asm!("out dx, eax", in("dx") port, in("eax") value, options(nostack, preserves_flags));
+    }
+}

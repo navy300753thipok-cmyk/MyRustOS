@@ -23,7 +23,8 @@ const DEFAULT_STORE: &str = "https://raw.githubusercontent.com/tonnamlevelup/MyR
 const STORE_CONFIG: &str = "etc/appstore.cfg"; // บรรทัดแรก = ที่อยู่คลังอื่น (เฉพาะ root แก้ได้)
 static PUBLIC_KEY: &[u8; 32] = include_bytes!("../store/public.key");
 const DIR: &str = ".apps";
-const MAX_SIZE: usize = 4 * 1024 * 1024;
+const MAX_SIZE: usize = 24 * 1024 * 1024; // ไฟล์ที่โหลด
+const MAX_UNPACKED: usize = 64 * 1024 * 1024;
 
 pub type Art = [u8; 256]; // รูป 16 x 16: '#' ขาว, 'o' เข้ม, '+' สีเน้น, '.' โปร่งใส
 
@@ -111,7 +112,7 @@ fn store_address() -> String {
 }
 
 fn download(name: &str) -> Result<Vec<u8>, String> {
-    let r = crate::http::get(&format!("{}{}", store_address(), name))?;
+    let r = crate::http::get_big(&format!("{}{}", store_address(), name), MAX_SIZE)?;
     if r.status != 200 {
         return Err(format!("{} {}", r.status, r.reason));
     }
@@ -170,7 +171,14 @@ pub fn install(app: &AppInfo) -> Result<(), String> {
     make_dir().map_err(|e| format!("{}", e))?;
     let (program, info) = paths(&app.id);
     if app.tools {
-        let files = unpack(&data).ok_or_else(|| String::from("The package is damaged"))?;
+        let damaged = || String::from("The package is damaged");
+        let data = if data.starts_with(PACKED) { crate::image::inflate_zlib(&data[PACKED.len()..], MAX_UNPACKED).map_err(|_| damaged())? } else { data };
+        let files = unpack(&data).ok_or_else(damaged)?;
+        if let Some(disk) = crate::storage::info() {
+            if disk.used + data.len() > disk.capacity {
+                return Err(format!("Needs {} MB of disk space, {} MB is free", data.len() / 1_000_000 + 1, disk.capacity.saturating_sub(disk.used) / 1_000_000));
+            }
+        }
         let folder = fs::join(&dir(), &app.id);
         let mut fs = FS.lock();
         let result = (|| {
@@ -180,6 +188,13 @@ pub fn install(app: &AppInfo) -> Result<(), String> {
             fs.mkdir(&folder)?;
             for (name, body) in files {
                 let path = fs::join(&folder, name);
+                // "lib/python3.14/x.so": สร้างโฟลเดอร์ข้างบนทีละชั้นถ้ายังไม่มี
+                for (i, _) in name.match_indices('/') {
+                    let parent = fs::join(&folder, &name[..i]);
+                    if !fs.is_dir(&parent) {
+                        fs.mkdir(&parent)?;
+                    }
+                }
                 fs.write(&path, body, false)?;
                 if body.starts_with(b"\x7fELF") {
                     fs.chmod(&path, 0o755)?;
@@ -197,9 +212,11 @@ pub fn install(app: &AppInfo) -> Result<(), String> {
     result.map_err(|e| format!("{}", e))
 }
 
+const PACKED: &[u8] = b"MYPKG2\n"; // ตามด้วยแพ็กเกจแบบ MYPKG1 ที่บีบอัดด้วย zlib (ของใหญ่ โหลดเร็วขึ้นครึ่งหนึ่ง)
+
 // แพ็กเกจหลายไฟล์: "MYPKG1" แล้วบรรทัดละ "ขนาด ชื่อ" จบด้วยบรรทัดว่าง ตามด้วยเนื้อไฟล์ต่อกัน
 fn unpack(data: &[u8]) -> Option<Vec<(&str, &[u8])>> {
-    let end = data.windows(2).take(4096).position(|w| w == b"\n\n")?;
+    let end = data.windows(2).take(32 * 1024).position(|w| w == b"\n\n")?;
     let mut lines = core::str::from_utf8(&data[..end]).ok()?.lines();
     let mut at = end + 2;
     let mut out = Vec::new();
@@ -208,8 +225,9 @@ fn unpack(data: &[u8]) -> Option<Vec<(&str, &[u8])>> {
     }
     for line in lines {
         let (size, name) = line.split_once(' ')?;
-        // ชื่อไฟล์ธรรมดาเท่านั้น: ห้ามมี / และห้ามขึ้นต้นด้วยจุด (กันเขียนออกนอกโฟลเดอร์)
-        if name.is_empty() || name.starts_with('.') || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        // ทุกท่อนของ path เป็นชื่อธรรมดา: ห้ามว่าง ห้ามขึ้นต้นด้วยจุด (กัน ../ เขียนออกนอกโฟลเดอร์)
+        let plain = |part: &str| !part.is_empty() && !part.starts_with('.') && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        if !name.split('/').all(plain) {
             return None;
         }
         let next = at.checked_add(size.parse().ok()?)?;
@@ -233,6 +251,30 @@ pub fn commands() -> Vec<(String, String)> {
         }
     }
     out
+}
+
+// ตัวแปรแวดล้อมที่ชุดเครื่องมือขอ (บรรทัด "env ชื่อ=ค่า" ในไฟล์ commands, $HERE = โฟลเดอร์ของชุดนั้น)
+// และโฟลเดอร์ทั้งหมดสำหรับ PATH ให้ sh เรียกโปรแกรมของชุดอื่นได้
+pub fn environment() -> (Vec<String>, Vec<String>) {
+    let dir = dir();
+    let (mut vars, mut folders) = (Vec::new(), Vec::new());
+    for app in installed().iter().filter(|a| a.tools) {
+        let folder = fs::join(&dir, &app.id);
+        let fs = FS.lock();
+        let Ok(list) = fs.read(&fs::join(&folder, "commands")) else { continue };
+        let here = format!("/{}", folder);
+        for var in String::from_utf8_lossy(list).lines().filter_map(|l| l.strip_prefix("env ")).map(|v| v.replace("$HERE", &here)) {
+            let Some((name, value)) = var.split_once('=') else { continue };
+            // สองชุดตั้งชื่อเดียวกัน (LD_LIBRARY_PATH): ต่อกันด้วย : แบบ PATH ไม่ใช่ทับกัน
+            match vars.iter_mut().find(|v: &&mut String| v.split_once('=').is_some_and(|(n, _)| n == name)) {
+                Some(old) if name.ends_with("_PATH") => *old = format!("{}:{}", old, value),
+                Some(_) => {}
+                None => vars.push(var),
+            }
+        }
+        folders.push(here);
+    }
+    (vars, folders)
 }
 
 fn paths(id: &str) -> (String, String) {

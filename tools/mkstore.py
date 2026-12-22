@@ -10,6 +10,7 @@ The private key lives OUTSIDE the project: ../keys/appstore.pem (or set MYOS_STO
 import hashlib
 import os
 import shutil
+import linux_packages
 import subprocess
 import sys
 import tarfile
@@ -102,13 +103,55 @@ printenv printf pwd readlink realpath rev rm rmdir sed seq setsid sh sha1sum sha
 sort split stat strings sum sync tac tail tar tee test time timeout tr tree true truncate tty uname unexpand uniq unix2dos
 unlink unlzma unxz unzip uptime usleep uudecode uuencode vi watch wc which whoami xargs xxd xzcat yes zcat""".split()
 
+CURL = """
+................
+................
+................
+.....####.......
+...##....##.....
+..##......##....
+..##............
+..##....++..++..
+..##....++..++..
+..##............
+..##......##....
+...##....##.....
+.....####.......
+................
+................
+................
+"""
+PYTHON = """
+................
+.....######.....
+....#.######....
+....########....
+........####....
+..##########.+..
+.###########.++.
+.####........++.
+.###.++++++++++.
+.###.++++++++++.
+..##.+++++++++..
+.....++++.......
+.....+++++++....
+.....+++++.+....
+......+++++.....
+................
+"""
+
 APPS = [
     # id, name, about, version, icon colour, accent colour, art
     ("calculator", "Calculator", "Sums with brackets", "1.2.0", (58, 110, 230), (255, 176, 60), CALCULATOR),
     ("calendar", "Calendar", "Month view, any year", "1.3.0", (222, 72, 72), (255, 150, 140), CALENDAR),
     ("clock", "Clock", "Clock and stopwatch", "1.2.0", (24, 160, 140), (230, 90, 80), CLOCK),
+    ("curl", "curl", "Download from the Terminal", "8.24.0", (20, 60, 90), (110, 220, 200), CURL),
+    ("python", "Python", "Write and run Python", "3.14.11", (48, 105, 152), (255, 212, 59), PYTHON),
     ("linux-tools", "Linux Tools", "sh, vi, grep, find, awk", "1.38.0.1", (52, 58, 78), (120, 230, 140), TOOLS),
 ]
+
+
+MAKERS = {"linux-tools": "BusyBox", "curl": "curl.se", "python": "Python.org"}  # command line packages
 
 
 def linux_tools():
@@ -159,11 +202,12 @@ def main():
     lines = ["MYSTORE1", f"serial {int(time.time())}"]
     keep = set()
     for app, name, about, version, color, accent, art in APPS:
-        tools = app == "linux-tools"
+        tools = app in MAKERS
         file = f"{app}-{version}.{'pkg' if tools else 'elf'}"
         target = os.path.join(STORE, file)
         if tools:
-            data = linux_tools() or open(target, "rb").read()  # no download here: keep the package as it was
+            data = linux_packages.package(app) if app != "linux-tools" else linux_tools()
+            data = data or open(target, "rb").read()  # no download here: keep the package as it was
         else:
             data = open(os.path.join(ROOT, "user", "out", app + ".elf"), "rb").read()
         if os.path.exists(target) and open(target, "rb").read() != data:
@@ -174,7 +218,7 @@ def main():
         keep.add(file)
         rows = art.strip("\n").split("\n")
         assert len(rows) == 16 and all(len(r) == 16 for r in rows), f"{app}: the icon must be 16 x 16"
-        lines += [f"app {app}", f"kind {'tools' if tools else 'app'}", f"name {name}", f"about {about}", "by BusyBox" if tools else "by My Rust OS", f"version {version}",
+        lines += [f"app {app}", f"kind {'tools' if tools else 'app'}", f"name {name}", f"about {about}", "by " + MAKERS.get(app, "My Rust OS"), f"version {version}",
                   "color %d %d %d" % color, "accent %d %d %d" % accent, "art " + "".join(rows),
                   f"file {file}", f"size {len(data)}", f"sha256 {hashlib.sha256(data).hexdigest()}"]
         print(f"{name} {version}: {len(data)} bytes")

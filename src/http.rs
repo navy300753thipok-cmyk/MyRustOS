@@ -245,9 +245,14 @@ impl Response {
 
 // ดึงหน้าเว็บ ตาม redirect ให้เอง (ไม่เกิน 8 ครั้ง)
 pub fn get(address: &str) -> Result<Response, String> {
+    get_big(address, MAX_BODY)
+}
+
+// ไฟล์ใหญ่กว่าหน้าเว็บ (แพ็กเกจของ App Store)
+pub fn get_big(address: &str, limit: usize) -> Result<Response, String> {
     let mut url = Url::parse(address)?;
     for _ in 0..=MAX_REDIRECTS {
-        let response = fetch(&url)?;
+        let response = send(&url, "GET", "", None, limit)?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(location) = response.header("location") {
                 let next = url.join(location).ok_or_else(|| format!("redirect to an unsupported address: {}", location))?;
@@ -260,11 +265,6 @@ pub fn get(address: &str) -> Result<Response, String> {
     Err(String::from("too many redirects"))
 }
 
-// ขอหนึ่งครั้ง (ไม่ตาม redirect)
-fn fetch(url: &Url) -> Result<Response, String> {
-    send(url, "GET", "", None)
-}
-
 // คำขอแบบเต็มสำหรับโปรแกรมผู้ใช้ (userfetch.rs): method ใดก็ได้ (GET/POST/HEAD), หัวเพิ่มเติม (เช่น Cookie)
 // เป็นบรรทัด "Name: value\r\n", ข้อมูลที่ส่ง (ฟอร์ม POST) และเลือกได้ว่าจะตาม redirect เองไหม
 // (NetSurf ตามเอง เพราะต้องจดคุกกี้และเปลี่ยน URL ของหน้าเอง)
@@ -273,7 +273,7 @@ pub fn request(method: &str, address: &str, headers: &str, body: Option<&[u8]>, 
     let mut method = String::from(method);
     let mut body = body;
     for _ in 0..=MAX_REDIRECTS {
-        let response = send(&url, &method, headers, body)?;
+        let response = send(&url, &method, headers, body, MAX_BODY)?;
         if follow && matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(location) = response.header("location") {
                 let next = url.join(location).ok_or_else(|| format!("redirect to an unsupported address: {}", location))?;
@@ -291,10 +291,10 @@ pub fn request(method: &str, address: &str, headers: &str, body: Option<&[u8]>, 
 }
 
 // ส่งคำขอ: ลองสายที่เก็บไว้ก่อน ถ้าเว็บปิดสายนั้นไปแล้วระหว่างว่าง (ยังไม่ได้คำตอบสักไบต์) ลองใหม่ด้วยสายใหม่หนึ่งครั้ง
-fn send(url: &Url, method: &str, extra_headers: &str, body: Option<&[u8]>) -> Result<Response, String> {
+fn send(url: &Url, method: &str, extra_headers: &str, body: Option<&[u8]>, limit: usize) -> Result<Response, String> {
     let key = pool_key(url);
     if let Some(connection) = pool_take(&key) {
-        match exchange(connection, &key, url, method, extra_headers, body) {
+        match exchange(connection, &key, url, method, extra_headers, body, limit) {
             Ok(response) => return Ok(response),
             Err(Failure::Stale) => {} // สายเก่าใช้ไม่ได้แล้ว เปิดใหม่ข้างล่าง
             Err(Failure::Error(e)) => return Err(e),
@@ -303,7 +303,7 @@ fn send(url: &Url, method: &str, extra_headers: &str, body: Option<&[u8]>) -> Re
             return Err(String::from("stopped"));
         }
     }
-    match exchange(Connection::open(url)?, &key, url, method, extra_headers, body) {
+    match exchange(Connection::open(url)?, &key, url, method, extra_headers, body, limit) {
         Ok(response) => Ok(response),
         Err(Failure::Stale) => Err(String::from("the server closed the connection without an answer")),
         Err(Failure::Error(e)) => Err(e),
@@ -329,7 +329,7 @@ impl From<&str> for Failure {
 
 // คำขอ-คำตอบหนึ่งรอบบนสายที่ให้มา จบแล้วถ้าสายยังดีอยู่ คืนเข้า POOL
 fn exchange(mut connection: Connection, key: &str, url: &Url, method: &str, extra_headers: &str,
-            body: Option<&[u8]>) -> Result<Response, Failure> {
+            body: Option<&[u8]>, limit: usize) -> Result<Response, Failure> {
     let host = if url.default_port() { url.host.clone() } else { format!("{}:{}", url.host, url.port) };
     // หัวที่โปรแกรมส่งมาเองแทนค่ามาตรฐานได้ (User-Agent, Accept)
     let has = |name: &str| extra_headers.lines().any(|l| l.len() > name.len() && l[..name.len()].eq_ignore_ascii_case(name) && l.as_bytes()[name.len()] == b':');
@@ -418,7 +418,7 @@ fn exchange(mut connection: Connection, key: &str, url: &Url, method: &str, extr
             if chunked && (body.ends_with(b"\r\n0\r\n\r\n") || body == b"0\r\n\r\n") {
                 break;
             }
-            if body.len() > MAX_BODY {
+            if body.len() > limit {
                 response.truncated = true;
                 reusable = false; // ยังมีข้อมูลค้างในสาย
                 break;

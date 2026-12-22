@@ -492,6 +492,14 @@ fn shutdown(fd: u64, how: u64) -> Result<i64, i64> {
 }
 
 fn name_of(fd: u64, address: u64, length_at: u64, peer: bool) -> Result<i64, i64> {
+    if let Some(Object::Pair { .. }) = object(fd) {
+        // socketpair ไม่มีชื่อ ตอบแค่ชนิด (AF_UNIX = 1): Python ถามอย่างนี้เพื่อดูว่า fd นี้เป็น socket แบบไหน
+        let room = user_slice(length_at, 4).and_then(|b| u32_at(b, 0)).ok_or(-EFAULT)?;
+        if put(address, &1u16.to_le_bytes()[..room.min(2) as usize]) < 0 {
+            return Err(-EFAULT);
+        }
+        return Ok(put(length_at, &2u32.to_le_bytes()));
+    }
     let socket = socket_of(fd)?;
     let names = match &*socket.link.lock() {
         Link::Tcp(t) => t.names(),
@@ -522,13 +530,16 @@ fn set_option(fd: u64, level: u64, option: u64, value: u64, length: u64) -> Resu
 }
 
 fn get_option(fd: u64, level: u64, option: u64, value: u64, length_at: u64) -> Result<i64, i64> {
-    let socket = socket_of(fd)?;
+    let pair = matches!(object(fd), Some(Object::Pair { .. }));
+    let socket = if pair { None } else { Some(socket_of(fd)?) };
     let answer: u32 = match (level, option) {
-        (1, 3) => 1 + socket.datagram as u32,
-        (1, 4) => socket.error() as u32,
+        (1, 39) => if pair { 1 } else { 2 }, // SO_DOMAIN: AF_UNIX หรือ AF_INET
+        (1, 38) => socket.as_ref().map_or(0, |s| if s.datagram { 17 } else { 6 }), // SO_PROTOCOL
+        (1, 3) => 1 + socket.as_ref().is_some_and(|s| s.datagram) as u32,
+        (1, 4) => socket.as_ref().map_or(0, |s| s.error() as u32),
         (1, 7 | 8) => 65536,
         (1, 2) | (6, 1) => 1,
-        (1, 30) => matches!(&*socket.link.lock(), Link::Listening(_)) as u32,
+        (1, 30) => socket.as_ref().is_some_and(|s| matches!(&*s.link.lock(), Link::Listening(_))) as u32,
         (6, 2) => 1460,
         _ => 0,
     };
