@@ -22,7 +22,8 @@ use crate::editor::{self, Editor};
 use crate::framebuffer::Screen;
 use crate::files::{self, Files};
 use crate::fs::FS;
-use crate::gfx::{text_width, Canvas, Rect, Rgb, ARROW, ARROW_HEIGHT, ARROW_WIDTH};
+use crate::anim::{Anim, Meter};
+use crate::gfx::{text_width, Canvas, PixelFormat, Rect, Rgb, ARROW, ARROW_HEIGHT, ARROW_WIDTH};
 use crate::keyboard::Key;
 use crate::settings::{self, Page, Settings};
 use crate::taskman::{self, TaskManager, WindowInfo};
@@ -240,7 +241,7 @@ impl Window {
 
     // พื้นที่ที่หน้าต่างกินบนจอ รวมเงา (ใช้บอกว่าต้องวาดใหม่ตรงไหนตอนย้าย)
     fn area(&self) -> Rect {
-        Rect::new(self.rect.x - 10, self.rect.y - 4, self.rect.w + 20, self.rect.h + 20)
+        shadow_area(self.rect)
     }
 
     // ตำแหน่ง (x, y) อยู่บนขอบไหนบ้าง (0 = ไม่อยู่บนขอบ) ขอบนอกกรอบ GRAB พิกเซลก็จับได้ เหมือน Windows
@@ -490,6 +491,9 @@ pub struct Desktop {
     drag: Option<Drag>,
     snap: Option<Placement>, // ระหว่างลาก: ปล่อยตอนนี้จะ snap แบบไหน (วาดกรอบตัวอย่าง)
     start_open: bool,
+    anim: Option<Anim>,
+    meter: Meter,
+    pixel_format: Option<PixelFormat>, // แบบสีของจอ (รู้หลังวาดครั้งแรก)
     start_search: String,
     start_found: Vec<Found>,
     start_pick: usize, // แถวที่ Enter จะเปิด
@@ -543,6 +547,9 @@ impl Desktop {
             drag: None,
             snap: None,
             start_open: false,
+            anim: None,
+            meter: Meter::new(),
+            pixel_format: None,
             start_search: String::new(),
             start_found: Vec::new(),
             start_pick: 0,
@@ -588,6 +595,7 @@ impl Desktop {
 
     // จอเปลี่ยนขนาด: จัดหน้าต่างและไอคอนให้อยู่ในจอใหม่ทั้งหมด
     pub fn screen_resized(&mut self, width: usize, height: usize) {
+        self.anim = None;
         self.width = width as i32;
         self.height = height as i32;
         art::load_lake(width, height);
@@ -667,6 +675,7 @@ impl Desktop {
         self.user.clear();
         self.home.clear();
         self.wallpaper = 0;
+        self.anim = None; // ภาพหน้าต่างของคนเก่า
         self.mark_all();
     }
 
@@ -1090,9 +1099,70 @@ impl Desktop {
         self.start_open = false;
         self.desktop_focus = false;
         self.mark_all();
+        if let Some(picture) = self.picture_of(slot) {
+            self.start_anim(Some(slot), picture, (crate::anim::smaller(rect), 0), (rect, 256), 14);
+        }
+    }
+
+    // ภาพของหน้าต่างบนสุด ไว้ใช้ทำแอนิเมชัน (None = ไม่ทำ: ไม่ใช่บานบนสุด, เครื่องช้า, หน่วยความจำเหลือน้อย)
+    fn picture_of(&mut self, slot: usize) -> Option<(Vec<u32>, (usize, usize))> {
+        let format = self.pixel_format?;
+        if self.login.is_some() || self.top_of_order() != Some(slot) || !self.meter.allowed() {
+            return None;
+        }
+        let win = self.windows.get_mut(slot)?.as_mut().filter(|w| !w.minimized)?;
+        let real = (win.rect, win.placement);
+        let (w, h) = (real.0.w.max(1) as usize, real.0.h.max(1) as usize);
+        if crate::heap::free_bytes() < w * h * 4 + 48 * 1024 * 1024 {
+            return None;
+        }
+        let mut pixels = alloc::vec![0u32; w * h];
+        // วาดที่มุม (0, 0) ของภาพ แบบไม่มีเงาและมุมโค้ง (สองอย่างนั้นวาดสดทุกเฟรม) แล้วคืนค่าเดิม
+        win.rect = Rect::new(0, 0, real.0.w, real.0.h);
+        win.placement = Placement::Maximized;
+        draw_window(&mut Canvas::new(&mut pixels, w, h, w, format), win, true, None);
+        (win.rect, win.placement) = real;
+        Some((pixels, (w, h)))
+    }
+
+    fn start_anim(&mut self, slot: Option<usize>, picture: (Vec<u32>, (usize, usize)), from: (Rect, u32), to: (Rect, u32), length: u64) {
+        self.anim = Some(Anim::new(slot, picture.0, picture.1, from, to, length));
+        self.mark_all();
+    }
+
+    // จบทันที: แสดงของจริง
+    fn end_anim(&mut self) {
+        if let Some(anim) = self.anim.take() {
+            self.mark(shadow_area(anim.rect));
+            if let Some(Some(win)) = anim.slot.and_then(|s| self.windows.get(s)) {
+                self.mark(win.area());
+            }
+        }
+    }
+
+    fn step_anim(&mut self, now: u64) {
+        let Some(anim) = &mut self.anim else { return };
+        let old = (anim.rect, anim.alpha);
+        if !anim.step(now) {
+            self.end_anim();
+        } else if old != (anim.rect, anim.alpha) {
+            let area = shadow_area(old.0).union(shadow_area(anim.rect));
+            self.mark(area);
+        }
+    }
+
+    // ที่ที่หน้าต่างย่อลงไป: ไอคอนของแอปบนแถบล่าง
+    fn dock_spot(&self, kind: AppKind) -> Rect {
+        let r = self.target_rect(Target::Dock(kind));
+        if r.is_empty() { Rect::new(self.width / 2 - 24, self.height - PANEL_H, 48, PANEL_H) } else { r }
     }
 
     fn close(&mut self, slot: usize) {
+        self.end_anim();
+        if let (Some(picture), Some(Some(win))) = (self.picture_of(slot), self.windows.get(slot)) {
+            let rect = win.rect;
+            self.start_anim(None, picture, (rect, 256), (crate::anim::smaller(rect), 0), 10);
+        }
         if let Some(i) = self.order.iter().position(|&s| s == slot) {
             self.order.remove(i); // เอาออกจากลำดับ ตัวที่อยู่เหนือเลื่อนลงมาเอง
         }
@@ -1106,6 +1176,7 @@ impl Desktop {
     // ยกขึ้นบนสุด (ถ้าย่ออยู่ก็คืนกลับมาด้วย)
     fn bring_to_front(&mut self, slot: usize) {
         let mut changed = core::mem::take(&mut self.desktop_focus); // หน้าต่างได้ focus แทน desktop
+        let was_minimized = matches!(&self.windows[slot], Some(w) if w.minimized);
         if let Some(win) = &mut self.windows[slot] {
             if win.minimized {
                 win.minimized = false;
@@ -1122,6 +1193,13 @@ impl Desktop {
         if changed {
             self.mark_all();
         }
+        if was_minimized {
+            self.end_anim();
+            if let (Some(picture), Some(Some(win))) = (self.picture_of(slot), self.windows.get(slot)) {
+                let (rect, kind) = (win.rect, win.kind);
+                self.start_anim(Some(slot), picture, (self.dock_spot(kind), 0), (rect, 256), 18);
+            }
+        }
     }
 
     fn top_of_order(&self) -> Option<usize> {
@@ -1130,8 +1208,15 @@ impl Desktop {
 
     // ย่อลง taskbar: ซ่อนไว้ แล้วย้ายไปล่างสุด หน้าต่างถัดไปจะได้ focus แทน (แบบเดียวกับ Windows)
     fn minimize(&mut self, slot: usize) {
+        self.end_anim();
+        let picture = self.picture_of(slot);
         if let Some(win) = &mut self.windows[slot] {
             win.minimized = true;
+            let (rect, kind) = (win.rect, win.kind);
+            if let Some(picture) = picture {
+                let spot = self.dock_spot(kind);
+                self.start_anim(None, picture, (rect, 256), (spot, 0), 20);
+            }
         }
         if let Some(i) = self.order.iter().position(|&s| s == slot) {
             self.order.remove(i);
@@ -1162,10 +1247,20 @@ impl Desktop {
             win.normal_rect = win.rect; // จำขนาดเดิมไว้คืนทีหลัง
         }
         let rect = if p == Placement::Normal { win.normal_rect } else { target };
+        let (old, visible, program) = (win.rect, !win.minimized, matches!(win.app, App::User(_)));
+        self.end_anim();
+        // โปรแกรม user วาดขนาดใหม่เองทีหลัง: ใช้ภาพเก่ายืดไปก่อน แอปในเคอร์เนลใช้ภาพใหม่ได้เลย
+        let before = if visible && program { self.picture_of(slot) } else { None };
+        let Some(win) = &mut self.windows[slot] else { return };
         win.placement = p;
         win.minimized = false;
         win.set_rect(rect);
         self.mark_all();
+        if visible && old != rect {
+            if let Some(picture) = if program { before } else { self.picture_of(slot) } {
+                self.start_anim(Some(slot), picture, (old, 256), (rect, 256), 16);
+            }
+        }
     }
 
     fn toggle_maximize(&mut self, slot: usize) {
@@ -1515,6 +1610,7 @@ impl Desktop {
     }
 
     fn click(&mut self) {
+        self.end_anim(); // คลิกแล้ว: ต้องเห็นของจริงทันที
         let (x, y) = (self.pointer_x, self.pointer_y);
         if self.switcher.is_some() {
             // คลิกระหว่าง Alt+Tab = เลือกตัวที่ไฮไลต์อยู่ (กันแผงค้างถ้าแป้นปล่อย Alt หายไป)
@@ -2231,6 +2327,7 @@ impl Desktop {
     // ---------- แอปที่ขยับเองตามเวลา ----------
 
     pub fn animate(&mut self, now: u64) {
+        self.step_anim(now);
         let mut changed = NO_RECT;
         let mut title_changed = false;
         // Task Manager ต้องรู้ว่ามีหน้าต่างอะไรบ้าง: รวบรวมก่อน (ข้างในลูปยืม windows แบบแก้ไขอยู่ ถามซ้อนไม่ได้)
@@ -2376,7 +2473,9 @@ impl Desktop {
     pub fn present(&mut self, screen: &Screen) {
         if crate::framebuffer::BENCH_WANTED.swap(false, core::sync::atomic::Ordering::AcqRel) {
             let scene: &Desktop = self;
-            let text = screen.benchmark(&|canvas| scene.draw(canvas));
+            let mut text = screen.benchmark(&|canvas| scene.draw(canvas));
+            let m = &scene.meter;
+            text.push_str(&alloc::format!("\nwindow animations: {} frames, {} late, slowest {} us", m.frames, m.late, m.worst));
             *crate::framebuffer::BENCH_RESULT.lock() = Some(text);
             self.mark_all();
         }
@@ -2391,7 +2490,15 @@ impl Desktop {
             let dirty = self.dirty;
             self.dirty = NO_RECT;
             let scene: &Desktop = self; // ยืมแบบอ่านอย่างเดียว: หลายคอร์อ่านฉากพร้อมกันได้
+            let began = crate::anim::cycles();
             screen.render(dirty, &|canvas| scene.draw(canvas));
+            if self.pixel_format.is_none() {
+                self.pixel_format = Some(screen.format());
+                self.meter.start();
+            }
+            if let Some(anim) = &mut self.anim {
+                self.meter.frame(anim, crate::anim::cycles() - began);
+            }
         }
         // ลบลูกศรตัวเก่า (ก๊อปฉากเดิมจาก back buffer กลับมา) แล้ววาดตัวใหม่
         if let Some((old, _)) = self.drawn_pointer {
@@ -2446,7 +2553,8 @@ impl Desktop {
             matches!(&self.windows[slot], Some(w) if !w.minimized && w.rect.intersect(area) == area
                 && (w.placement != Placement::Normal || crate::gfx::corners(w.rect).iter().all(|q| q.intersect(area).is_empty())))
         };
-        let first = self.order.iter().rposition(|slot| covers(&slot));
+        let hidden = self.anim.as_ref().and_then(|a| a.slot); // กำลังเคลื่อนไหวอยู่: วาดเป็นภาพแทน
+        let first = self.order.iter().rposition(|slot| Some(*slot) != hidden && covers(&slot));
         if first.is_none() {
             wallpaper::draw(c, self.wallpaper, self.width, self.height);
             self.draw_icons(c);
@@ -2455,10 +2563,16 @@ impl Desktop {
         let focused = self.active_window();
         for &slot in self.order[first.unwrap_or(0)..].iter() {
             if let Some(win) = &self.windows[slot] {
-                if !win.minimized {
+                if !win.minimized && Some(slot) != hidden {
                     draw_window(c, win, focused == Some(slot), self.hot);
                 }
             }
+        }
+        if let Some(a) = self.anim.as_ref().filter(|a| !shadow_area(a.rect).intersect(area).is_empty()) {
+            draw_shadow(c, a.rect, a.alpha);
+            let under = c.grab_corners(a.rect);
+            c.blend_image(a.rect, a.size.0, a.size.1, &a.picture, a.alpha);
+            c.round_corners(a.rect, &under);
         }
         // กรอบตัวอย่างตอนลากไปชนขอบจอ (ปล่อยแล้วหน้าต่างจะไปอยู่ตรงนี้)
         if let Some(p) = self.snap {
@@ -3917,6 +4031,18 @@ pub(crate) fn fit_text(text: &str, max_px: i32) -> String {
     out
 }
 
+// พื้นที่ของหน้าต่างรวมเงา
+fn shadow_area(r: Rect) -> Rect {
+    Rect::new(r.x - 10, r.y - 4, r.w + 20, r.h + 20)
+}
+
+// เงานุ่ม ๆ: ทาสีดำโปร่งแสงซ้อนกันหลายชั้น ตรงกลางเข้มกว่าขอบ (ต้องไม่เกิน shadow_area) strength 256 = เข้มเต็ม
+fn draw_shadow(c: &mut Canvas, r: Rect, strength: u32) {
+    for (grow, down, alpha) in [(8, 6, 12), (6, 5, 14), (4, 4, 18), (2, 3, 24), (1, 1, 30)] {
+        c.blend_round(Rect::new(r.x - grow, r.y - grow + down, r.w + 2 * grow, r.h + 2 * grow), 10 + grow, BLACK, alpha * strength / 256);
+    }
+}
+
 fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
     let r = win.rect;
     if win.area().intersect(c.clip()).is_empty() {
@@ -3925,10 +4051,7 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
     let rounded = win.placement == Placement::Normal;
     let mut under = [0; core::mem::size_of::<crate::gfx::Corners>() / 4];
     if rounded {
-        // เงานุ่ม ๆ: ทาสีดำโปร่งแสงซ้อนกันหลายชั้น ตรงกลางเข้มกว่าขอบ (ต้องไม่เกินกรอบของ Window::area)
-        for (grow, down, alpha) in [(8, 6, 12), (6, 5, 14), (4, 4, 18), (2, 3, 24), (1, 1, 30)] {
-            c.blend_round(Rect::new(r.x - grow, r.y - grow + down, r.w + 2 * grow, r.h + 2 * grow), 10 + grow, BLACK, alpha);
-        }
+        draw_shadow(c, r, 256);
         under = c.grab_corners(r);
     }
     c.fill_rect(r, if focused { BORDER_ACTIVE } else { BORDER_INACTIVE });

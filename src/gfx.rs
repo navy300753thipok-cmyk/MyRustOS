@@ -147,7 +147,7 @@ fn corner_cover(radius: i32, dx: i32, dy: i32) -> u32 {
 pub struct Canvas<'a> {
     pixels: &'a mut [u32],
     stride: usize,
-    format: PixelFormat,
+    pub format: PixelFormat,
     // พื้นที่ที่อนุญาตให้วาด (clip): ตอนวาดเฉพาะส่วนที่เปลี่ยน ทุกอย่างนอกกรอบนี้ถูกข้ามทันที
     // เช่น ลากขอบหน้าต่างเล็ก ๆ ไม่ต้องเสียเวลาระบายพื้นหลังทั้งจอ = ลื่นขึ้นมาก
     clip: Rect,
@@ -298,6 +298,39 @@ impl<'a> Canvas<'a> {
             for x in r.x..r.right() {
                 let p = src_row[(x - dest.x) as usize * src_w / dest.w as usize];
                 self.pixels[start + (x - r.x) as usize] = if same { p } else { self.format.encode(Rgb((p >> 16) as u8, (p >> 8) as u8, p as u8)) };
+            }
+        }
+    }
+
+    // วางภาพแบบย่อ/ขยาย + โปร่งแสง (alpha 0-256) ภาพต้องเข้ารหัสสีแบบเดียวกับ canvas นี้แล้ว (แอนิเมชันหน้าต่าง)
+    pub fn blend_image(&mut self, dest: Rect, src_w: usize, src_h: usize, pixels: &[u32], alpha: u32) {
+        let r = dest.intersect(self.clip);
+        if r.is_empty() || src_w == 0 || src_h == 0 || pixels.len() < src_w * src_h || alpha == 0 {
+            return;
+        }
+        let alpha = alpha.min(256);
+        let (dw, first) = (dest.w as usize, (r.x - dest.x) as usize * src_w);
+        let (step, extra) = (src_w / dw, src_w % dw);
+        let mut part = [0u32; 64]; // ย่อ/ขยายทีละ 64 จุดไว้ตรงนี้ก่อน แล้วผสมทีเดียว
+        for y in r.y..r.bottom() {
+            let sy = (y - dest.y) as usize * src_h / dest.h as usize;
+            let src_row = &pixels[sy * src_w..sy * src_w + src_w];
+            let start = self.at(r.x, y);
+            let (mut sx, mut rest) = (first / dw, first % dw);
+            for line in self.pixels[start..start + r.w as usize].chunks_mut(64) {
+                for p in &mut part[..line.len()] {
+                    *p = src_row[sx];
+                    sx += step;
+                    rest += extra;
+                    if rest >= dw {
+                        rest -= dw;
+                        sx += 1;
+                    }
+                }
+                let done = if self.fast { mix_row(line, &part, alpha as i16) } else { 0 };
+                for (d, s) in line.iter_mut().zip(&part).skip(done) {
+                    *d = mix(*d, *s, alpha);
+                }
             }
         }
     }
@@ -563,6 +596,31 @@ fn blend_row(row: &mut [u32], new: u32, keep: u32, alpha: i16) -> usize {
     count
 }
 
+// ผสมสองสีทีละไบต์: (เก่า x (256 - a) + ใหม่ x a) / 256
+fn mix(old: u32, new: u32, alpha: u32) -> u32 {
+    let (a, b) = (old.to_le_bytes(), new.to_le_bytes());
+    u32::from_le_bytes(core::array::from_fn(|i| ((a[i] as u32 * (256 - alpha) + b[i] as u32 * alpha) >> 8) as u8))
+}
+
+// แบบเดียวกับ mix แต่ทีละ 4 พิกเซล คืนจำนวนจุดที่ทำไปแล้ว (ผลบวกไม่เกิน 255 x 256 จึงไม่ล้น 16 บิต)
+fn mix_row(row: &mut [u32], new: &[u32; 64], alpha: i16) -> usize {
+    let count = row.len().min(64) / 4 * 4;
+    // SAFETY: อ่าน/เขียนไม่เกิน count จุด ซึ่งไม่เกินทั้ง row และ new
+    unsafe {
+        let (a, b) = (_mm_set1_epi16(alpha), _mm_set1_epi16(256 - alpha));
+        let zero = _mm_setzero_si128();
+        for i in (0..count).step_by(4) {
+            let p = row.as_mut_ptr().add(i) as *mut __m128i;
+            let (old, new) = (_mm_loadu_si128(p), _mm_loadu_si128(new.as_ptr().add(i) as *const __m128i));
+            let sum = |o: __m128i, n: __m128i| _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(o, b), _mm_mullo_epi16(n, a)), 8);
+            let low = sum(_mm_unpacklo_epi8(old, zero), _mm_unpacklo_epi8(new, zero));
+            let high = sum(_mm_unpackhi_epi8(old, zero), _mm_unpackhi_epi8(new, zero));
+            _mm_storeu_si128(p, _mm_packus_epi16(low, high));
+        }
+    }
+    count
+}
+
 // หนึ่งแถวของตัวอักษร: บิตที่เป็น 1 ได้สี value ที่เหลือคงเดิม
 fn glyph_row(line: &mut [u32; 8], bits: u8, value: u32) {
     // SAFETY: line ยาว 8 จุดพอดี = สองรีจิสเตอร์
@@ -631,7 +689,7 @@ pub fn self_test(count: u32) -> u32 {
         let r = Rect::new(random(240) - 30, random(150) - 20, random(150) + 1, random(90) + 1);
         let clip = Rect::new(random(150), random(90), random(200) + 1, random(100) + 1);
         let color = Rgb(random(256) as u8, random(256) as u8, random(256) as u8);
-        let (kind, alpha, glyph) = (random(4), random(256) as u32, random(0x180) as Glyph);
+        let (kind, alpha, glyph) = (random(5), random(256) as u32, random(0x180) as Glyph);
         for (pixels, fast) in [(&mut slow, false), (&mut quick, true)] {
             let mut c = Canvas::new(pixels, W, H, W, format);
             c.fast = fast;
@@ -640,6 +698,7 @@ pub fn self_test(count: u32) -> u32 {
                 0 => c.blend_rect(r, color, alpha),
                 1 => c.draw_glyph(r.x, r.y, glyph, color, None),
                 2 => c.draw_image(r, 64, 48, &picture),
+                3 => c.blend_image(r, 64, 48, &picture, alpha + 1),
                 _ => c.blit(r.x, r.y, 64, 48, &picture, r),
             }
         }

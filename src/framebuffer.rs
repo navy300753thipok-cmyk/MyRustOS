@@ -80,6 +80,10 @@ impl Screen {
 
     // Canvas ที่วาดลงจอจริงตรง ๆ
     // unsafe: สร้าง slice จาก address ดิบ เรารับรองว่าหน่วยความจำจอมีอยู่จริงและ map ไว้แล้ว (boot.s map 4 GiB)
+    pub fn format(&self) -> crate::gfx::PixelFormat {
+        self.format
+    }
+
     pub fn front(&self) -> Canvas<'static> {
         let pixels = unsafe { core::slice::from_raw_parts_mut(self.base as *mut u32, self.stride * self.height) };
         Canvas::new(pixels, self.width, self.height, self.stride, self.format)

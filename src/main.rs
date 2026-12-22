@@ -51,6 +51,7 @@ mod fs;
 mod gdt;
 mod gfx;
 mod art;
+mod anim;
 mod theme;
 mod heap;
 mod image;
