@@ -272,12 +272,17 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
         show_map(st, low, range_end);
         return fail(st, message);
     }
-    if efi_main as *const () as usize as u64 >= 1 << 32 {
-        return fail(st, "loader was placed above 4 GiB");
+    // เครื่องที่ RAM เกิน 4 GB firmware ชอบวางตัวบูตนี้ไว้เหนือ 4 GiB: หลังสลับตารางหน้าเรายังรันโค้ดและอ่านเคอร์เนล
+    // จากตรงนั้นอยู่ ตารางของเราจึงต้อง map ช่วงละ 1 GiB ที่มีตัวบูตเพิ่ม (คาบเกี่ยวได้ไม่เกินสองช่วง)
+    let mine = [efi_main as *const () as u64, finish as *const () as u64, &raw const PLAN as u64, KERNEL.as_ptr() as u64, KERNEL.as_ptr() as u64 + KERNEL.len() as u64];
+    let first_gib = mine.iter().min().unwrap() >> 30;
+    let last_gib = mine.iter().max().unwrap() >> 30;
+    if last_gib >= 512 || last_gib - first_gib > 1 {
+        return fail(st, "loader was placed too high in memory");
     }
     // ของที่ตัวบูตใช้หลัง ExitBootServices ต้องอยู่นอกช่วงเคอร์เนลและต่ำกว่า 4 GiB:
-    // ตารางหน้าของเราเอง 6 หน้า + stack 64 KiB + ที่เตรียมข้อมูลบูต 64 KiB
-    let Some(tables) = allocate_low(st, 6) else { return fail(st, "out of memory (page tables)") };
+    // ตารางหน้าของเราเอง 8 หน้า + stack 64 KiB + ที่เตรียมข้อมูลบูต 64 KiB
+    let Some(tables) = allocate_low(st, 8) else { return fail(st, "out of memory (page tables)") };
     let Some(stack) = allocate_low(st, 16) else { return fail(st, "out of memory (stack)") };
     let Some(staging) = allocate_low(st, INFO_SIZE / 4096) else { return fail(st, "out of memory (boot info)") };
     // ชุดโปรแกรม: ก๊อปไปไว้ในหน้าของเราเอง (ต่ำกว่า 4 GiB นอกช่วงเคอร์เนล) เคอร์เนลกันไม่ให้ heap ทับเอง
@@ -286,13 +291,20 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     unsafe {
         // identity map 4 GiB ด้วยหน้า 2 MiB (แบบเดียวกับ boot.s)
         let t = tables as *mut u64;
-        core::ptr::write_bytes(t, 0, 6 * 512);
+        core::ptr::write_bytes(t, 0, 8 * 512);
         *t = (tables + 4096) | 0b11;
         for i in 0..4u64 {
             *t.add(512 + i as usize) = (tables + 8192 + i * 4096) | 0b11;
         }
         for i in 0..2048u64 {
             *t.add(1024 + i as usize) = (i << 21) | 0b1000_0011;
+        }
+        for (n, gib) in (first_gib..=last_gib).enumerate().filter(|(_, gib)| *gib >= 4) {
+            let page = 6 + n; // หน้าที่ 6 และ 7 ของตาราง
+            *t.add(512 + gib as usize) = (tables + page as u64 * 4096) | 0b11;
+            for i in 0..512u64 {
+                *t.add(page * 512 + i as usize) = (gib << 30) | (i << 21) | 0b1000_0011;
+            }
         }
         PLAN = Plan { entry, info_address, staging, page_tables: tables, stack_top: stack + 16 * 4096, info_length: 0 };
     }
