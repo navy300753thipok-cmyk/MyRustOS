@@ -40,6 +40,17 @@ static void check(const char *name, int ok, long got) {
     say("\n");
 }
 
+/* signals */
+static volatile int caught, caught_twice;
+static void on_signal(int n) { caught = n; caught_twice++; }
+__attribute__((naked)) static void go_back(void) { __asm__("mov $15, %eax\n syscall"); }
+static void handle(int n, void *what, long flags) {
+    struct { void *handler; long flags; void *restorer; u64 mask; } a;
+    a.handler = what; a.flags = flags | 0x04000000; a.restorer = (void *)here((char *)go_back); a.mask = 0;
+    S4(13, n, &a, 0, 8);
+}
+static long status_of(long pid) { int st = -1; long r = S4(61, pid, &st, 0, 0); return r == pid ? st : -1000 - r; }
+
 __attribute__((used)) static void start(u64 *sp) {
     long argc = sp[0];
     char **argv = (char **)(sp + 1), **envp = argv + argc + 1;
@@ -57,6 +68,7 @@ __attribute__((used)) static void start(u64 *sp) {
     if (argc > 1 && same(argv[1], "hang")) { char b[8]; S3(0, 0, b, 8); }
     if (argc > 1) { say("      arguments:"); for (int i = 1; i < argc; i++) { say(" ["); say(argv[i]); say("]"); } say("\n"); }
 
+    if (argc > 1 && same(argv[1], "exec-child")) S1(231, 77);
     char name[390];
     check("uname", S1(63, name) == 0 && same(name, "Linux"), 0);
     register u64 keep __asm__("r12") = 0x1234567890abcdef;
@@ -156,6 +168,62 @@ __attribute__((used)) static void start(u64 *sp) {
     say("      one system call takes about ");
     number(((long)(t2[0] - t1[0]) * 1000000000 + (long)t2[1] - (long)t1[1]) / 100000);
     say(" ns\n");
+    /* processes */
+    volatile int mine = 5;
+    long pid = S0(57);
+    if (pid == 0) { mine = 9; S1(231, mine == 9 && S0(110) > 1 ? 42 : 1); }
+    check("fork, exit and wait4", pid > 0 && status_of(pid) == 42 << 8 && mine == 5, pid);
+    check("no children left gives ECHILD", S4(61, -1, 0, 0, 0) == -10, 0);
+    S1(22, ends);
+    pid = S0(57);
+    if (pid == 0) { S1(3, ends[0]); for (int i = 0; i < 300; i++) S3(1, ends[1], buffer, 1000); S1(231, 0); }
+    S1(3, ends[1]);
+    long total = 0, part;
+    while ((part = S3(0, ends[0], buffer, 4096)) > 0) total += part;
+    check("300 KB from a child through a pipe", total == 300000 && status_of(pid) == 0, total);
+    S1(3, ends[0]);
+    if (argv[0][0] == '/' || argv[0][0] == '.') { /* exec needs a file to start: only when run as ./FILE */
+        pid = S0(57);
+        if (pid == 0) { const char *a[3] = {argv[0], "exec-child", 0}; S3(59, argv[0], a, envp); S1(231, 1); }
+        check("exec a new program", status_of(pid) == 77 << 8, 0);
+    }
+    pid = S0(57);
+    if (pid == 0) { S3(59, "/no/such/program", argv, envp); S1(231, 3); }
+    check("exec of a missing file returns", status_of(pid) == 3 << 8, 0);
+    pid = S0(57);
+    if (pid == 0) { *(volatile int *)here((char *)64) = 1; }
+    check("a crash in the child is reported as SIGSEGV", status_of(pid) == 11, 0);
+    pid = S0(57);
+    if (pid == 0) for (;;) ;
+    S2(35, nap, 0);
+    S2(62, pid, 15);
+    check("kill stops a child that never sleeps", status_of(pid) == 15, 0);
+    handle(10, (void *)here((char *)on_signal), 0);
+    double before = 3.25;
+    __asm__ volatile("" : "+x"(before));
+    keep = 0x1111222233334444;
+    __asm__ volatile("" : "+r"(keep));
+    S2(62, S0(39), 10);
+    __asm__ volatile("" : "+r"(keep), "+x"(before));
+    check("a signal handler runs and everything is restored", caught == 10 && keep == 0x1111222233334444 && before == 3.25, caught);
+    u64 block = 1 << 9;
+    S4(14, 0, &block, 0, 8);
+    S2(62, S0(39), 10);
+    int held = caught_twice == 1;
+    S4(14, 1, &block, 0, 8);
+    check("a blocked signal waits", held && caught_twice == 2, caught_twice);
+    long self = S0(39);
+    pid = S0(57);
+    if (pid == 0) { S2(35, nap, 0); S2(62, self, 10); S1(231, 0); }
+    u64 longer[2] = {5, 0};
+    S2(228, 1, t1);
+    long nr = S2(35, longer, 0);
+    S2(228, 1, t2);
+    check("a signal interrupts sleeping", nr == -4 && t2[0] - t1[0] < 3 && status_of(pid) == 0, nr);
+    handle(17, (void *)1, 0);
+    int forks = 0;
+    for (; forks < 200; forks++) { pid = S0(57); if (pid == 0) S1(231, 0); if (pid < 0) { S2(35, nap, 0); forks--; } }
+    check("200 forks", forks == 200, forks);
     say(failed ? "SOME TESTS FAILED\n" : "all Linux tests passed\n");
     S1(231, failed ? 1 : 0);
 }

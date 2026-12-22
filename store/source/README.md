@@ -1,6 +1,6 @@
 # Source code for Linux Tools
 
-`linux-tools-1.38.0.pkg` contains BusyBox 1.38.0-r9 as built by Alpine Linux 3.25 (x86_64), unchanged.
+`linux-tools-1.38.0*.pkg` contains BusyBox 1.38.0-r9 as built by Alpine Linux 3.25 (x86_64), unchanged.
 BusyBox is licensed under the GNU GPL version 2, so its complete source code is here:
 
 | File | What it is | SHA-256 |

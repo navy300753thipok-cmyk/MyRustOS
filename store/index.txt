@@ -1,5 +1,5 @@
 MYSTORE1
-serial 1797927248
+serial 1797928621
 app calculator
 kind app
 name Calculator
@@ -39,12 +39,12 @@ sha256 551a3c86d8900dab445f01ce19782e5f33bdf163d693858ad5e4724ff9057974
 app linux-tools
 kind tools
 name Linux Tools
-about grep, find, awk, sed
+about sh, vi, grep, find, awk
 by BusyBox
-version 1.38.0
+version 1.38.0.1
 color 52 58 78
 accent 120 230 140
 art .................................##############..#oooooooooooo#..#oooooooooooo#..#o++ooooooooo#..#oo++oooooooo#..#ooo++ooooooo#..#oo++oooooooo#..#o++ooooooooo#..#ooooo+++++oo#..#oooooooooooo#..#oooooooooooo#..##############.................................
-file linux-tools-1.38.0.pkg
-size 1500831
-sha256 7cab34cd292b3277a03ffcda12a9570b1587707b6665f9f215a21a5bd9e9f3ad
+file linux-tools-1.38.0.1.pkg
+size 1500953
+sha256 8eb93a6366791bb3677c07c0720a8094b55c57063bf8841e6ba604aab85fae7f

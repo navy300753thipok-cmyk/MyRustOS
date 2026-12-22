@@ -634,6 +634,143 @@ pub fn spawn_thread(new: NewThread) -> Result<u32, ThreadError> {
     id.ok_or(ThreadError::Full)
 }
 
+// โปรแกรมใหม่ที่เริ่มจากสถานะที่ให้มา (fork ของ Linux): มีหน่วยความจำและหมายเลขของตัวเอง ไม่ใช่ thread
+pub fn spawn_process(mut context: Context, space: Arc<crate::process::Space>, fs_base: u64) -> Result<u32, ThreadError> {
+    let layout = Layout::from_size_align(STACK_SIZE, 16).unwrap();
+    if crate::heap::free_bytes() < crate::process::KERNEL_RESERVE + STACK_SIZE {
+        return Err(ThreadError::NoMemory);
+    }
+    let stack = unsafe { alloc::alloc::alloc(layout) };
+    if stack.is_null() {
+        return Err(ThreadError::NoMemory);
+    }
+    context.frame.cs = crate::gdt::USER_CODE_SELECTOR as u64;
+    context.frame.ss = crate::gdt::USER_DATA_SELECTOR as u64;
+    let now = crate::pic::ticks();
+    let cr3 = space.cr3;
+    let mut space = Some(space);
+    let id = with(|s| {
+        let me = s.current();
+        if s.slots[me].stop {
+            return None;
+        }
+        let free = s.slots[..MAX_TASKS].iter().position(|slot| slot.state == State::Free)?;
+        let (name, cred) = (s.slots[me].name, s.slots[me].cred);
+        let id = s.next_id;
+        s.next_id += 1;
+        let slot = &mut s.slots[free];
+        slot.id = id;
+        slot.process = id;
+        slot.cred = cred;
+        slot.name = name;
+        slot.context = context;
+        slot.stack = stack;
+        slot.killable = true;
+        slot.realtime = false;
+        slot.urgent = false;
+        slot.stop = false;
+        slot.detached = true; // ผลส่งให้แม่ผ่าน linux.rs (wait4)
+        slot.cpu_ticks = 0;
+        slot.window_ticks = 0;
+        slot.cpu_percent = 0;
+        slot.progress = 0;
+        slot.started = now;
+        slot.note = StrBuf::new();
+        slot.user = true;
+        slot.cr3 = cr3;
+        slot.space = space.take();
+        slot.fs_base = fs_base;
+        slot.clear_tid = 0;
+        slot.group_end = None;
+        slot.state = State::Ready;
+        s.kick(1);
+        Some(id)
+    });
+    if id.is_none() {
+        free_stack(stack);
+    }
+    id.ok_or(ThreadError::Full)
+}
+
+// exec: โปรแกรมนี้เปลี่ยนไปใช้หน่วยความจำชุดใหม่ คืนชุดเก่าให้คนเรียกทิ้งเอง (ห้ามคืน heap ขณะถือตารางงาน)
+pub fn swap_space(new: Arc<crate::process::Space>) -> Option<Arc<crate::process::Space>> {
+    with(|s| {
+        let me = s.current();
+        let slot = &mut s.slots[me];
+        slot.cr3 = new.cr3;
+        slot.fs_base = 0;
+        load_fs_base(0);
+        // เคอร์เนล map เหมือนกันทั้งสองชุด จึงสลับตรงนี้แล้วทำต่อได้
+        unsafe { asm!("mov cr3, {}", in(reg) new.cr3, options(nostack, preserves_flags)) };
+        slot.space.replace(new)
+    })
+}
+
+pub fn fs_base() -> u64 {
+    with(|s| s.slots[s.current()].fs_base)
+}
+
+pub fn rename(name: &str) {
+    let mut short = StrBuf::new();
+    for c in name.chars() {
+        if !short.push(c) {
+            break;
+        }
+    }
+    with(|s| {
+        let me = s.current();
+        s.slots[me].name = short;
+    });
+}
+
+// งานนี้ยังทำอยู่ไหม (จบแล้วหรือไม่มี = false)
+pub fn alive(id: u32) -> bool {
+    with(|s| s.slots.iter().any(|t| t.id == id && !matches!(t.state, State::Free | State::Done(_))))
+}
+
+// ---------- รอเหตุการณ์ ----------
+// ใช้กับสิ่งที่ "ใครก็ทำให้เกิดได้": ท่อมีข้อมูล, ลูกจบ, มีคนกดแป้น คนรอจำเลขนับไว้ก่อนเช็กเงื่อนไข
+// ถ้าเลขเปลี่ยนระหว่างนั้นจะไม่หลับ จึงไม่มีทางพลาดเหตุการณ์ (หลับยาวสุด 50 ms เผื่อเหตุที่ไม่มีใครประกาศ เช่นโปรแกรมพัง)
+static EVENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static EVENT_SLEEPERS: crate::spin::SpinLock<alloc::vec::Vec<u32>> = crate::spin::SpinLock::new(alloc::vec::Vec::new());
+
+pub fn event_count() -> u64 {
+    EVENTS.load(Ordering::Acquire)
+}
+
+pub fn wait_event(seen: u64, until: u64) {
+    let me = current_id();
+    EVENT_SLEEPERS.lock().push(me);
+    let wake = until.min(crate::pic::ticks() + 5);
+    block(|s| {
+        let me = s.current();
+        if s.slots[me].stop || EVENTS.load(Ordering::Acquire) != seen {
+            return false;
+        }
+        s.slots[me].state = State::Sleeping(wake);
+        true
+    });
+    EVENT_SLEEPERS.lock().retain(|&id| id != me);
+}
+
+pub fn notify_event() {
+    EVENTS.fetch_add(1, Ordering::AcqRel);
+    let ids = core::mem::take(&mut *EVENT_SLEEPERS.lock());
+    if ids.is_empty() {
+        return;
+    }
+    with(|s| {
+        let mut woken = 0;
+        for slot in s.slots[..MAX_TASKS].iter_mut() {
+            if matches!(slot.state, State::Sleeping(_)) && ids.contains(&slot.id) {
+                slot.state = State::Ready;
+                woken += 1;
+            }
+        }
+        s.kick(woken);
+    });
+}
+
 // thread นี้จบ (โปรแกรมยังอยู่): บอกคนที่รอ join แล้วไม่กลับมาอีก
 pub fn end_thread() -> ! {
     finish(Exit::Finished, None)

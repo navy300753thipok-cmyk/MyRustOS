@@ -94,20 +94,20 @@ TOOLS = """
 # Linux Tools: BusyBox and its library loader, exactly as Alpine Linux builds them
 ALPINE = os.path.join(os.path.dirname(ROOT), "dl", "alpine", "alpine-minirootfs-3.25.1-x86_64.tar.gz")
 ALPINE_SHA256 = "b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53"
-# commands that make sense here: the ones that work without starting other programs, disks, services or raw screens
-LINUX_COMMANDS = """[ [[ ascii ash awk base32 base64 basename bbconfig bc busybox cat cksum clear cmp comm cp crc32 cut date dc dd
-df diff dirname dos2unix du echo egrep env expand expr factor false fgrep find fold free getopt grep groups gzip head
-hexdump hostid id install link ln ls lzcat md5sum mkdir mktemp mv nl nproc od paste pidof printenv printf pwd readlink
-realpath rev rm rmdir sed seq sh sha1sum sha256sum sha3sum sha512sum shred shuf sleep sort split stat strings sum sync tac
-tail tar tee test tr tree true truncate tsort tty uname unexpand uniq unix2dos unlink unzip uptime usleep uudecode uuencode
-wc whoami xxd yes""".split()
+# commands that make sense here: not the ones for disks, services, users or the network of a real Linux
+LINUX_COMMANDS = """[ [[ ash awk base64 basename bbconfig bc bunzip2 busybox bzcat bzip2 cat cksum clear cmp comm cp cpio cut date dc dd
+df diff dirname dos2unix du echo ed egrep env expand expr factor false fgrep find fold free getopt grep groups gunzip gzip
+head hexdump hostid id install less link ln ls lzcat lzma md5sum mkdir mktemp more mv nice nl nohup nproc od paste pidof
+printenv printf pwd readlink realpath rev rm rmdir sed seq setsid sh sha1sum sha256sum sha3sum sha512sum shred shuf sleep
+sort split stat strings sum sync tac tail tar tee test time timeout tr tree true truncate tty uname unexpand uniq unix2dos
+unlink unlzma unxz unzip uptime usleep uudecode uuencode vi watch wc which whoami xargs xxd xzcat yes zcat""".split()
 
 APPS = [
     # id, name, about, version, icon colour, accent colour, art
     ("calculator", "Calculator", "Sums with brackets", "1.0.0", (58, 110, 230), (255, 176, 60), CALCULATOR),
     ("calendar", "Calendar", "Month view, any year", "1.0.0", (222, 72, 72), (255, 150, 140), CALENDAR),
     ("clock", "Clock", "Clock and stopwatch", "1.0.0", (24, 160, 140), (230, 90, 80), CLOCK),
-    ("linux-tools", "Linux Tools", "grep, find, awk, sed", "1.38.0", (52, 58, 78), (120, 230, 140), TOOLS),
+    ("linux-tools", "Linux Tools", "sh, vi, grep, find, awk", "1.38.0.1", (52, 58, 78), (120, 230, 140), TOOLS),
 ]
 
 

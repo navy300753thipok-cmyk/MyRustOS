@@ -50,6 +50,10 @@ enum Color {
     Blue,
     Red,
     Yellow,
+    Cyan,
+    Magenta,
+    Gray,
+    Inverse, // ตัวเข้มบนพื้นสว่าง (แถบสถานะของ vi, less)
 }
 
 impl Color {
@@ -60,6 +64,10 @@ impl Color {
             Color::Blue => Rgb(110, 160, 240),
             Color::Red => Rgb(240, 100, 90),
             Color::Yellow => Rgb(230, 200, 100),
+            Color::Cyan => Rgb(100, 210, 220),
+            Color::Magenta => Rgb(220, 130, 220),
+            Color::Gray => Rgb(130, 130, 140),
+            Color::Inverse => BACKGROUND,
         }
     }
 }
@@ -117,6 +125,27 @@ const COMMANDS: &[&str] = &[
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
 
+// บรรทัดนี้ต้องให้ shell จริงทำไหม: มีท่อ | (นอกเครื่องหมายคำพูด) หรือใช้ > < && ; กับคำสั่งจากชุดเครื่องมือ
+fn needs_shell(line: &str, command: &str) -> bool {
+    let mut quote = None;
+    let mut special = false;
+    let mut escaped = false;
+    for c in line.chars() {
+        match (quote, c) {
+            _ if escaped => escaped = false,
+            (None, '\\') => escaped = true,
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '|') => return true,
+            (None, '*') => special |= command != "find", // find . -name *.txt: find อยากได้ * เอง
+            (None, '>' | '<' | ';' | '&' | '$') => special = true,
+            _ => {}
+        }
+    }
+    special && !COMMANDS.contains(&command) && tool(command).is_some()
+}
+
 // คำสั่งจากชุดเครื่องมือของ App Store → path ของโปรแกรม
 fn tool(name: &str) -> Option<String> {
     crate::apps::commands().into_iter().find(|(n, _)| n == name).map(|(_, p)| alloc::format!("/{}", p))
@@ -163,6 +192,14 @@ type Verdict = Arc<SpinLock<Option<bool>>>;
 
 const SUDO_TICKS: u64 = 5 * 60 * 100; // ถามรหัส sudo ครั้งเดียว ใช้ได้ 5 นาที (แบบ Linux)
 
+struct Picture {
+    chars: Vec<[Glyph; MAX_COLS]>,
+    marks: Vec<[[Glyph; 2]; MAX_COLS]>,
+    colors: Vec<[Color; MAX_COLS]>,
+    row: usize,
+    col: usize,
+}
+
 pub struct Terminal {
     shells: Vec<User>,          // ใครใช้อยู่: ตัวท้าย = คนปัจจุบัน (su ซ้อนกันได้ exit = กลับคนก่อน)
     ask: Option<(Ask, String)>, // กำลังรอรหัสผ่าน + ที่พิมพ์ไปแล้ว
@@ -193,6 +230,9 @@ pub struct Terminal {
     jobs: Vec<(u32, String)>,  // งานเบื้องหลังที่สั่งจาก terminal นี้: (pid, คำสั่ง)
     select: Option<((usize, usize), (usize, usize))>, // ลากเมาส์เลือกข้อความบนจอ: (จุดเริ่ม, จุดปลาย) แบบ (แถว, ช่อง)
     cwd: String,               // โฟลเดอร์ปัจจุบัน (path เต็ม "" = ราก) แต่ละ terminal มีของตัวเอง แบบ shell ของ Unix
+    escape: String,          // รหัสควบคุม VT100 ที่ยังมาไม่ครบ (ขึ้นต้นด้วย ESC)
+    saved: Option<Picture>,  // จอเดิมระหว่างที่ vi ใช้ "จอสำรอง" ออกแล้วเอากลับมา
+    hide_cursor: bool,
     quiet: bool, // โปรแกรมหน้าจอเป็นเครื่องมือ: จบด้วยรหัส 0 ไม่ต้องพิมพ์สรุป
     foreground: Option<(u32, String)>, // โปรแกรมผู้ใช้ (ring 3) ที่กำลังรันอยู่หน้าจอ: (pid, ชื่อ) แป้นพิมพ์ส่งให้มัน
 }
@@ -231,6 +271,9 @@ impl Terminal {
             jobs: Vec::new(),
             select: None,
             foreground: None,
+            escape: String::new(),
+            saved: None,
+            hide_cursor: false,
             quiet: false,
         }
     }
@@ -632,7 +675,11 @@ impl Terminal {
 
     // ข้อความจากโปรแกรม: \u{8} = ถอยลบหนึ่งช่อง, ตัวควบคุมอื่นทิ้ง
     fn program_text(&mut self, text: &str) {
+        let vt = self.foreground.as_ref().is_some_and(|(pid, _)| crate::process::is_vt(*pid));
         for c in text.chars() {
+            if vt && self.vt_char(c) {
+                continue;
+            }
             if c == '\u{8}' {
                 if self.col > 0 {
                     self.col -= 1;
@@ -651,6 +698,178 @@ impl Terminal {
         }
     }
 
+    // ---------- รหัสควบคุมแบบ VT100 (โปรแกรม Linux) ----------
+    // terminal ยุคแรกเป็นเครื่องแยกต่างหาก รับทุกอย่างทางสายเดียว คำสั่ง "ย้ายเคอร์เซอร์/ล้างจอ/เปลี่ยนสี" จึงปนมา
+    // กับข้อความ โดยขึ้นต้นด้วย ESC เช่น ESC [ 5 ; 1 H = ไปแถว 5 ช่อง 1 ทุกวันนี้โปรแกรมก็ยังใช้ภาษานี้
+
+    // คืน true = ตัวนี้จัดการแล้ว
+    fn vt_char(&mut self, c: char) -> bool {
+        if self.escape.is_empty() {
+            match c {
+                '\u{1b}' => self.escape.push(c),
+                '\r' => self.col = 0,
+                '\u{8}' => self.col = self.col.min(self.cols).saturating_sub(1), // ถอยอย่างเดียว ไม่ลบ
+                '\t' => self.col = ((self.col / 8 + 1) * 8).min(self.cols - 1),
+                _ => return false,
+            }
+            return true;
+        }
+        self.escape.push(c);
+        let kind = self.escape.chars().nth(1).unwrap_or(' ');
+        let done = match kind {
+            '[' => self.escape.len() > 2 && ('@'..='~').contains(&c),
+            ']' => c == '\u{7}' || self.escape.ends_with("\u{1b}\\"), // ตั้งชื่อหน้าต่าง: ไม่ใช้
+            '(' | ')' | '#' => self.escape.len() > 2,
+            _ => true,
+        };
+        if done || self.escape.len() > 200 {
+            let whole = core::mem::take(&mut self.escape);
+            match kind {
+                '[' => self.control_sequence(&whole[2..whole.len() - 1], c),
+                'M' if self.row == 0 => self.insert_lines(1),
+                'M' => self.row -= 1,
+                'D' | 'E' => self.new_line(),
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn control_sequence(&mut self, body: &str, command: char) {
+        if !body.is_ascii() {
+            return;
+        }
+        let private = body.starts_with('?');
+        let numbers: Vec<usize> = body.trim_start_matches(|c| "?>=!".contains(c)).split(';').map(|n| n.parse().unwrap_or(0)).collect();
+        let first = numbers[0];
+        let n = first.clamp(1, 1000); // ไม่ใส่เลข = 1
+        let (last_row, last_col) = (self.rows - 1, self.cols - 1);
+        self.col = self.col.min(last_col);
+        match command {
+            'A' => self.row = self.row.saturating_sub(n),
+            'B' | 'e' => self.row = (self.row + n).min(last_row),
+            'C' | 'a' => self.col = (self.col + n).min(last_col),
+            'D' => self.col = self.col.saturating_sub(n),
+            'G' | '`' => self.col = (n - 1).min(last_col),
+            'd' => self.row = (n - 1).min(last_row),
+            'H' | 'f' => {
+                self.row = (n - 1).min(last_row);
+                self.col = numbers.get(1).map_or(0, |c| c.saturating_sub(1)).min(last_col);
+            }
+            'J' => {
+                let (row, col) = (self.row, self.col);
+                match first {
+                    0 => {
+                        self.erase(row, col, self.cols);
+                        (row + 1..self.rows).for_each(|r| self.erase(r, 0, MAX_COLS));
+                    }
+                    1 => {
+                        (0..row).for_each(|r| self.erase(r, 0, MAX_COLS));
+                        self.erase(row, 0, col + 1);
+                    }
+                    _ => (0..self.rows).for_each(|r| self.erase(r, 0, MAX_COLS)),
+                }
+            }
+            'K' => match first {
+                0 => self.erase(self.row, self.col, MAX_COLS),
+                1 => self.erase(self.row, 0, self.col + 1),
+                _ => self.erase(self.row, 0, MAX_COLS),
+            },
+            'X' => self.erase(self.row, self.col, (self.col + n).min(MAX_COLS)),
+            'P' | '@' => {
+                // ลบ / แทรกช่องในบรรทัด
+                let (row, col, n) = (self.row, self.col, n.min(self.cols - self.col));
+                let (from, to) = if command == 'P' { (col + n..self.cols, col) } else { (col..self.cols - n, col + n) };
+                self.chars[row].copy_within(from.clone(), to);
+                self.marks[row].copy_within(from.clone(), to);
+                self.colors[row].copy_within(from, to);
+                if command == 'P' { self.erase(row, self.cols - n, self.cols) } else { self.erase(row, col, col + n) }
+            }
+            'L' => self.insert_lines(n),
+            'M' => {
+                for _ in 0..n.min(self.rows - self.row) {
+                    self.chars.remove(self.row);
+                    self.marks.remove(self.row);
+                    self.colors.remove(self.row);
+                    self.chars.push([BLANK; MAX_COLS]);
+                    self.marks.push([[0; 2]; MAX_COLS]);
+                    self.colors.push([Color::Normal; MAX_COLS]);
+                }
+            }
+            'm' => {
+                for &n in &numbers {
+                    self.color = match n {
+                        7 => Color::Inverse,
+                        31 | 91 => Color::Red,
+                        32 | 92 => Color::Green,
+                        33 | 93 => Color::Yellow,
+                        34 | 94 => Color::Blue,
+                        35 | 95 => Color::Magenta,
+                        36 | 96 => Color::Cyan,
+                        90 => Color::Gray,
+                        0 | 27 | 30 | 37 | 39 | 97 => Color::Normal,
+                        _ => self.color, // ตัวหนา ขีดเส้นใต้ สีพื้น: ไม่มี
+                    };
+                }
+            }
+            'h' | 'l' if private => {
+                let on = command == 'h';
+                match first {
+                    25 => self.hide_cursor = !on,
+                    47 | 1047 | 1049 => self.other_screen(on),
+                    _ => {}
+                }
+            }
+            // โปรแกรมถามว่าเคอร์เซอร์อยู่ไหน: ตอบกลับเหมือนมีคนพิมพ์
+            'n' if first == 6 => {
+                if let Some((pid, _)) = &self.foreground {
+                    crate::process::send_input(*pid, &alloc::format!("\u{1b}[{};{}R", self.row + 1, self.col + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn erase(&mut self, row: usize, from: usize, to: usize) {
+        for col in from..to.min(MAX_COLS) {
+            self.chars[row][col] = BLANK;
+            self.marks[row][col] = [0; 2];
+            self.colors[row][col] = Color::Normal;
+        }
+    }
+
+    fn insert_lines(&mut self, n: usize) {
+        for _ in 0..n.min(self.rows - self.row) {
+            self.chars.pop();
+            self.marks.pop();
+            self.colors.pop();
+            self.chars.insert(self.row, [BLANK; MAX_COLS]);
+            self.marks.insert(self.row, [[0; 2]; MAX_COLS]);
+            self.colors.insert(self.row, [Color::Normal; MAX_COLS]);
+        }
+    }
+
+    fn other_screen(&mut self, on: bool) {
+        if on && self.saved.is_none() {
+            self.saved = Some(Picture { chars: self.chars.clone(), marks: self.marks.clone(), colors: self.colors.clone(), row: self.row, col: self.col });
+            (0..self.rows).for_each(|r| self.erase(r, 0, MAX_COLS));
+        } else if !on {
+            let Some(mut p) = self.saved.take() else { return };
+            // หน้าต่างอาจเปลี่ยนขนาดระหว่างนั้น: ตัดแถวบนออก หรือเติมแถวว่างข้างล่าง
+            while p.chars.len() > self.rows {
+                p.chars.remove(0);
+                p.marks.remove(0);
+                p.colors.remove(0);
+                p.row = p.row.saturating_sub(1);
+            }
+            p.chars.resize(self.rows, [BLANK; MAX_COLS]);
+            p.marks.resize(self.rows, [[0; 2]; MAX_COLS]);
+            p.colors.resize(self.rows, [Color::Normal; MAX_COLS]);
+            (self.chars, self.marks, self.colors) = (p.chars, p.marks, p.colors);
+            (self.row, self.col) = (p.row, p.col.min(self.cols));
+        }
+    }
+
     // ดึงข้อความที่โปรแกรมพิมพ์มาแสดง และเช็กว่าจบหรือยัง (คืน true ถ้ามีอะไรขึ้นจอ)
     fn poll_program(&mut self) -> bool {
         let Some((pid, _)) = self.foreground else { return false };
@@ -666,6 +885,11 @@ impl Terminal {
         self.program_text(&rest);
         crate::process::forget(pid);
         let (_, name) = self.foreground.take().unwrap();
+        // โปรแกรมอาจจบโดยไม่คืนจอ (พัง ถูกหยุด)
+        self.escape.clear();
+        self.hide_cursor = false;
+        self.color = Color::Normal;
+        self.other_screen(false);
         if self.col > 0 {
             self.put_char('\n');
         }
@@ -677,7 +901,7 @@ impl Terminal {
             }
             _ => (Color::Yellow, alloc::format!("[{}] {} gone", pid, name)),
         };
-        if !(core::mem::take(&mut self.quiet) && text.ends_with(" exit code 0")) {
+        if !(core::mem::take(&mut self.quiet) && (text.ends_with(" exit code 0") || text.ends_with(" exit code 130"))) {
             self.color = color;
             let _ = writeln!(self, "{}", text);
             self.color = Color::Normal;
@@ -689,10 +913,34 @@ impl Terminal {
 
     // แป้นที่กดระหว่างโปรแกรมรันอยู่: Ctrl+C = สั่งหยุด, ที่เหลือส่งให้โปรแกรมอ่านด้วย system call read
     fn program_key(&mut self, pid: u32, key: Key) {
+        let vt = crate::process::is_vt(pid);
         match key {
+            // โปรแกรม Linux ได้เป็น signal (shell อยู่ต่อ จบแค่คำสั่งที่กำลังทำ) โปรแกรมของเราหยุดทันที
+            Key::Ctrl('c') if vt && crate::linux::interrupt(pid) => {}
             Key::Ctrl('c') => {
                 let _ = tasks::stop(pid);
                 let _ = write!(self, "^C");
+            }
+            Key::Char('\u{8}') if vt => crate::process::send_input(pid, "\u{7f}"),
+            Key::Ctrl(c) if c.is_ascii_alphabetic() => {
+                let mut buffer = [0u8; 4];
+                crate::process::send_input(pid, ((c as u8 & 0x1F) as char).encode_utf8(&mut buffer));
+            }
+            _ if vt && !matches!(key, Key::Char(_)) => {
+                let code = match key {
+                    Key::Up => "\u{1b}[A",
+                    Key::Down => "\u{1b}[B",
+                    Key::Right => "\u{1b}[C",
+                    Key::Left => "\u{1b}[D",
+                    Key::Home => "\u{1b}[H",
+                    Key::End => "\u{1b}[F",
+                    Key::Delete => "\u{1b}[3~",
+                    Key::PageUp => "\u{1b}[5~",
+                    Key::PageDown => "\u{1b}[6~",
+                    Key::Escape => "\u{1b}",
+                    _ => return,
+                };
+                crate::process::send_input(pid, code);
             }
             Key::Char(c) => {
                 let mut buffer = [0u8; 4];
@@ -1076,6 +1324,18 @@ impl Terminal {
             Some((c, a)) => (c, a.trim()),
             None => (line, ""),
         };
+        if needs_shell(line, command) {
+            match tool("sh") {
+                Some(shell) => {
+                    // ส่งทั้งบรรทัดให้ sh เป็นคำเดียว: ครอบด้วย '...' และแปลง ' ข้างในเป็น '\''
+                    let script = alloc::format!("sh -c '{}'", line.replace('\'', "'\\''"));
+                    self.start_program(&shell, &script);
+                    self.quiet = true;
+                }
+                None => self.error("pipes (|) need Linux Tools: open the App Store (store) and install it"),
+            }
+            return;
+        }
 
         match command {
             "help" => {
@@ -2027,6 +2287,9 @@ impl Terminal {
                 let px = x + PADDING + col as i32 * gw;
                 let py = y + PADDING + row as i32 * gh;
                 let color = self.colors[row][col].rgb();
+                if self.colors[row][col] == Color::Inverse {
+                    canvas.fill_rect(Rect::new(px, py, gw, gh), Color::Normal.rgb());
+                }
                 if ch != BLANK {
                     canvas.draw_glyph(px, py, ch, color, None);
                 }
@@ -2037,7 +2300,7 @@ impl Terminal {
                 }
             }
         }
-        if focused && self.col < self.cols {
+        if focused && self.col < self.cols && !self.hide_cursor {
             // เคอร์เซอร์เป็นขีดหนา 2 พิกเซลใต้ตำแหน่งที่จะพิมพ์ตัวถัดไป
             let px = x + PADDING + self.col as i32 * gw;
             let py = y + PADDING + self.row as i32 * gh + gh - 3;
