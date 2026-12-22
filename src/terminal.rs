@@ -97,13 +97,13 @@ Background jobs (run while you keep working):
   cores             how busy each CPU core is
   id, users, su NAME, sudo COMMAND, passwd [NAME], adduser, userdel, groupadd
   chmod MODE FILE, chown USER[:GROUP] FILE   who may use a file (ls -l shows it)
-  ps, kill PID, top  list tasks / stop one / open System Monitor
+  ps, kill PID, top  list tasks / stop one / open Task Manager
 Disks: mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
 Sound (PC speaker): beep [HZ] [MS], play [NOTES]  e.g. play C D E F G:2 - C5
 User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint (C), lua [FILE]  or  run FILE [ARGS]  (Ctrl+C stops)
 Apps: cal [M Y], calendar, clock, mines, wallpaper [NAME]
-Network: ifconfig, netsettings, ping HOST, nslookup NAME, wget URL [FILE], browser [URL], web [URL]
+Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], browser [URL], web [URL]
 Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears
 Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 ";
@@ -111,7 +111,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "snake", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "primes", "sleep", "spin", "beep", "play", "mount",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "snake", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "mount",
     "crashjob", "panicjob", "cal", "calendar", "clock", "mines", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
@@ -124,14 +124,14 @@ pub enum Request {
     Edit(String),
     Snake,
     Calculator,
-    Monitor,
+    TaskManager,
     Mines,
     Calendar,
     Clock,
     Wallpaper(usize),
     Browser(Option<String>),
     Web(Option<String>), // แอป Web (เว็บหน้าตาจริงผ่าน webhost)
-    Network,
+    Settings(crate::settings::Page),
     Files(String), // เปิดแอป Files ที่โฟลเดอร์นี้
     View(String),  // เปิดรูปใน Image Viewer
 }
@@ -1199,8 +1199,12 @@ impl Terminal {
                     }
                 }
             }
-            "top" => self.request = Some(Request::Monitor),
-            "netsettings" => self.request = Some(Request::Network),
+            "top" | "taskmgr" => self.request = Some(Request::TaskManager),
+            "netsettings" => self.request = Some(Request::Settings(crate::settings::Page::Network)),
+            "settings" => {
+                let page = crate::settings::find_page(args).unwrap_or(crate::settings::Page::Personalization);
+                self.request = Some(Request::Settings(page));
+            }
             "kill" => match args.parse::<u32>() {
                 // parse::<u32>() = แปลงข้อความเป็นตัวเลข ได้ Result (Ok(เลข) หรือ Err ถ้าไม่ใช่ตัวเลข)
                 Ok(pid) if !tasks::cred().is_root() && tasks::owner(pid).map_or(false, |uid| uid != tasks::cred().uid) => {

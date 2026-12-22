@@ -24,10 +24,10 @@ use crate::fs::FS;
 use crate::gfx::{text_width, Canvas, Rect, Rgb, ARROW, ARROW_HEIGHT, ARROW_WIDTH};
 use crate::keyboard::Key;
 use crate::mines::{self, Mines};
-use crate::monitor::{self, Monitor};
+use crate::settings::{self, Page, Settings};
+use crate::taskman::{self, TaskManager, WindowInfo};
 use crate::mouse::MouseEvent;
 use crate::net;
-use crate::netsettings::{self, NetSettings};
 use crate::port::{outb, outw};
 use crate::rtc::{self, DateTime};
 use crate::snake::{self, Snake};
@@ -72,9 +72,7 @@ const CAPTION_HOVER: Rgb = Rgb(214, 216, 222);
 const CLOSE_HOVER: Rgb = Rgb(196, 43, 28);
 const WHITE: Rgb = Rgb(255, 255, 255);
 const BLACK: Rgb = Rgb(0, 0, 0);
-const PAGE: Rgb = Rgb(246, 246, 248); // พื้นหลังแอปแบบสว่าง (Files, About)
 const PAGE_TEXT: Rgb = Rgb(30, 30, 36);
-const PAGE_DIM: Rgb = Rgb(120, 120, 130);
 const ACCENT: Rgb = Rgb(0, 120, 212); // สีน้ำเงินหลัก
 
 // แอปที่เปิดในหน้าต่างได้ แต่ละแอปพกสถานะของตัวเองไปด้วย
@@ -82,16 +80,15 @@ const ACCENT: Rgb = Rgb(0, 120, 212); // สีน้ำเงินหลัก
 enum App {
     Terminal(Terminal),
     Files(Files),
-    About,
     Editor(Editor),
     Snake(Snake),
     Calculator(Calculator),
-    Monitor(Monitor),
+    TaskManager(TaskManager),
     Mines(Mines),
     Calendar(Calendar),
     Clock(Clock),
     Browser(Browser),
-    Network(NetSettings),
+    Settings(Settings),
     Viewer(Viewer),
     Web(WebView),
     User(UserWin), // หน้าต่างของโปรแกรมผู้ใช้ (ring 3) ภาพมาจาก usergfx
@@ -101,16 +98,15 @@ enum App {
 enum AppKind {
     Terminal,
     Files,
-    About,
     Editor,
     Snake,
     Calculator,
-    Monitor,
+    TaskManager,
     Mines,
     Calendar,
     Clock,
     Browser,
-    Network,
+    Settings,
     Viewer,
     Web,
     User,
@@ -120,23 +116,22 @@ impl AppKind {
     // แอปที่ปรับขนาดได้ (วาดตามขนาดหน้าต่าง) ตัวอื่นขนาดตายตัว เช่นเกม เครื่องคิดเลข
     // ปุ่มขยายของแอปขนาดตายตัวเป็นสีเทากดไม่ได้ เหมือนกล่องโต้ตอบใน Windows
     fn resizable(self) -> bool {
-        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::Browser | AppKind::Viewer | AppKind::Web | AppKind::User)
+        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::Browser | AppKind::Viewer | AppKind::Web | AppKind::User | AppKind::TaskManager | AppKind::Settings)
     }
 
     fn name(self) -> &'static str {
         match self {
             AppKind::Terminal => "Terminal",
             AppKind::Files => "Files",
-            AppKind::About => "About",
             AppKind::Editor => "Text Editor",
             AppKind::Snake => "Snake",
             AppKind::Calculator => "Calculator",
-            AppKind::Monitor => "Monitor",
+            AppKind::TaskManager => "Task Manager",
             AppKind::Mines => "Minesweeper",
             AppKind::Calendar => "Calendar",
             AppKind::Clock => "Clock",
             AppKind::Browser => "Browser",
-            AppKind::Network => "Network",
+            AppKind::Settings => "Settings",
             AppKind::Viewer => "Image Viewer",
             AppKind::Web => "Web",
             AppKind::User => "Program",
@@ -153,11 +148,10 @@ impl AppKind {
             AppKind::Calculator => (Rgb(96, 96, 108), '='),
             AppKind::Calendar => (Rgb(214, 70, 70), '7'),
             AppKind::Clock => (Rgb(30, 150, 140), 'O'),
-            AppKind::Monitor => (Rgb(60, 160, 90), '%'),
-            AppKind::Network => (Rgb(80, 110, 220), 'N'),
+            AppKind::TaskManager => (Rgb(60, 160, 90), '%'),
+            AppKind::Settings => (Rgb(96, 104, 122), '#'),
             AppKind::Snake => (Rgb(90, 170, 60), 'S'),
             AppKind::Mines => (Rgb(120, 120, 134), '*'),
-            AppKind::About => (Rgb(222, 99, 52), 'R'),
             AppKind::Viewer => (Rgb(190, 70, 150), 'P'),
             AppKind::Web => (Rgb(16, 140, 120), 'W'),
             AppKind::User => (Rgb(110, 90, 200), 'C'),
@@ -175,7 +169,7 @@ enum MenuAction {
 }
 
 // รายการในเมนู Start (ชื่อสั้นให้พอดีช่องในตาราง)
-const START_APPS: [(&str, MenuAction); 13] = [
+const START_APPS: [(&str, MenuAction); 12] = [
     ("Terminal", MenuAction::Open(AppKind::Terminal)),
     ("Browser", MenuAction::Open(AppKind::Browser)),
     ("Files", MenuAction::Open(AppKind::Files)),
@@ -183,12 +177,11 @@ const START_APPS: [(&str, MenuAction); 13] = [
     ("Calculator", MenuAction::Open(AppKind::Calculator)),
     ("Calendar", MenuAction::Open(AppKind::Calendar)),
     ("Clock", MenuAction::Open(AppKind::Clock)),
-    ("Monitor", MenuAction::Open(AppKind::Monitor)),
-    ("Network", MenuAction::Open(AppKind::Network)),
+    ("Tasks", MenuAction::Open(AppKind::TaskManager)),
+    ("Settings", MenuAction::Open(AppKind::Settings)),
     ("Snake", MenuAction::Open(AppKind::Snake)),
     ("Mines", MenuAction::Open(AppKind::Mines)),
     ("Wallpaper", MenuAction::NextWallpaper),
-    ("About", MenuAction::Open(AppKind::About)),
 ];
 
 fn action_icon(action: MenuAction) -> (Rgb, char) {
@@ -289,6 +282,8 @@ impl Window {
             App::Terminal(t) => t.resize(c.w, c.h),
             App::Editor(e) => e.resize(c.w, c.h),
             App::Browser(b) => b.resize(c.w, c.h),
+            App::TaskManager(t) => t.resize(c.w, c.h),
+            App::Settings(s) => s.resize(c.w, c.h),
             App::Files(f) => f.resize(c.w, c.h),
             App::Viewer(v) => v.resize(c.w, c.h),
             App::Web(w) => w.resize(c.w, c.h),
@@ -377,8 +372,8 @@ const DOCK_APPS: [AppKind; 12] = [
     AppKind::Calculator,
     AppKind::Calendar,
     AppKind::Clock,
-    AppKind::Monitor,
-    AppKind::Network,
+    AppKind::TaskManager,
+    AppKind::Settings,
     AppKind::Snake,
     AppKind::Mines,
 ];
@@ -449,7 +444,7 @@ struct ContextMenu {
     items: Vec<MenuItem>,
 }
 
-const MENU_W: i32 = 230;
+const MENU_W: i32 = 256;
 const CTX_ITEM_H: i32 = 28;
 const SEP_H: i32 = 9;
 
@@ -684,7 +679,6 @@ impl Desktop {
                 let home = self.home.clone();
                 self.open_files(&home)
             }
-            AppKind::About => self.open_window(kind, "About", App::About, 460, 270),
             AppKind::Editor => {
                 let path = crate::fs::join(&self.home, "untitled.txt");
                 self.open_editor(&path)
@@ -695,23 +689,63 @@ impl Desktop {
                 self.open_window(kind, "Calendar", App::Calendar(Calendar::new()), calendar::PIXEL_WIDTH, calendar::PIXEL_HEIGHT)
             }
             AppKind::Clock => self.open_window(kind, "Clock", App::Clock(Clock::new()), clock::PIXEL_WIDTH, clock::PIXEL_HEIGHT),
-            AppKind::Monitor => {
-                self.open_window(kind, "System Monitor", App::Monitor(Monitor::new()), monitor::PIXEL_WIDTH, monitor::PIXEL_HEIGHT)
+            AppKind::TaskManager => {
+                // หน้าต่างเดียวพอ: เปิดอยู่แล้ว = ยกขึ้นมา
+                match self.windows_of(kind).first() {
+                    Some(&slot) => self.bring_to_front(slot),
+                    None => self.open_window(kind, "Task Manager", App::TaskManager(TaskManager::new()), taskman::PIXEL_WIDTH, taskman::PIXEL_HEIGHT),
+                }
             }
+            AppKind::Settings => self.open_settings(Page::Personalization),
             AppKind::Browser => self.open_browser(None),
             AppKind::Web => self.open_web(None),
             AppKind::User => self.open_terminal_app(),
             AppKind::Viewer => self.open(AppKind::Files), // เลือกรูปจาก Files ก่อน
-            AppKind::Network => self.open_window(
-                kind,
-                "Network Settings",
-                App::Network(NetSettings::new()),
-                netsettings::PIXEL_WIDTH,
-                netsettings::PIXEL_HEIGHT,
-            ),
             AppKind::Calculator => {
                 self.open_window(kind, "Calculator", App::Calculator(Calculator::new()), calc::PIXEL_WIDTH, calc::PIXEL_HEIGHT)
             }
+        }
+    }
+
+    // เปิด Settings ที่หน้านี้ (หน้าต่างเดียวพอ)
+    fn open_settings(&mut self, page: Page) {
+        match self.windows_of(AppKind::Settings).first().copied() {
+            Some(slot) => {
+                if let Some(Some(Window { app: App::Settings(s), .. })) = self.windows.get_mut(slot) {
+                    s.show(page);
+                }
+                self.bring_to_front(slot);
+                self.mark_all();
+            }
+            None => self.open_window(AppKind::Settings, "Settings", App::Settings(Settings::new(page)), settings::PIXEL_WIDTH, settings::PIXEL_HEIGHT),
+        }
+    }
+
+    // สิ่งที่ Task Manager สั่ง
+    fn task_action(&mut self, action: Option<taskman::Action>) {
+        match action {
+            Some(taskman::Action::Close(slot)) => {
+                let unsaved = matches!(self.windows.get(slot), Some(Some(Window { app: App::Editor(e), .. })) if e.is_modified());
+                if unsaved {
+                    self.show_toast(String::from("That text file has unsaved changes"));
+                } else if matches!(self.windows.get(slot), Some(Some(_))) {
+                    self.close(slot);
+                }
+            }
+            Some(taskman::Action::Kill(id)) => {
+                if let Err(why) = crate::tasks::stop(id) {
+                    self.show_toast(alloc::format!("Can't end task {}: {}", id, why));
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn settings_action(&mut self, action: Option<settings::Action>) {
+        match action {
+            Some(settings::Action::Wallpaper(i)) => self.set_wallpaper(i),
+            Some(settings::Action::LanguageChanged) => self.mark(self.target_rect(Target::Language)),
+            None => {}
         }
     }
 
@@ -1337,7 +1371,7 @@ impl Desktop {
             if items[0].contains(x, y) {
                 net::set_enabled(!net::enabled());
             } else if items[1].contains(x, y) {
-                self.open(AppKind::Network);
+                self.open_settings(Page::Network);
             }
             if menu.contains(x, y) || self.target_rect(Target::Net).contains(x, y) {
                 return;
@@ -1392,6 +1426,8 @@ impl Desktop {
                     let (cx, cy) = (x - content.x, y - content.y);
                     let mut title_changed = false;
                     let mut action = None;
+                    let mut settings_action = None;
+                    let mut task_action = None;
                     let mut select = false; // กดในข้อความ = เริ่มลากเลือก
                     if let Some(Some(win)) = self.windows.get_mut(slot) {
                         match &mut win.app {
@@ -1423,7 +1459,8 @@ impl Desktop {
                                 win.title = browser_title(b);
                                 title_changed = true;
                             }
-                            App::Network(n) => n.click(cx, cy, crate::pic::ticks()),
+                            App::Settings(s) => settings_action = s.click(cx, cy, crate::pic::ticks()),
+                            App::TaskManager(t) => task_action = t.click(cx, cy),
                             App::Web(w) => select = w.click(cx, cy), // กดบนหน้าเว็บ = ส่งการลากต่อ
                             App::User(u) => {
                                 u.mouse(usergfx::DOWN, cx, cy, 1);
@@ -1445,6 +1482,8 @@ impl Desktop {
                         self.mark(self.taskbar());
                     }
                     self.files_action(action);
+                    self.settings_action(settings_action);
+                    self.task_action(task_action);
                 }
                 None => {}
             }
@@ -1523,6 +1562,10 @@ impl Desktop {
                 f.wheel(lines);
                 true
             }
+            App::TaskManager(t) => {
+                t.wheel(lines);
+                true
+            }
             _ => false,
         };
         if moved {
@@ -1568,6 +1611,13 @@ impl Desktop {
                     item("Open", "", MenuCmd::OpenTrash, true),
                     separator(),
                     item("Empty Trash", "", MenuCmd::EmptyTrash, true),
+                ]);
+                return;
+            }
+            if self.taskbar().contains(x, y) {
+                self.open_menu(x, BAR_H, vec![
+                    item("Task Manager", "Ctrl+Shift+Esc", MenuCmd::NewWindow(AppKind::TaskManager), true),
+                    item("Settings", "", MenuCmd::NewWindow(AppKind::Settings), true),
                 ]);
                 return;
             }
@@ -1707,6 +1757,10 @@ impl Desktop {
 
         // แป้นของตัวจัดการหน้าต่างเอง (ไม่ส่งให้แอป)
         match key {
+            Key::Escape if crate::keyboard::ctrl_held() && crate::keyboard::shift_held() => {
+                self.open(AppKind::TaskManager);
+                return;
+            }
             Key::LanguageChanged => {
                 self.mark(self.target_rect(Target::Language)); // วาดป้ายภาษาใหม่ แอปไม่ต้องรู้
                 return;
@@ -1788,6 +1842,7 @@ impl Desktop {
         let mut area = NO_RECT;
         let mut title_changed = false;
         let mut action = None;
+        let mut task_action = None;
         let mut files_command: Option<MenuCmd> = None;
         if let Some(win) = &mut self.windows[slot] {
             area = win.area();
@@ -1828,11 +1883,8 @@ impl Desktop {
                         title_changed = true;
                     }
                 }
-                App::Network(n) => {
-                    if let Key::Char(c) = key {
-                        n.key(c);
-                    }
-                }
+                App::Settings(s) => s.key(key),
+                App::TaskManager(t) => task_action = t.key(key),
                 App::Files(f) => {
                     // Ctrl+C / Ctrl+X / Ctrl+V = คัดลอก / ตัด / วาง (แบบ Windows/Mac) ยกเว้นตอนพิมพ์ชื่อใหม่
                     match key {
@@ -1848,7 +1900,6 @@ impl Desktop {
                     win.title = f.title();
                     title_changed = true;
                 }
-                App::About | App::Monitor(_) => {}
             }
         }
         if let Some(cmd) = files_command {
@@ -1872,18 +1923,19 @@ impl Desktop {
             Some(Request::View(path)) => self.open_path(&path),
             Some(Request::Snake) => self.open(AppKind::Snake),
             Some(Request::Calculator) => self.open(AppKind::Calculator),
-            Some(Request::Monitor) => self.open(AppKind::Monitor),
+            Some(Request::TaskManager) => self.open(AppKind::TaskManager),
             Some(Request::Mines) => self.open(AppKind::Mines),
             Some(Request::Calendar) => self.open(AppKind::Calendar),
             Some(Request::Clock) => self.open(AppKind::Clock),
             Some(Request::Wallpaper(index)) => self.set_wallpaper(index),
             Some(Request::Browser(address)) => self.open_browser(address),
             Some(Request::Web(address)) => self.open_web(address),
-            Some(Request::Network) => self.open(AppKind::Network),
+            Some(Request::Settings(page)) => self.open_settings(page),
             Some(Request::Files(dir)) => self.open_files(&dir),
             None => {}
         }
         self.files_action(action);
+        self.task_action(task_action);
     }
 
     // Alt+Tab: กดครั้งแรกเปิดแผงรายการหน้าต่าง (เรียงตามที่ใช้ล่าสุด) กด Tab ซ้ำเลื่อนไปตัวถัดไป ปล่อย Alt = เลือก
@@ -1920,14 +1972,29 @@ impl Desktop {
         let focused = self.active_window();
         let mut changed = NO_RECT;
         let mut title_changed = false;
+        // Task Manager ต้องรู้ว่ามีหน้าต่างอะไรบ้าง: รวบรวมก่อน (ข้างในลูปยืม windows แบบแก้ไขอยู่ ถามซ้อนไม่ได้)
+        let mut open_windows = Vec::new();
+        if self.windows.iter().flatten().any(|w| matches!(&w.app, App::TaskManager(t) if t.due(now))) {
+            for (slot, w) in self.windows.iter().enumerate() {
+                if let Some(w) = w.as_ref().filter(|w| w.kind != AppKind::User) {
+                    open_windows.push(WindowInfo { slot, title: w.title.clone(), icon: w.kind.icon() });
+                }
+            }
+        }
         // iter_mut = ไล่ดูทุกตัวแบบแก้ไขได้ (ช่องที่เป็น None คือหน้าต่างที่ปิดไปแล้ว ข้ามไป)
         for (slot, win) in self.windows.iter_mut().enumerate() {
             let Some(win) = win else { continue };
             let moved = match &mut win.app {
                 App::Snake(game) => game.update(now, focused == Some(slot)),
                 App::Calculator(calc) => calc.update(now),
-                App::Monitor(m) => m.update(now),
-                App::Network(n) => n.update(now),
+                App::TaskManager(t) => {
+                    let due = t.due(now);
+                    if due {
+                        t.update(now, core::mem::take(&mut open_windows));
+                    }
+                    due
+                }
+                App::Settings(s) => s.update(now),
                 App::Mines(m) => m.update(now),
                 App::Clock(clock) => clock.update(now),
                 App::Viewer(v) => v.update(now),
@@ -2095,7 +2162,7 @@ impl Desktop {
         for &slot in self.order.iter() {
             if let Some(win) = &self.windows[slot] {
                 if !win.minimized {
-                    draw_window(c, win, focused == Some(slot), self.hot, self.width, self.height);
+                    draw_window(c, win, focused == Some(slot), self.hot);
                 }
             }
         }
@@ -3136,7 +3203,7 @@ impl Desktop {
             }
             MenuCmd::OpenTerminal => self.open(AppKind::Terminal),
             MenuCmd::NextWallpaper => self.activate(MenuAction::NextWallpaper),
-            MenuCmd::About => self.open(AppKind::About),
+            MenuCmd::About => self.open_settings(Page::About),
             MenuCmd::Restore(slot) => self.place(slot, Placement::Normal),
             MenuCmd::Minimize(slot) => self.minimize(slot),
             MenuCmd::Maximize(slot) => self.place(slot, Placement::Maximized),
@@ -3376,7 +3443,7 @@ pub(crate) fn fit_text(text: &str, max_px: i32) -> String {
     out
 }
 
-fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>, screen_w: i32, screen_h: i32) {
+fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
     let r = win.rect;
     if win.area().intersect(c.clip()).is_empty() {
         return; // หน้าต่างนี้ไม่อยู่ในส่วนที่ต้องวาด ข้ามทั้งบาน
@@ -3441,12 +3508,11 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>, s
         match &win.app {
             App::Terminal(t) => t.draw(c, content.x, content.y, focused),
             App::Files(f) => f.draw(c, content),
-            App::About => draw_about(c, content, screen_w, screen_h),
             App::Editor(e) => e.draw(c, content.x, content.y, focused),
             App::Snake(s) => s.draw(c, content.x, content.y),
             App::Calculator(calc) => calc.draw(c, content.x, content.y),
-            App::Monitor(m) => m.draw(c, content.x, content.y),
-            App::Network(n) => n.draw(c, content.x, content.y),
+            App::TaskManager(t) => t.draw(c, content.x, content.y),
+            App::Settings(s) => s.draw(c, content.x, content.y),
             App::Mines(m) => m.draw(c, content.x, content.y),
             App::Calendar(cal) => cal.draw(c, content.x, content.y),
             App::Clock(clock) => clock.draw(c, content.x, content.y),
@@ -3545,35 +3611,4 @@ fn push_wheel(u: &UserWin, x: i32, y: i32, lines: i32) {
 fn browser_title(b: &Browser) -> String {
     let title: String = b.title().chars().take(60).collect();
     alloc::format!("{} - Web Browser", title)
-}
-
-// แอป Files: รายการไฟล์ทั้งหมดในระบบไฟล์ RAM
-// แอป About: ข้อมูลระบบ
-fn draw_about(c: &mut Canvas, area: Rect, screen_w: i32, screen_h: i32) {
-    c.fill_rect(area, PAGE);
-    let x = area.x + 24;
-    // โลโก้: วงกลมสีส้มแบบ Rust ตัว R ตรงกลาง
-    c.fill_circle(x + 28, area.y + 48, 26, Rgb(222, 99, 52));
-    c.draw_char(x + 24, area.y + 40, b'R', WHITE, None);
-
-    c.draw_text(x + 76, area.y + 28, "My Rust OS 0.1", PAGE_TEXT);
-    c.draw_text(x + 76, area.y + 50, "A Unix-like hobby OS written in Rust", PAGE_DIM);
-
-    let mut screen: StrBuf<48> = StrBuf::new();
-    let _ = write!(screen, "Screen        {} x {}, 32-bit color", screen_w, screen_h);
-    let heap = crate::heap::stats();
-    let mut memory: StrBuf<48> = StrBuf::new();
-    let _ = write!(memory, "Memory        {} MB heap, {} KB in use", heap.size >> 20, heap.used >> 10);
-    let lines = [
-        "Kernel        x86_64, no_std, booted by GRUB",
-        screen.as_str(),
-        "Input         PS/2 keyboard and mouse (interrupts)",
-        memory.as_str(),
-        "Shell         built into the kernel (try 'help')",
-    ];
-    let mut y = area.y + 100;
-    for line in lines {
-        c.draw_text(x, y, line, PAGE_TEXT);
-        y += 22;
-    }
 }

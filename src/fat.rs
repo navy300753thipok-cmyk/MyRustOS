@@ -1040,6 +1040,19 @@ pub fn with<T>(volume: usize, f: impl FnOnce(&mut Volume) -> Result<T, FsError>)
     result
 }
 
+// สำหรับหน้า Settings: (ชื่อ + ขนาด, รายละเอียด)
+pub fn summary() -> Vec<(String, String)> {
+    VOLUMES
+        .lock()
+        .iter()
+        .map(|v| {
+            let mode = if v.no_write.is_none() && v.writable { "read and write" } else { "read-only" };
+            let name = alloc::format!("{}  {}  \"{}\"", v.name, crate::files::size_text(v.size_bytes() as usize), v.label);
+            (name, alloc::format!("{}, {}, {}", v.kind.name(), mode, v.place))
+        })
+        .collect()
+}
+
 // ข้อความสำหรับคำสั่ง mount
 pub fn describe() -> Vec<String> {
     VOLUMES

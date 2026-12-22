@@ -1,0 +1,565 @@
+// settings.rs — แอป Settings (แบบ Windows): รวมการตั้งค่าทุกอย่างไว้ที่เดียว
+//
+// แนวคิด:
+// - ซ้าย = หมวด, ขวา = หน้าของหมวดนั้น หน้า Network คือแอป Network Settings เดิมทั้งหน้า (netsettings.rs)
+// - แอปนี้ทำงานในนามของคนที่ล็อกอิน ไม่ใช่ root: เปลี่ยนรหัสต้องใส่รหัสเดิม เพิ่มบัญชีต้องเป็นผู้ดูแลและใส่รหัสตัวเอง
+//   (เหมือน sudo) การตรวจทำในงานเบื้องหลัง "accounts" เพราะคำนวณรหัสช้าโดยตั้งใจ
+
+use crate::gfx::{text_width, Canvas, Rect, Rgb};
+use crate::keyboard::{self, Key};
+use crate::netsettings::{self, NetSettings};
+use crate::spin::SpinLock;
+use crate::tasks::{self, AsUser};
+use crate::users::{self, User};
+use crate::wallpaper::{self, WALLPAPERS};
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+pub const PIXEL_WIDTH: i32 = 700;
+pub const PIXEL_HEIGHT: i32 = 470;
+
+const SIDE_W: i32 = 200;
+const ITEM_H: i32 = 34;
+
+const PAGE: Rgb = Rgb(250, 250, 252);
+const SIDE: Rgb = Rgb(240, 241, 245);
+const LINE: Rgb = Rgb(214, 216, 222);
+const TEXT: Rgb = Rgb(30, 30, 36);
+const DIM: Rgb = Rgb(120, 120, 130);
+const SELECT: Rgb = Rgb(206, 224, 250);
+const ACCENT: Rgb = Rgb(0, 120, 212);
+const BUTTON: Rgb = Rgb(222, 224, 230);
+const WHITE: Rgb = Rgb(255, 255, 255);
+const GOOD: Rgb = Rgb(20, 130, 60);
+const BAD: Rgb = Rgb(190, 40, 30);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Page {
+    Network,
+    Personalization,
+    Language,
+    Storage,
+    Accounts,
+    About,
+}
+
+const PAGES: [(Page, &str, Rgb, char); 6] = [
+    (Page::Network, "Network", Rgb(80, 110, 220), 'N'),
+    (Page::Personalization, "Personalization", Rgb(130, 90, 200), 'P'),
+    (Page::Language, "Keyboard & Language", Rgb(60, 140, 160), 'K'),
+    (Page::Storage, "Storage", Rgb(77, 150, 40), 'S'),
+    (Page::Accounts, "Accounts", Rgb(222, 99, 52), 'U'),
+    (Page::About, "About", Rgb(110, 116, 128), 'i'),
+];
+
+// หน้าที่คำในคำสั่ง `settings NAME` หมายถึง
+pub fn find_page(name: &str) -> Option<Page> {
+    let name = name.to_ascii_lowercase();
+    PAGES.iter().find(|p| !name.is_empty() && p.1.to_ascii_lowercase().starts_with(&name)).map(|p| p.0)
+}
+
+pub enum Action {
+    Wallpaper(usize),
+    LanguageChanged, // ป้ายภาษาบนแถบบนต้องวาดใหม่
+}
+
+type Answer = Arc<SpinLock<Option<Result<String, String>>>>;
+
+// ฟอร์มในหน้า Accounts
+struct Form {
+    add: bool,                        // true = เพิ่มบัญชี, false = เปลี่ยนรหัสตัวเอง
+    fields: Vec<(&'static str, bool, String)>, // (ป้าย, เป็นรหัสผ่านไหม, ที่พิมพ์)
+    admin: bool,                      // ให้บัญชีใหม่ใช้ sudo ได้
+    focus: usize,
+}
+
+pub struct Settings {
+    page: Page,
+    network: NetSettings,
+    user: Option<User>,
+    is_admin: bool,
+    users: Vec<(User, bool)>, // (บัญชี, เป็นผู้ดูแลไหม)
+    form: Option<Form>,
+    waiting: Option<Answer>,
+    message: Option<(bool, String)>, // (สำเร็จไหม, ข้อความ)
+    sample: String,                  // ช่องลองพิมพ์ในหน้าภาษา
+    wallpaper: usize,
+    width: i32,
+    height: i32,
+}
+
+impl Settings {
+    pub fn new(page: Page) -> Settings {
+        let mut s = Settings {
+            page,
+            network: NetSettings::new(),
+            user: users::by_uid(tasks::cred().uid),
+            is_admin: false,
+            users: Vec::new(),
+            form: None,
+            waiting: None,
+            message: None,
+            sample: String::new(),
+            wallpaper: wallpaper::load(),
+            width: PIXEL_WIDTH,
+            height: PIXEL_HEIGHT,
+        };
+        s.read_users();
+        s
+    }
+
+    fn read_users(&mut self) {
+        self.is_admin = self.user.as_ref().map_or(false, users::is_admin);
+        self.users = users::all().into_iter().filter(|u| u.uid >= 1000).map(|u| { let admin = users::is_admin(&u); (u, admin) }).collect();
+    }
+
+    pub fn show(&mut self, page: Page) {
+        self.page = page;
+        self.form = None;
+        self.message = None;
+        self.wallpaper = wallpaper::load();
+        self.read_users();
+    }
+
+    pub fn resize(&mut self, w: i32, h: i32) {
+        self.width = w;
+        self.height = h;
+    }
+
+    // เรียกทุกรอบ: true = ต้องวาดใหม่
+    pub fn update(&mut self, now: u64) -> bool {
+        let network = self.network.update(now) && self.page == Page::Network;
+        let Some(result) = self.waiting.as_ref().and_then(|a| a.lock().take()) else { return network };
+        self.waiting = None;
+        match result {
+            Ok(text) => {
+                self.form = None;
+                self.message = Some((true, text));
+                self.read_users();
+            }
+            Err(why) => self.message = Some((false, why)),
+        }
+        true
+    }
+
+    // ---------- ตำแหน่ง (นับจากมุมแอป) ----------
+
+    fn item_rect(&self, i: usize) -> Rect {
+        Rect::new(6, 48 + i as i32 * (ITEM_H + 2), SIDE_W - 12, ITEM_H)
+    }
+
+    fn body(&self) -> Rect {
+        Rect::new(SIDE_W + 24, 20, self.width - SIDE_W - 48, self.height - 40)
+    }
+
+    fn paper_rect(&self, i: usize) -> Rect {
+        let b = self.body();
+        let w = ((b.w - 24) / 3).min(170);
+        let (col, row) = (i as i32 % 3, i as i32 / 3);
+        Rect::new(b.x + col * (w + 12), b.y + 70 + row * 130, w, 96)
+    }
+
+    fn language_rect(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.x, b.y + 66 + i as i32 * 40, 240, 34)
+    }
+
+    fn sample_rect(&self) -> Rect {
+        let b = self.body();
+        Rect::new(b.x, b.y + 190, b.w.min(400), 30)
+    }
+
+    // ปุ่มใต้รายชื่อบัญชี: 0 = เปลี่ยนรหัส, 1 = เพิ่มบัญชี
+    fn account_button(&self, i: usize) -> Rect {
+        let b = self.body();
+        let y = b.y + 56 + self.users.len().min(7) as i32 * 36 + 12;
+        Rect::new(b.x + i as i32 * 170, y, 158, 30)
+    }
+
+    fn field_rect(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.x, b.y + 74 + i as i32 * 56, 300, 28)
+    }
+
+    fn admin_rect(&self) -> Rect {
+        let last = self.field_rect(4);
+        Rect::new(last.x, last.y - 16, 300, 22)
+    }
+
+    // ปุ่มของฟอร์ม: 0 = ตกลง, 1 = ยกเลิก
+    fn form_button(&self, i: usize) -> Rect {
+        let b = self.body();
+        Rect::new(b.x + 320 + 0 * i as i32, b.y + 74 + i as i32 * 40, 120, 30)
+    }
+
+    // ---------- เมาส์และแป้นพิมพ์ ----------
+
+    pub fn click(&mut self, x: i32, y: i32, now: u64) -> Option<Action> {
+        if let Some(i) = (0..PAGES.len()).find(|&i| self.item_rect(i).contains(x, y)) {
+            self.show(PAGES[i].0);
+            return None;
+        }
+        match self.page {
+            Page::Network => self.network.click(x - SIDE_W, y, now),
+            Page::Personalization => {
+                if let Some(i) = (0..WALLPAPERS.len()).find(|&i| self.paper_rect(i).contains(x, y)) {
+                    self.wallpaper = i;
+                    return Some(Action::Wallpaper(i));
+                }
+            }
+            Page::Language => {
+                if let Some(i) = (0..2).find(|&i| self.language_rect(i).contains(x, y)) {
+                    if keyboard::thai_mode() != (i == 1) {
+                        keyboard::toggle_thai();
+                        return Some(Action::LanguageChanged);
+                    }
+                }
+            }
+            Page::Accounts if self.waiting.is_none() => self.click_accounts(x, y),
+            _ => {}
+        }
+        None
+    }
+
+    fn click_accounts(&mut self, x: i32, y: i32) {
+        if self.form.is_none() {
+            if self.account_button(0).contains(x, y) {
+                let name = self.user.as_ref().map(|u| u.name.clone()).unwrap_or_default();
+                let mut fields = alloc::vec![("New password", true, String::new()), ("New password again", true, String::new())];
+                if users::has_password(&name) {
+                    fields.insert(0, ("Current password", true, String::new()));
+                }
+                self.form = Some(Form { add: false, fields, admin: false, focus: 0 });
+                self.message = None;
+            } else if self.is_admin && self.account_button(1).contains(x, y) {
+                let fields = alloc::vec![
+                    ("New user name (a-z, 0-9)", false, String::new()),
+                    ("Their password", true, String::new()),
+                    ("Their password again", true, String::new()),
+                    ("Your own password", true, String::new()),
+                ];
+                self.form = Some(Form { add: true, fields, admin: false, focus: 0 });
+                self.message = None;
+            }
+            return;
+        }
+        let count = self.form.as_ref().map_or(0, |f| f.fields.len());
+        if let Some(i) = (0..count).find(|&i| self.field_rect(i).contains(x, y)) {
+            self.form.as_mut().unwrap().focus = i;
+        } else if self.form_button(0).contains(x, y) {
+            self.submit();
+        } else if self.form_button(1).contains(x, y) {
+            self.form = None;
+            self.message = None;
+        } else if self.admin_rect().contains(x, y) {
+            if let Some(f) = self.form.as_mut().filter(|f| f.add) {
+                f.admin = !f.admin;
+            }
+        }
+    }
+
+    pub fn key(&mut self, key: Key) {
+        if self.waiting.is_some() {
+            return;
+        }
+        if let Some(form) = &mut self.form {
+            let n = form.fields.len();
+            match key {
+                Key::Escape => {
+                    self.form = None;
+                    self.message = None;
+                }
+                Key::Char('\t') | Key::Down => form.focus = (form.focus + 1) % n,
+                Key::Up => form.focus = (form.focus + n - 1) % n,
+                Key::Char('\n') if form.focus + 1 < n => form.focus += 1,
+                Key::Char('\n') => self.submit(),
+                Key::Char('\u{8}') => {
+                    form.fields[form.focus].2.pop();
+                }
+                Key::Char(c) if !c.is_control() => {
+                    let (_, secret, text) = &mut form.fields[form.focus];
+                    if text.len() + c.len_utf8() <= if *secret { users::MAX_PASSWORD } else { 16 } {
+                        text.push(c);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match (self.page, key) {
+            (Page::Language, Key::Char('\u{8}')) => {
+                self.sample.pop();
+            }
+            (Page::Language, Key::Char(c)) if !c.is_control() && self.sample.len() < 90 => self.sample.push(c),
+            (Page::Network, Key::Char(c)) if c != '\n' && c != '\t' => self.network.key(c),
+            (_, Key::Up | Key::Down) => {
+                let at = PAGES.iter().position(|p| p.0 == self.page).unwrap_or(0);
+                let step = if key == Key::Up { PAGES.len() - 1 } else { 1 };
+                self.show(PAGES[(at + step) % PAGES.len()].0);
+            }
+            _ => {}
+        }
+    }
+
+    fn submit(&mut self) {
+        let (Some(form), Some(user)) = (&mut self.form, &self.user) else { return };
+        let texts: Vec<String> = form.fields.iter().map(|f| f.2.clone()).collect();
+        let admin = form.admin;
+        // รหัสสองช่องที่ต้องตรงกันอยู่ก่อนช่องสุดท้าย (เพิ่มบัญชี) หรือเป็นสองช่องท้าย (เปลี่ยนรหัส)
+        let (first, second) = if form.add { (1, 2) } else { (texts.len() - 2, texts.len() - 1) };
+        if texts[first] != texts[second] {
+            self.message = Some((false, String::from("The two passwords are not the same")));
+            form.focus = first;
+            return;
+        }
+        let me = user.name.clone();
+        let add = form.add;
+        for f in form.fields.iter_mut().filter(|f| f.1) {
+            f.2.clear(); // ไม่ทิ้งรหัสค้างไว้ในฟอร์ม
+        }
+        form.focus = 0;
+        let answer: Answer = Arc::new(SpinLock::new(None));
+        let result = answer.clone();
+        let spawned = tasks::spawn("accounts", false, move || {
+            let outcome = if add { add_account(&me, &texts[0], &texts[1], &texts[3], admin) } else { change_password(&me, &texts) };
+            *result.lock() = Some(outcome);
+            String::new()
+        });
+        match spawned {
+            Some(task) => {
+                tasks::release(task);
+                self.waiting = Some(answer);
+                self.message = None;
+            }
+            None => self.message = Some((false, String::from("Too many tasks running"))),
+        }
+    }
+
+    // ---------- วาด ----------
+
+    pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
+        c.fill_rect(Rect::new(x, y, self.width, self.height), PAGE);
+        c.fill_rect(Rect::new(x, y, SIDE_W, self.height), SIDE);
+        c.fill_rect(Rect::new(x + SIDE_W - 1, y, 1, self.height), LINE);
+        c.draw_text_scaled(x + 14, y + 10, "Settings", TEXT, 2);
+        for (i, &(page, name, color, letter)) in PAGES.iter().enumerate() {
+            let r = self.item_rect(i);
+            let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
+            if page == self.page {
+                c.fill_rect(r, SELECT);
+                c.fill_rect(Rect::new(r.x, r.y + 8, 3, r.h - 16), ACCENT);
+            }
+            c.fill_rect(Rect::new(r.x + 8, r.y + 8, 18, 18), color);
+            c.draw_char(r.x + 13, r.y + 9, letter as u8, WHITE, None);
+            c.draw_text(r.x + 34, r.y + 9, name, TEXT);
+        }
+        if self.page == Page::Network {
+            self.network.draw(c, x + SIDE_W, y);
+            return;
+        }
+        let b = self.body();
+        let b = Rect::new(b.x + x, b.y + y, b.w, b.h);
+        let title = PAGES.iter().find(|p| p.0 == self.page).map_or("", |p| p.1);
+        c.draw_text_scaled(b.x, b.y, title, TEXT, 2);
+        match self.page {
+            Page::Personalization => self.draw_papers(c, x, y, b),
+            Page::Language => self.draw_language(c, x, y, b),
+            Page::Storage => self.draw_storage(c, b),
+            Page::Accounts => self.draw_accounts(c, x, y, b),
+            _ => self.draw_about(c, b),
+        }
+    }
+
+    fn draw_papers(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
+        c.draw_text(b.x, b.y + 42, "Wallpaper (each user has their own)", DIM);
+        for (i, w) in WALLPAPERS.iter().enumerate() {
+            let r = self.paper_rect(i);
+            let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
+            wallpaper::preview(c, i, r);
+            if i == self.wallpaper {
+                c.stroke_rect(Rect::new(r.x - 3, r.y - 3, r.w + 6, r.h + 6), ACCENT);
+                c.stroke_rect(Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4), ACCENT);
+            }
+            c.draw_text(r.x + 2, r.bottom() + 6, w.name, if i == self.wallpaper { ACCENT } else { TEXT });
+        }
+    }
+
+    fn draw_language(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
+        c.draw_text(b.x, b.y + 42, "The ` key (left of 1) switches any time", DIM);
+        for (i, name) in ["English (US)", "Thai (Kedmanee)"].iter().enumerate() {
+            let r = self.language_rect(i);
+            let on = keyboard::thai_mode() == (i == 1);
+            radio(c, Rect::new(r.x + x, r.y + y, r.w, r.h), name, on);
+        }
+        c.draw_text(b.x, b.y + 166, "Try it here", DIM);
+        let r = self.sample_rect();
+        field(c, Rect::new(r.x + x, r.y + y, r.w, r.h), &self.sample, true);
+    }
+
+    fn draw_storage(&self, c: &mut Canvas, b: Rect) {
+        let mut y = b.y + 48;
+        match crate::storage::info() {
+            Some(d) => {
+                c.draw_text(b.x, y, &format!("Your files - {}", d.place), TEXT);
+                let bar = Rect::new(b.x, y + 24, b.w, 16);
+                c.fill_rect(bar, BUTTON);
+                let w = (bar.w as u64 * d.used as u64 / d.capacity.max(1) as u64) as i32;
+                c.fill_rect(Rect::new(bar.x, bar.y, w.clamp(2, bar.w), bar.h), ACCENT);
+                let text = format!("{} used of {}  ({}%)", size(d.used), size(d.capacity), d.used * 100 / d.capacity.max(1));
+                c.draw_text(b.x, y + 46, &text, DIM);
+                c.draw_text(b.x, y + 66, "A second copy is kept in case the power fails", DIM);
+            }
+            None if crate::storage::foreign_disk() => {
+                c.draw_text(b.x, y, "The disk belongs to another system and is left alone", TEXT);
+                c.draw_text(b.x, y + 20, "Files are in RAM only and are lost on restart", BAD);
+            }
+            None => {
+                c.draw_text(b.x, y, "No disk found", TEXT);
+                c.draw_text(b.x, y + 20, "Files are in RAM only and are lost on restart", BAD);
+            }
+        }
+        y += 108;
+        c.draw_text(b.x, y, "USB sticks and other FAT disks", TEXT);
+        let volumes = crate::fat::summary();
+        if volumes.is_empty() {
+            c.draw_text(b.x, y + 24, "None found (plug in before starting the computer)", DIM);
+        }
+        for (i, (name, detail)) in volumes.iter().take(5).enumerate() {
+            let row = y + 26 + i as i32 * 40;
+            c.draw_text(b.x, row, name, TEXT);
+            c.draw_text(b.x, row + 17, &crate::desktop::fit_text(detail, b.w), DIM);
+        }
+        if !volumes.is_empty() {
+            c.draw_text(b.x, b.bottom() - 16, "To allow writing: sudo mount -w NAME in Terminal", DIM);
+        }
+    }
+
+    fn draw_accounts(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
+        let at = |r: Rect| Rect::new(r.x + x, r.y + y, r.w, r.h);
+        let busy = self.waiting.is_some();
+        if let Some(form) = &self.form {
+            c.draw_text(b.x, b.y + 38, if form.add { "Add an account" } else { "Change your password" }, DIM);
+            for (i, (label, secret, text)) in form.fields.iter().enumerate() {
+                let r = at(self.field_rect(i));
+                c.draw_text(r.x, r.y - 18, label, DIM);
+                let shown = if *secret { "*".repeat(text.chars().count().min(34)) } else { text.clone() };
+                field(c, r, &shown, form.focus == i && !busy);
+            }
+            if form.add {
+                let r = at(self.admin_rect());
+                let square = Rect::new(r.x, r.y + 3, 16, 16);
+                c.fill_rect(square, if form.admin { ACCENT } else { WHITE });
+                c.stroke_rect(square, ACCENT);
+                if form.admin {
+                    c.draw_char(square.x + 4, square.y, b'x', WHITE, None);
+                }
+                c.draw_text(r.x + 24, r.y + 3, "Administrator (can use sudo)", TEXT);
+            }
+            button(c, at(self.form_button(0)), if busy { "Working..." } else { "Save" }, !busy);
+            button(c, at(self.form_button(1)), "Cancel", false);
+        } else {
+            for (i, (u, admin)) in self.users.iter().take(7).enumerate() {
+                let row = b.y + 48 + i as i32 * 36;
+                c.fill_circle(b.x + 14, row + 14, 13, Rgb(222, 99, 52));
+                c.draw_char(b.x + 10, row + 6, u.name.as_bytes().first().copied().unwrap_or(b'?').to_ascii_uppercase(), WHITE, None);
+                let you = self.user.as_ref().map_or(false, |me| me.uid == u.uid);
+                c.draw_text(b.x + 38, row, &format!("{}{}", u.name, if you { "  (you)" } else { "" }), TEXT);
+                c.draw_text(b.x + 38, row + 16, if *admin { "Administrator" } else { "Standard user" }, DIM);
+            }
+            button(c, at(self.account_button(0)), "Change password", false);
+            if self.is_admin {
+                button(c, at(self.account_button(1)), "Add an account", false);
+            }
+        }
+        if let Some((ok, text)) = &self.message {
+            c.draw_text(b.x, b.bottom() - 16, &crate::desktop::fit_text(text, b.w), if *ok { GOOD } else { BAD });
+        }
+    }
+
+    fn draw_about(&self, c: &mut Canvas, b: Rect) {
+        c.fill_circle(b.x + 28, b.y + 76, 26, Rgb(222, 99, 52));
+        c.draw_text_scaled(b.x + 20, b.y + 60, "R", WHITE, 2);
+        c.draw_text(b.x + 72, b.y + 58, "My Rust OS 0.1", TEXT);
+        c.draw_text(b.x + 72, b.y + 78, "A Unix-like hobby OS written in Rust", DIM);
+        let heap = crate::heap::stats();
+        let up = crate::pic::ticks() / crate::pic::TIMER_HZ;
+        let (sw, sh) = crate::framebuffer::screen_size();
+        let lines = [
+            ("Processor", format!("{} core{}, x86_64", tasks::cores(), if tasks::cores() == 1 { "" } else { "s" })),
+            ("Memory", format!("{} for the system and programs", size(heap.size))),
+            ("Screen", format!("{} x {}, 32-bit color", sw, sh)),
+            ("Network", String::from(crate::net::status().text())),
+            ("Files", String::from(if crate::fs::on_disk() { "saved on disk" } else { "in RAM only" })),
+            ("Up time", format!("{}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60)),
+        ];
+        for (i, (label, text)) in lines.iter().enumerate() {
+            let y = b.y + 128 + i as i32 * 26;
+            c.draw_text(b.x, y, label, DIM);
+            c.draw_text(b.x + 110, y, text, TEXT);
+        }
+    }
+}
+
+fn size(bytes: usize) -> String {
+    netsettings::size(bytes as u64)
+}
+
+fn button(c: &mut Canvas, r: Rect, label: &str, primary: bool) {
+    c.fill_rect(r, if primary { ACCENT } else { BUTTON });
+    c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + (r.h - 16) / 2, label, if primary { WHITE } else { TEXT });
+}
+
+fn field(c: &mut Canvas, r: Rect, text: &str, focused: bool) {
+    c.fill_rect(r, WHITE);
+    c.stroke_rect(r, if focused { ACCENT } else { LINE });
+    // ยาวเกินช่อง = แสดงแค่ท้าย ๆ
+    let mut shown = text;
+    while text_width(shown) > r.w - 18 {
+        let mut chars = shown.chars();
+        chars.next();
+        shown = chars.as_str();
+    }
+    c.draw_text(r.x + 8, r.y + (r.h - 16) / 2, shown, TEXT);
+    if focused {
+        c.fill_rect(Rect::new(r.x + 9 + text_width(shown), r.y + 5, 1, r.h - 10), TEXT);
+    }
+}
+
+fn radio(c: &mut Canvas, r: Rect, label: &str, on: bool) {
+    if on {
+        c.fill_rect(r, SELECT);
+    }
+    let (cx, cy) = (r.x + 16, r.y + r.h / 2);
+    c.fill_circle(cx, cy, 8, if on { ACCENT } else { DIM });
+    c.fill_circle(cx, cy, if on { 3 } else { 6 }, WHITE);
+    c.draw_text(r.x + 34, r.y + (r.h - 16) / 2, label, TEXT);
+}
+
+// ---------- งานเบื้องหลัง ----------
+
+// texts = [รหัสเดิม (ถ้ามี), รหัสใหม่, รหัสใหม่อีกครั้ง]
+fn change_password(me: &str, texts: &[String]) -> Result<String, String> {
+    let old = if texts.len() == 3 { texts[0].as_str() } else { "" };
+    if !users::verify(me, old) {
+        return Err(String::from("The current password is wrong"));
+    }
+    users::set_password(me, &texts[texts.len() - 1]).map_err(|e| format!("{}", e))?;
+    Ok(String::from("Your password is changed"))
+}
+
+fn add_account(me: &str, name: &str, password: &str, my_password: &str, admin: bool) -> Result<String, String> {
+    // ตรวจซ้ำที่นี่ (ไม่เชื่อแค่ว่าปุ่มถูกซ่อน): ต้องเป็นผู้ดูแล และเป็นเจ้าของรหัสจริง
+    let user = users::find(me).ok_or("no such user")?;
+    if !users::is_admin(&user) {
+        return Err(String::from("Only an administrator can add accounts"));
+    }
+    if !users::verify(me, my_password) {
+        return Err(String::from("Your own password is wrong"));
+    }
+    let _root = AsUser::root();
+    users::add_user(name, admin)?;
+    users::set_password(name, password).map_err(|e| format!("{}", e))?;
+    Ok(format!("{} can now log in", name))
+}

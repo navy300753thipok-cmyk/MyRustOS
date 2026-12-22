@@ -14,6 +14,7 @@ use crate::spin::SpinLock;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 // ดิสก์ลูกเดียวกันอาจถูกใช้สองที่พร้อมกัน (storage.rs เก็บไฟล์ของเรา + fat.rs อ่าน USB พาร์ทิชันอื่น)
 // จึงแชร์ด้วย Arc (นับคนถือ) และให้คำสั่งดิสก์ทุกคำสั่งในเครื่องทำทีละคำสั่งผ่านกุญแจนี้
@@ -21,6 +22,14 @@ static IO: SpinLock<()> = SpinLock::new(());
 
 // ดิสก์ทุกลูกที่เจอตอนบูต
 pub static DISKS: SpinLock<Vec<Arc<Disk>>> = SpinLock::new(Vec::new());
+
+// ไบต์ที่อ่าน/เขียนจริงทั้งหมดตั้งแต่เปิดเครื่อง (Task Manager เทียบทุกวินาทีได้ความเร็ว)
+static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub fn traffic() -> (u64, u64) {
+    (READ_BYTES.load(Ordering::Relaxed), WRITTEN_BYTES.load(Ordering::Relaxed))
+}
 
 pub enum Disk {
     Ata(AtaDisk),
@@ -48,6 +57,7 @@ impl Disk {
     // อ่านหลาย sector ต่อกัน (buffer ยาวเป็นจำนวนเท่าของ 512) ดิสก์แบบ DMA ทำทีเดียวได้เร็วกว่ามาก
     pub fn read_sectors(&self, lba: u32, buffer: &mut [u8]) -> Result<(), DiskError> {
         check_range(lba, buffer.len(), self.sectors())?;
+        READ_BYTES.fetch_add(buffer.len() as u64, Ordering::Relaxed);
         let _io = IO.lock(); // _io ปล่อยกุญแจเองตอนจบฟังก์ชัน
         match self {
             Disk::Ata(d) => {
@@ -64,6 +74,7 @@ impl Disk {
 
     pub fn write_sectors(&self, lba: u32, buffer: &[u8]) -> Result<(), DiskError> {
         check_range(lba, buffer.len(), self.sectors())?;
+        WRITTEN_BYTES.fetch_add(buffer.len() as u64, Ordering::Relaxed);
         let _io = IO.lock();
         match self {
             Disk::Ata(d) => {

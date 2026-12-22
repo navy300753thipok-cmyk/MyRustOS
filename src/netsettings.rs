@@ -1,4 +1,4 @@
-// netsettings.rs — แอป Network Settings: ดูสถานะเน็ต, ต่อ/ตัด, ขอ IP ใหม่, ทดสอบการเชื่อมต่อ, เลือก DNS, กราฟความเร็ว
+// netsettings.rs — หน้า Network ของแอป Settings (settings.rs): ดูสถานะเน็ต, ต่อ/ตัด, ขอ IP ใหม่, ทดสอบการเชื่อมต่อ, เลือก DNS, กราฟความเร็ว
 //
 // แนวคิด (ให้ลื่น): แอปนี้แค่ "อ่านค่า" จาก net.rs วินาทีละครั้งแล้ววาด ไม่ทำงานเน็ตเองบน desktop
 // ปุ่ม Test connection ส่งงานไปทำใน task เบื้องหลัง ("nettest") แล้วมารับผลด้วย tasks::collect
@@ -17,17 +17,17 @@ pub const PIXEL_HEIGHT: i32 = 420;
 const SAMPLES: usize = 60;
 const GRAPH: Rect = Rect::new(12, 230, 456, 64);
 
-const BACKGROUND: Rgb = Rgb(22, 22, 26);
-const PANEL: Rgb = Rgb(34, 34, 40);
-const GRID: Rgb = Rgb(48, 48, 56);
-const TEXT: Rgb = Rgb(220, 220, 225);
-const DIM: Rgb = Rgb(140, 140, 150);
-const HEADER: Rgb = Rgb(110, 160, 240);
-const GREEN: Rgb = Rgb(90, 200, 120);
-const ORANGE: Rgb = Rgb(240, 160, 60);
-const RED: Rgb = Rgb(235, 90, 80);
-const BUTTON: Rgb = Rgb(52, 52, 62);
-const BUTTON_ON: Rgb = Rgb(53, 132, 228);
+const BACKGROUND: Rgb = Rgb(250, 250, 252);
+const PANEL: Rgb = Rgb(255, 255, 255);
+const GRID: Rgb = Rgb(226, 230, 236);
+const TEXT: Rgb = Rgb(30, 30, 36);
+const DIM: Rgb = Rgb(120, 120, 130);
+const HEADER: Rgb = Rgb(0, 120, 212);
+const GREEN: Rgb = Rgb(30, 150, 70);
+const ORANGE: Rgb = Rgb(220, 130, 30);
+const RED: Rgb = Rgb(200, 50, 40);
+const BUTTON: Rgb = Rgb(222, 224, 230);
+const BUTTON_ON: Rgb = Rgb(150, 196, 240);
 
 // ปุ่มทั้งหมด (ตำแหน่งนับจากมุมแอป) ใช้ทั้งวาดและตรวจคลิก ต้องตรงกัน
 #[derive(Clone, Copy, PartialEq)]

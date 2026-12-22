@@ -18,7 +18,7 @@
    - เจ้าของ/กลุ่ม/สิทธิ์ rwx, `/etc/passwd`, `/home/ชื่อ`, หน้าล็อกอิน, รหัสผ่านเก็บแบบ hash
    - คำสั่ง chmod chown useradd passwd su sudo id
    - ดิสก์เดิมใช้ต่อได้: ไฟล์เก่าย้ายเข้า /home/ชื่อ ของบัญชีแรก
-4. ⬜ **Task Manager และ Settings แบบ Windows** (ผู้ใช้สั่ง 2026-12-22)
+4. ✅ **Task Manager และ Settings แบบ Windows** (เสร็จ 2026-12-22 บน QEMU)
    - Task Manager แทน Monitor: แท็บ Processes (CPU, หน่วยความจำ, เรียงตามหัวตาราง, End task), Performance (กราฟ CPU/หน่วยความจำ/ดิสก์/เน็ต), Details (เลขงาน สถานะ เวลา CPU เจ้าของ)
    - เปิดด้วย Ctrl+Shift+Esc หรือคลิกขวาที่แถบบน
    - Settings แทน Network Settings: Network, Personalization, Keyboard & Language, Storage, Accounts (หลังทำข้อ 3), About

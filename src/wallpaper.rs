@@ -43,6 +43,17 @@ pub fn save(index: usize) {
     let _ = FS.lock().write(&path, text.as_bytes(), false);
 }
 
+// ตัวอย่างย่อในหน้า Settings
+pub fn preview(c: &mut Canvas, index: usize, r: Rect) {
+    let w = &WALLPAPERS[index % WALLPAPERS.len()];
+    c.fill_gradient(r, w.top, w.bottom);
+    if w.stars {
+        for i in 0..24 {
+            c.put_pixel(r.x + (i * 53 + 11) % r.w, r.y + (i * 29 + 7) % (r.h * 2 / 3), Rgb(220, 220, 230));
+        }
+    }
+}
+
 pub fn draw(c: &mut Canvas, index: usize, width: i32, height: i32) {
     let w = &WALLPAPERS[index % WALLPAPERS.len()];
     c.fill_gradient(Rect::new(0, 0, width, height), w.top, w.bottom);

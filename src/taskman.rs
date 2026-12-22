@@ -1,0 +1,610 @@
+// taskman.rs — แอป Task Manager (แบบ Windows): ดูว่าอะไรใช้เครื่องอยู่ และสั่งปิดได้
+//
+// แนวคิด:
+// - ตัวเลขทั้งหมดมาจากเคอร์เนลส่วนอื่น วินาทีละครั้ง: scheduler นับเวลา CPU ของทุกงาน (tasks.rs),
+//   ตัวนับหน้าหน่วยความจำของโปรแกรม (process.rs), ไบต์ที่ผ่านดิสก์ (disk.rs) และการ์ดแลน (net.rs)
+// - แอปในตัว (Files, Editor ...) เป็นส่วนหนึ่งของงาน "desktop" ในเคอร์เนล แยก CPU/หน่วยความจำรายตัวไม่ได้
+//   จึงแสดงเป็น "-" และ End task = ปิดหน้าต่าง ส่วนโปรแกรมแยก (NetSurf, Lua) เป็นงานจริง ปิดได้จริง
+// - แอปนี้ปิดหน้าต่างอื่นเองไม่ได้ (อยู่ข้างใน desktop) จึงคืน Action ให้ desktop ทำแทน
+
+use crate::gfx::{text_width, Canvas, Rect, Rgb};
+use crate::keyboard::Key;
+use crate::netsettings::size;
+use crate::tasks::{self, State, TaskInfo};
+use crate::{disk, heap, net, storage, users};
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+pub const PIXEL_WIDTH: i32 = 680;
+pub const PIXEL_HEIGHT: i32 = 460;
+
+const SAMPLES: usize = 60; // กราฟย้อนหลัง 60 วินาที
+const TABS_H: i32 = 38;
+const HEAD_H: i32 = 26;
+const ROW_H: i32 = 22;
+const FOOT_H: i32 = 46;
+const CARD_W: i32 = 180;
+const CARD_H: i32 = 62;
+
+const PAGE: Rgb = Rgb(250, 250, 252);
+const BAR: Rgb = Rgb(236, 237, 241);
+const LINE: Rgb = Rgb(214, 216, 222);
+const TEXT: Rgb = Rgb(30, 30, 36);
+const DIM: Rgb = Rgb(120, 120, 130);
+const SELECT: Rgb = Rgb(206, 224, 250);
+const ACCENT: Rgb = Rgb(0, 120, 212);
+const WHITE: Rgb = Rgb(255, 255, 255);
+const BLUE: Rgb = Rgb(17, 125, 187);
+const PURPLE: Rgb = Rgb(139, 18, 174);
+const GREEN: Rgb = Rgb(77, 166, 12);
+const ORANGE: Rgb = Rgb(167, 79, 1);
+
+const TABS: [&str; 3] = ["Processes", "Performance", "Details"];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Processes,
+    Performance,
+    Details,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    Name,
+    State,
+    Cpu,
+    Memory,
+}
+
+// สิ่งที่เลือกอยู่ จำด้วยตัวตน ไม่ใช่ลำดับแถว (แถวสลับที่ทุกวินาทีเมื่อเรียงตาม CPU)
+#[derive(Clone, Copy, PartialEq)]
+enum Id {
+    Window(usize),
+    Task(u32),
+}
+
+// หน้าต่างที่เปิดอยู่ (desktop ส่งมาให้)
+pub struct WindowInfo {
+    pub slot: usize,
+    pub title: String,
+    pub icon: (Rgb, char),
+}
+
+pub enum Action {
+    Close(usize), // ปิดหน้าต่าง
+    Kill(u32),    // หยุดงาน
+}
+
+struct Row {
+    id: Option<Id>, // None = หัวกลุ่ม
+    icon: Option<(Rgb, char)>,
+    name: String,
+    state: String,
+    cpu: Option<u32>,
+    memory: Option<usize>,
+}
+
+#[derive(Default)]
+struct Sample {
+    cpu: u32,
+    memory: u32, // %
+    disk: (u64, u64), // ไบต์ต่อวินาที (อ่าน, เขียน)
+    net: (u64, u64),  // (รับ, ส่ง)
+}
+
+pub struct TaskManager {
+    tab: Tab,
+    graph: usize, // หน้า Performance ดูอะไรอยู่: 0 CPU, 1 Memory, 2 Disk, 3 Network
+    sort: Sort,
+    descending: bool,
+    selected: Option<Id>,
+    scroll: usize,
+    windows: Vec<WindowInfo>,
+    tasks: Vec<TaskInfo>,
+    cores: Vec<u32>,
+    history: VecDeque<Sample>,
+    last_bytes: Option<((u64, u64), (u64, u64))>,
+    switches: u64,
+    switch_rate: u64,
+    last_sample: Option<u64>,
+    width: i32,
+    height: i32,
+}
+
+impl TaskManager {
+    pub fn new() -> TaskManager {
+        let mut t = TaskManager {
+            tab: Tab::Processes,
+            graph: 0,
+            sort: Sort::Cpu,
+            descending: true,
+            selected: None,
+            scroll: 0,
+            windows: Vec::new(),
+            tasks: Vec::new(),
+            cores: Vec::new(),
+            history: VecDeque::with_capacity(SAMPLES),
+            last_bytes: None,
+            switches: tasks::switches(),
+            switch_rate: 0,
+            last_sample: None,
+            width: PIXEL_WIDTH,
+            height: PIXEL_HEIGHT,
+        };
+        t.read();
+        t
+    }
+
+    pub fn resize(&mut self, w: i32, h: i32) {
+        self.width = w;
+        self.height = h;
+        self.clamp_scroll();
+    }
+
+    // ครบวินาทีหรือยัง (desktop ถามก่อน จะได้ไม่ต้องรวบรวมรายชื่อหน้าต่างทุกเฟรม)
+    pub fn due(&self, now: u64) -> bool {
+        self.last_sample.map_or(true, |last| now - last >= crate::pic::TIMER_HZ)
+    }
+
+    pub fn update(&mut self, now: u64, windows: Vec<WindowInfo>) {
+        self.windows = windows;
+        self.last_sample = Some(now);
+        self.read();
+        let idle = self.tasks.iter().find(|t| t.name.as_str() == "idle").map_or(100, |t| t.cpu_percent);
+        let memory = heap::stats();
+        let bytes = (disk::traffic(), net::info().map_or((0, 0), |i| (i.rx_bytes, i.tx_bytes)));
+        let old = self.last_bytes.replace(bytes).unwrap_or(bytes); // ครั้งแรกยังไม่มีของเทียบ = 0
+        let less = |a: (u64, u64), b: (u64, u64)| (a.0.saturating_sub(b.0), a.1.saturating_sub(b.1));
+        if self.history.len() == SAMPLES {
+            self.history.pop_front();
+        }
+        self.history.push_back(Sample {
+            cpu: 100u32.saturating_sub(idle),
+            memory: (memory.used as u64 * 100 / memory.size.max(1) as u64) as u32,
+            disk: less(bytes.0, old.0),
+            net: less(bytes.1, old.1),
+        });
+        let switches = tasks::switches();
+        self.switch_rate = switches - self.switches;
+        self.switches = switches;
+        self.clamp_scroll();
+    }
+
+    fn read(&mut self) {
+        self.tasks = tasks::list();
+        self.cores = tasks::core_load();
+        // desktop = ทุกอย่างในเคอร์เนลที่ไม่ใช่ของงานอื่น
+        let others: usize = self.tasks.iter().filter(|t| t.name.as_str() != "desktop").map(|t| t.memory).sum();
+        let used = heap::stats().used;
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.name.as_str() == "desktop") {
+            t.memory = used.saturating_sub(others);
+        }
+    }
+
+    // ---------- แถวของตาราง ----------
+
+    fn rows(&self) -> Vec<Row> {
+        let task_row = |t: &TaskInfo| Row {
+            id: Some(Id::Task(t.id)),
+            icon: None,
+            name: String::from(t.name.as_str()),
+            // งานที่รายงานความคืบหน้าเอง (เช่น primes) บอก % แทน
+            state: if t.progress > 0 && !matches!(t.state, State::Done(_)) { format!("{}% done", t.progress) } else { String::from(t.state.name()) },
+            cpu: Some(t.cpu_percent),
+            memory: Some(t.memory),
+        };
+        if self.tab == Tab::Details {
+            let mut rows: Vec<Row> = self.tasks.iter().map(task_row).collect();
+            self.sort_rows(&mut rows);
+            return rows;
+        }
+        let mut apps: Vec<Row> = self
+            .windows
+            .iter()
+            .map(|w| Row { id: Some(Id::Window(w.slot)), icon: Some(w.icon), name: w.title.clone(), state: String::from("open"), cpu: None, memory: None })
+            .collect();
+        let alive = |t: &&TaskInfo| !matches!(t.state, State::Done(_));
+        apps.extend(self.tasks.iter().filter(|t| t.user).filter(alive).map(|t| Row { icon: Some((Rgb(110, 90, 200), 'C')), ..task_row(t) }));
+        let mut background: Vec<Row> = self.tasks.iter().filter(|t| !t.user && t.name.as_str() != "idle").filter(alive).map(task_row).collect();
+        self.sort_rows(&mut apps);
+        self.sort_rows(&mut background);
+        let title = |name: &str, n: usize| Row { id: None, icon: None, name: format!("{} ({})", name, n), state: String::new(), cpu: None, memory: None };
+        let mut rows = alloc::vec![title("Apps", apps.len())];
+        rows.append(&mut apps);
+        rows.push(title("Background tasks", background.len()));
+        rows.append(&mut background);
+        rows
+    }
+
+    fn sort_rows(&self, rows: &mut [Row]) {
+        rows.sort_by(|a, b| {
+            let order = match self.sort {
+                Sort::Name => a.name.cmp(&b.name),
+                Sort::State => a.state.cmp(&b.state),
+                Sort::Cpu => a.cpu.cmp(&b.cpu), // Option: None น้อยกว่าทุก Some
+                Sort::Memory => a.memory.cmp(&b.memory),
+            };
+            let order = if self.descending { order.reverse() } else { order };
+            order.then_with(|| a.name.cmp(&b.name)) // เท่ากัน = เรียงชื่อ แถวจะได้ไม่กระโดด
+        });
+    }
+
+    // คอลัมน์: (หัวข้อ, เรียงตามอะไร, ขอบซ้าย) ช่องสุดท้ายจบที่ขอบขวา
+    fn columns(&self) -> Vec<(&'static str, Option<Sort>, i32)> {
+        let w = self.width;
+        if self.tab == Tab::Details {
+            alloc::vec![
+                ("PID", None, 12), ("Name", Some(Sort::Name), 62), ("User", None, 190), ("State", Some(Sort::State), 270),
+                ("Thr", None, 356), ("CPU", Some(Sort::Cpu), 400), ("CPU time", None, 460), ("Memory", Some(Sort::Memory), 556),
+            ]
+        } else {
+            alloc::vec![("Name", Some(Sort::Name), 12), ("Status", Some(Sort::State), w - 330), ("CPU", Some(Sort::Cpu), w - 210), ("Memory", Some(Sort::Memory), w - 120)]
+        }
+    }
+
+    fn table(&self) -> Rect {
+        Rect::new(0, TABS_H + HEAD_H, self.width, self.height - TABS_H - HEAD_H - FOOT_H)
+    }
+
+    fn visible_rows(&self) -> usize {
+        (self.table().h / ROW_H).max(1) as usize
+    }
+
+    fn clamp_scroll(&mut self) {
+        let max = self.rows().len().saturating_sub(self.visible_rows());
+        self.scroll = self.scroll.min(max);
+    }
+
+    fn tab_rect(&self, i: usize) -> Rect {
+        Rect::new(8 + i as i32 * 112, 4, 108, TABS_H - 4)
+    }
+
+    fn card_rect(&self, i: usize) -> Rect {
+        Rect::new(8, TABS_H + 10 + i as i32 * (CARD_H + 6), CARD_W, CARD_H)
+    }
+
+    fn end_button(&self) -> Rect {
+        Rect::new(self.width - 116, self.height - FOOT_H + 9, 104, 28)
+    }
+
+    // ปิดสิ่งที่เลือกได้ไหม (งานของระบบ และงานของคนอื่นปิดไม่ได้)
+    fn can_end(&self) -> bool {
+        match self.selected {
+            Some(Id::Window(_)) => true,
+            Some(Id::Task(id)) => {
+                let me = tasks::cred();
+                self.tasks.iter().any(|t| t.id == id && t.killable && !matches!(t.state, State::Done(_)) && (t.uid == me.uid || me.is_root()))
+            }
+            None => false,
+        }
+    }
+
+    fn end_selected(&mut self) -> Option<Action> {
+        if !self.can_end() {
+            return None;
+        }
+        self.last_sample = None; // อ่านใหม่ทันที แถวจะได้หายไปเลย
+        match self.selected.take()? {
+            Id::Window(slot) => Some(Action::Close(slot)),
+            Id::Task(id) => Some(Action::Kill(id)),
+        }
+    }
+
+    // ---------- เมาส์และแป้นพิมพ์ ----------
+
+    pub fn click(&mut self, x: i32, y: i32) -> Option<Action> {
+        if let Some(i) = (0..TABS.len()).find(|&i| self.tab_rect(i).contains(x, y)) {
+            self.show([Tab::Processes, Tab::Performance, Tab::Details][i]);
+            return None;
+        }
+        if self.tab == Tab::Performance {
+            if let Some(i) = (0..4).find(|&i| self.card_rect(i).contains(x, y)) {
+                self.graph = i;
+            }
+            return None;
+        }
+        if self.end_button().contains(x, y) {
+            return self.end_selected();
+        }
+        if y >= TABS_H && y < TABS_H + HEAD_H {
+            // หัวตาราง: คลิกซ้ำ = กลับทิศ
+            if let Some(&(_, Some(sort), _)) = self.columns().iter().rev().find(|c| x >= c.2 - 8) {
+                if self.sort == sort {
+                    self.descending = !self.descending;
+                } else {
+                    self.sort = sort;
+                    self.descending = matches!(sort, Sort::Cpu | Sort::Memory);
+                }
+            }
+            return None;
+        }
+        let table = self.table();
+        if table.contains(x, y) {
+            let i = self.scroll + ((y - table.y) / ROW_H) as usize;
+            self.selected = self.rows().get(i).and_then(|r| r.id);
+        }
+        None
+    }
+
+    fn show(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.scroll = 0;
+    }
+
+    pub fn wheel(&mut self, lines: i32) {
+        self.scroll = (self.scroll as i32 + lines).max(0) as usize;
+        self.clamp_scroll();
+    }
+
+    pub fn key(&mut self, key: Key) -> Option<Action> {
+        match key {
+            Key::Char('\t') | Key::Right => self.show(match self.tab {
+                Tab::Processes => Tab::Performance,
+                Tab::Performance => Tab::Details,
+                Tab::Details => Tab::Processes,
+            }),
+            Key::Left => self.show(match self.tab {
+                Tab::Processes => Tab::Details,
+                Tab::Performance => Tab::Processes,
+                Tab::Details => Tab::Performance,
+            }),
+            Key::Up | Key::Down if self.tab == Tab::Performance => self.graph = (self.graph + if key == Key::Up { 3 } else { 1 }) % 4,
+            Key::Up | Key::Down => {
+                // เลื่อนไปแถวที่เลือกได้ถัดไป (ข้ามหัวกลุ่ม)
+                let rows = self.rows();
+                let at = rows.iter().position(|r| r.id.is_some() && r.id == self.selected);
+                let next = match (key == Key::Down, at) {
+                    (true, None) => rows.iter().position(|r| r.id.is_some()),
+                    (true, Some(i)) => (i + 1..rows.len()).find(|&j| rows[j].id.is_some()),
+                    (false, Some(i)) => (0..i).rev().find(|&j| rows[j].id.is_some()),
+                    (false, None) => None,
+                };
+                if let Some(i) = next {
+                    self.selected = rows[i].id;
+                    let visible = self.visible_rows();
+                    self.scroll = self.scroll.min(i).max((i + 1).saturating_sub(visible));
+                }
+            }
+            Key::Delete if self.tab != Tab::Performance => return self.end_selected(),
+            _ => {}
+        }
+        None
+    }
+
+    // ---------- วาด ----------
+
+    pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
+        c.fill_rect(Rect::new(x, y, self.width, self.height), PAGE);
+        c.fill_rect(Rect::new(x, y, self.width, TABS_H), BAR);
+        for (i, name) in TABS.iter().enumerate() {
+            let r = self.tab_rect(i);
+            let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
+            let on = i == self.tab as usize;
+            if on {
+                c.fill_rect(r, PAGE);
+                c.fill_rect(Rect::new(r.x, r.y, r.w, 2), ACCENT);
+            }
+            c.draw_text(r.x + (r.w - text_width(name)) / 2, r.y + 10, name, if on { TEXT } else { DIM });
+        }
+        if self.tab == Tab::Performance {
+            self.draw_performance(c, x, y);
+        } else {
+            self.draw_table(c, x, y);
+        }
+    }
+
+    fn draw_table(&self, c: &mut Canvas, x: i32, y: i32) {
+        let columns = self.columns();
+        let head = y + TABS_H;
+        let last = self.history.back();
+        for &(name, sort, cx) in &columns {
+            // เหนือชื่อคอลัมน์บอกยอดรวม แบบ Windows (เฉพาะหน้า Processes)
+            let mut label = String::from(name);
+            if let (Tab::Processes, Some(s)) = (self.tab, last) {
+                match sort {
+                    Some(Sort::Cpu) => label = format!("CPU {}%", s.cpu),
+                    Some(Sort::Memory) => label = format!("Memory {}%", s.memory),
+                    _ => {}
+                }
+            }
+            if sort == Some(self.sort) {
+                label.push_str(if self.descending { " v" } else { " ^" });
+            }
+            c.draw_text(x + cx, head + 5, &label, if sort == Some(self.sort) { ACCENT } else { DIM });
+        }
+        c.fill_rect(Rect::new(x, head + HEAD_H - 1, self.width, 1), LINE);
+
+        let table = self.table();
+        let rows = self.rows();
+        for (n, row) in rows.iter().skip(self.scroll).take(self.visible_rows()).enumerate() {
+            let ry = y + table.y + n as i32 * ROW_H;
+            let Some(id) = row.id else {
+                c.draw_text(x + 12, ry + 4, &row.name, ACCENT); // หัวกลุ่ม
+                continue;
+            };
+            if self.selected == Some(id) {
+                c.fill_rect(Rect::new(x, ry, self.width, ROW_H), SELECT);
+            }
+            let cpu = row.cpu.map_or(String::from("-"), |p| format!("{}%", p));
+            let memory = row.memory.map_or(String::from("-"), |m| size(m as u64));
+            // ช่อง CPU/หน่วยความจำเข้มขึ้นตามการใช้งาน (heat map แบบ Windows)
+            let heat = |c: &mut Canvas, cx: i32, w: i32, percent: u32| {
+                if percent > 0 && self.selected != Some(id) {
+                    c.blend_rect(Rect::new(x + cx - 6, ry, w, ROW_H), Rgb(255, 190, 60), 20 + percent.min(100) * 130 / 100);
+                }
+            };
+            if self.tab == Tab::Processes {
+                heat(c, columns[2].2, 86, row.cpu.unwrap_or(0));
+                heat(c, columns[3].2, 126, (row.memory.unwrap_or(0) as u64 * 100 / heap::stats().size.max(1) as u64) as u32);
+                if let Some((color, letter)) = row.icon {
+                    c.fill_rect(Rect::new(x + 20, ry + 3, 16, 16), color);
+                    c.draw_char(x + 24, ry + 3, letter as u8, WHITE, None);
+                }
+                let room = columns[1].2 - 60;
+                c.draw_text(x + 44, ry + 3, &crate::desktop::fit_text(&row.name, room), TEXT);
+                c.draw_text(x + columns[1].2, ry + 3, &row.state, DIM);
+                c.draw_text(x + columns[2].2, ry + 3, &cpu, TEXT);
+                c.draw_text(x + columns[3].2, ry + 3, &memory, TEXT);
+            } else if let Some(t) = self.tasks.iter().find(|t| id == Id::Task(t.id)) {
+                let seconds = t.cpu_seconds;
+                let time = format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+                let cells = [format!("{}", t.id), row.name.clone(), users::name_of(t.uid), row.state.clone(), format!("{}", t.threads), cpu, time, memory];
+                for (cell, col) in cells.iter().zip(&columns) {
+                    c.draw_text(x + col.2, ry + 3, cell, TEXT);
+                }
+            }
+        }
+        let total = rows.len();
+        if total > self.visible_rows() {
+            let h = (table.h * self.visible_rows() as i32 / total as i32).max(16);
+            let top = (table.h - h) * self.scroll as i32 / (total - self.visible_rows()).max(1) as i32;
+            c.fill_rect(Rect::new(x + self.width - 5, y + table.y + top, 3, h), Rgb(180, 182, 190));
+        }
+
+        // แถบล่าง
+        let foot = y + self.height - FOOT_H;
+        c.fill_rect(Rect::new(x, foot, self.width, 1), LINE);
+        let threads: u32 = self.tasks.iter().filter(|t| t.name.as_str() != "idle").map(|t| t.threads).sum();
+        c.draw_text(x + 12, foot + 15, &format!("{} tasks, {} threads", self.tasks.len(), threads), DIM);
+        let b = self.end_button();
+        let b = Rect::new(b.x + x, b.y + y, b.w, b.h);
+        let on = self.can_end();
+        c.fill_rect(b, if on { ACCENT } else { BAR });
+        c.draw_text(b.x + (b.w - text_width("End task")) / 2, b.y + 6, "End task", if on { WHITE } else { Rgb(170, 170, 178) });
+    }
+
+    // กราฟเส้นทึบ: values = 0..=1000 (พันส่วนของความสูง)
+    fn plot(&self, c: &mut Canvas, g: Rect, color: Rgb, values: impl Iterator<Item = u32>, detail: bool) {
+        c.fill_rect(g, WHITE);
+        if detail {
+            for i in 1..10 {
+                c.fill_rect(Rect::new(g.x + g.w * i / 10, g.y, 1, g.h), Rgb(232, 238, 244));
+            }
+            for i in 1..4 {
+                c.fill_rect(Rect::new(g.x, g.y + g.h * i / 4, g.w, 1), Rgb(232, 238, 244));
+            }
+        }
+        let n = self.history.len() as i32;
+        let slots = SAMPLES as i32;
+        for (i, v) in values.enumerate() {
+            let i = i as i32;
+            let (left, right) = (g.w * (slots - n + i) / slots, g.w * (slots - n + i + 1) / slots);
+            let h = ((g.h - 2) as i64 * v.min(1000) as i64 / 1000) as i32;
+            c.blend_rect(Rect::new(g.x + left, g.bottom() - 1 - h, right - left, h), color, 60);
+            c.fill_rect(Rect::new(g.x + left, g.bottom() - 2 - h, right - left, 2), color);
+        }
+        c.stroke_rect(g, color);
+    }
+
+    fn draw_performance(&self, c: &mut Canvas, x: i32, y: i32) {
+        let zero = Sample::default();
+        let last = self.history.back().unwrap_or(&zero);
+        let peak = |f: fn(&Sample) -> u64| self.history.iter().map(f).max().unwrap_or(0).max(10 * 1024);
+        let disk_peak = peak(|s| s.disk.0 + s.disk.1);
+        let net_peak = peak(|s| s.net.0 + s.net.1);
+        let value = |s: &Sample, which: usize| -> u32 {
+            match which {
+                0 => s.cpu * 10,
+                1 => s.memory * 10,
+                2 => ((s.disk.0 + s.disk.1) * 1000 / disk_peak) as u32,
+                _ => ((s.net.0 + s.net.1) * 1000 / net_peak) as u32,
+            }
+        };
+        let memory = heap::stats();
+        let cards = [
+            ("CPU", BLUE, format!("{}%", last.cpu)),
+            ("Memory", PURPLE, format!("{} ({}%)", size(memory.used as u64), last.memory)),
+            ("Disk", GREEN, format!("{}/s", size(last.disk.0 + last.disk.1))),
+            ("Network", ORANGE, format!("{}/s", size(last.net.0 + last.net.1))),
+        ];
+        for (i, (name, color, now)) in cards.iter().enumerate() {
+            let r = self.card_rect(i);
+            let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
+            if i == self.graph {
+                c.fill_rect(r, SELECT);
+            }
+            self.plot(c, Rect::new(r.x + 6, r.y + 10, 58, 42), *color, self.history.iter().map(|s| value(s, i)), false);
+            c.draw_text(r.x + 72, r.y + 12, name, TEXT);
+            c.draw_text(r.x + 72, r.y + 32, now, DIM);
+        }
+
+        let left = x + CARD_W + 28;
+        let w = self.width - CARD_W - 28 - 16;
+        let (name, color, _) = &cards[self.graph];
+        c.draw_text_scaled(left, y + TABS_H + 10, name, TEXT, 2);
+        let top = match self.graph {
+            0 | 1 => String::from("100%"),
+            2 => format!("{}/s", size(disk_peak)),
+            _ => format!("{}/s", size(net_peak)),
+        };
+        c.draw_text(left + w - text_width(&top), y + TABS_H + 26, &top, DIM);
+        let cores_h = if self.graph == 0 && self.cores.len() > 1 { 44 } else { 0 };
+        let g = Rect::new(left, y + TABS_H + 46, w, (self.height - TABS_H - 46 - 132 - cores_h).max(60));
+        self.plot(c, g, *color, self.history.iter().map(|s| value(s, self.graph)), true);
+        c.draw_text(g.x, g.bottom() + 4, "60 seconds", DIM);
+        c.draw_text(g.right() - 8, g.bottom() + 4, "0", DIM);
+        let mut fy = g.bottom() + 26;
+        if cores_h > 0 {
+            // แท่งของแต่ละคอร์
+            let n = self.cores.len() as i32;
+            for (i, &load) in self.cores.iter().enumerate() {
+                let r = Rect::new(left + w * i as i32 / n, fy, w / n - 8, 12);
+                c.fill_rect(r, BAR);
+                c.fill_rect(Rect::new(r.x, r.y, r.w * load.min(100) as i32 / 100, r.h), BLUE);
+                if n <= 8 {
+                    c.draw_text(r.x, r.y + 15, &format!("Core {} {}%", i, load), DIM);
+                }
+            }
+            fy += cores_h;
+        }
+        let up = crate::pic::ticks() / crate::pic::TIMER_HZ;
+        let facts: Vec<(&str, String)> = match self.graph {
+            0 => alloc::vec![
+                ("Utilization", format!("{}%", last.cpu)),
+                ("Cores", format!("{}", self.cores.len())),
+                ("Tasks", format!("{}", self.tasks.len())),
+                ("Threads", format!("{}", self.tasks.iter().filter(|t| t.name.as_str() != "idle").map(|t| t.threads).sum::<u32>())),
+                ("Switches", format!("{}/s", self.switch_rate)),
+                ("Up time", format!("{}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60)),
+            ],
+            1 => alloc::vec![
+                ("In use", size(memory.used as u64)),
+                ("Available", size((memory.size - memory.used) as u64)),
+                ("Total", size(memory.size as u64)),
+                ("Most used", size(memory.peak as u64)),
+                ("Blocks", format!("{}", memory.allocations)),
+                ("Largest free", size(memory.largest_free as u64)),
+            ],
+            2 => {
+                let mut f = alloc::vec![("Read", format!("{}/s", size(last.disk.0))), ("Write", format!("{}/s", size(last.disk.1)))];
+                match storage::info() {
+                    Some(d) => {
+                        f.push(("Files use", size(d.used as u64)));
+                        f.push(("Room", size(d.capacity as u64)));
+                        f.push(("Saved", format!("{} times", d.generation)));
+                        f.push(("Where", d.place));
+                    }
+                    None => f.push(("Files", String::from("in RAM only"))),
+                }
+                f
+            }
+            _ => {
+                let mut f = alloc::vec![("Receive", format!("{}/s", size(last.net.0))), ("Send", format!("{}/s", size(last.net.1))), ("Status", String::from(net::status().text()))];
+                if let Some(i) = net::info() {
+                    f.push(("IP address", format!("{}", i.ip)));
+                    f.push(("Connections", format!("{}", i.sockets)));
+                    f.push(("Card", String::from(i.card)));
+                }
+                f
+            }
+        };
+        for (i, (label, text)) in facts.iter().enumerate() {
+            let (col, row) = (i as i32 % 3, i as i32 / 3);
+            let fx = left + col * (w / 3);
+            c.draw_text(fx, fy + row * 40, label, DIM);
+            c.draw_text(fx, fy + row * 40 + 17, &crate::desktop::fit_text(text, w / 3 - 8), TEXT);
+        }
+    }
+}

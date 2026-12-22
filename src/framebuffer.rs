@@ -108,3 +108,8 @@ impl Screen {
 pub fn panic_screen() -> Option<Screen> {
     PANIC_SCREEN.try_lock().and_then(|guard| *guard)
 }
+
+// ขนาดจอ (หน้า About ของ Settings) ไม่รู้ = (0, 0)
+pub fn screen_size() -> (usize, usize) {
+    PANIC_SCREEN.lock().as_ref().map_or((0, 0), |s| (s.width(), s.height()))
+}

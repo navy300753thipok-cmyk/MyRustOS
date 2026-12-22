@@ -974,6 +974,8 @@ pub struct TaskInfo {
     pub killable: bool,
     pub age_seconds: u64,
     pub uid: u32,
+    pub user: bool,    // โปรแกรม ring 3
+    pub memory: usize, // ไบต์: หน่วยความจำของโปรแกรม + stack เคอร์เนลของทุก thread
     pub threads: u32, // จำนวน thread (งานของเคอร์เนล = 1)
 }
 
@@ -997,6 +999,8 @@ pub fn list() -> Vec<TaskInfo> {
                 killable: slot.killable,
                 age_seconds: (now - slot.started) / crate::pic::TIMER_HZ,
                 uid: slot.cred.uid,
+                user: slot.process != 0,
+                memory: slot.space.as_ref().map_or(0, |s| s.pages.load(Ordering::Relaxed) * 4096) + if slot.stack.is_null() { 0 } else { STACK_SIZE },
                 threads: 1,
             };
             if slot.process != 0 {
@@ -1005,6 +1009,7 @@ pub fn list() -> Vec<TaskInfo> {
                     info.cpu_seconds += t.cpu_ticks;
                     if !matches!(t.state, State::Done(_)) {
                         info.threads += 1;
+                        info.memory += STACK_SIZE;
                     }
                     // มี thread ไหนทำงานอยู่ = โปรแกรมทำงานอยู่ (thread แรกมักหลับรอตัวอื่น)
                     if t.state == State::Ready && !matches!(info.state, State::Done(_)) {

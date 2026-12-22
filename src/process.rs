@@ -54,6 +54,7 @@ pub struct AddressSpace {
 pub struct Space {
     pub cr3: u64,
     pub memory: SpinLock<AddressSpace>, // ขอหน้าเพิ่มทีละ thread
+    pub pages: core::sync::atomic::AtomicUsize, // จำนวนหน้าที่ใช้ (4 KiB) อ่านได้โดยไม่ต้องถือกุญแจ
 }
 
 impl AddressSpace {
@@ -322,7 +323,8 @@ pub fn run(elf: Vec<u8>, cwd: String, args: String) -> String {
     files.resize_with(3, || None); // fd 0 1 2 ไม่ใช่ไฟล์
     PROCS.lock().push(Proc { pid, cwd, args, heap_start, brk: heap_start, files });
     let cr3 = space.cr3();
-    tasks::become_user(Arc::new(Space { cr3, memory: SpinLock::new(space) })); // จำ address space ไว้ที่งานนี้ (scheduler สลับ CR3 ให้ทุกครั้งที่สลับงาน)
+    let pages = space.frames.len().into();
+    tasks::become_user(Arc::new(Space { cr3, memory: SpinLock::new(space), pages })); // จำ address space ไว้ที่งานนี้ (scheduler สลับ CR3 ให้ทุกครั้งที่สลับงาน)
     // ABI ของ x86-64: ตอนเข้าฟังก์ชัน rsp ต้อง = 8 (mod 16) (เหมือนเพิ่งถูก call) ไม่งั้นคำสั่ง SSE แบบ movaps โดน fault
     let stack_top = USER_BASE + USER_SIZE - 16 - 8;
     unsafe {
@@ -955,6 +957,7 @@ fn brk(pid: u32, address: u64) -> i64 {
             }
             page += 4096;
         }
+        space.pages.store(memory.frames.len(), core::sync::atomic::Ordering::Relaxed);
         drop(memory);
         if !ok {
             return old as i64;
