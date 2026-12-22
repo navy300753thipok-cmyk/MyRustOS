@@ -324,6 +324,18 @@ __attribute__((used)) static void start(u64 *sp) {
     S3(1, fd, "x", 1), S1(87, "tmp1"), S3(1, fd, "y", 1);
     check("a deleted open file still works and leaves nothing", S4(17, fd, buffer, 9, 0) == 2 && S1(3, fd) == 0 && S2(21, "tmp1", 0) == -2, 0);
     S1(87, "lt3.txt");
+    /* one file, opened twice: both see the same bytes at once, as with the page cache of Linux */
+    fd = S3(2, "lt5", 0x42, 0644);
+    long fd2 = S3(2, "lt5", 2, 0), fd3 = S3(2, "lt5", 0x401, 0);
+    S3(1, fd, "abcdef", 6);
+    check("a second open sees a write at once", S3(0, fd2, buffer, 100) == 6 && buffer[5] == 'f' && S2(5, fd2, &st) == 0 && st.size == 6, st.size);
+    S3(1, fd3, "gh", 2), S3(1, fd, "ij", 2), S3(1, fd3, "kl", 2);
+    check("O_APPEND always writes at the end", S4(17, fd2, buffer, 100, 0) == 10 && buffer[6] == 'i' && buffer[8] == 'k', st.size);
+    check("shrink and grow gives zeros", S2(77, fd, 3) == 0 && S2(77, fd, 200000) == 0 && S4(17, fd2, buffer, 100, 0) == 100 && buffer[2] == 'c' && buffer[3] == 0 && buffer[99] == 0 && S4(17, fd2, buffer, 100, 199990) == 10, 0);
+    S0(162);
+    check("the same after saving it", S4(17, fd2, buffer, 100, 0) == 100 && buffer[2] == 'c' && buffer[3] == 0, 0);
+    check("a hole of 3 GB costs nothing", S4(18, fd, "end", 3, 3L << 30) == 3 && S2(5, fd, &st) == 0 && st.size == (3L << 30) + 3 && S4(17, fd2, buffer, 100, 3L << 30) == 3 && buffer[2] == 'd' && S4(17, fd2, buffer, 9, 1L << 30) == 9 && buffer[8] == 0, st.size);
+    S1(3, fd), S1(3, fd2), S1(3, fd3), S1(87, "lt5");
     if (S0(102) != 0) check("other people's secrets stay closed", S3(2, "/etc/shadow", 0, 0) == -13, S3(2, "/etc/shadow", 0, 0));
 
     /* pipes, devices, time */

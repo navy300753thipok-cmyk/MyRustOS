@@ -14,7 +14,7 @@
 
 use crate::disk::{self, Disk, DiskError, SECTOR_SIZE};
 use crate::ext4::{self, Attr, Device, Error, Extent, Volume};
-use crate::fs::{Changes, Work, SMALL};
+use crate::fs::{Changes, Work, CHUNK};
 use crate::spin::SpinLock;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -23,8 +23,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-const CHUNK: usize = 1024 * 1024; // อ่าน/เขียนดิสก์ครั้งละไม่เกิน 1 MB: ระหว่างก้อนงานอื่นแทรกอ่านดิสก์ได้
-const STEP: usize = 64 * 1024; // ไฟล์ใหญ่: หาส่วนที่เปลี่ยนทีละเท่านี้
+const MOST: usize = 1024 * 1024; // อ่าน/เขียนดิสก์ครั้งละไม่เกิน 1 MB: ระหว่างก้อนงานอื่นแทรกอ่านดิสก์ได้
 
 // ช่วงของดิสก์ที่เป็นของเรา sector นับจากต้นช่วง ล้นออกไปพาร์ทิชันอื่นไม่ได้
 #[derive(Clone)]
@@ -52,8 +51,8 @@ fn failed(e: DiskError) -> Error {
 impl Device for Part {
     fn read(&self, sector: u64, data: &mut [u8]) -> Result<(), Error> {
         let at = self.place(sector, data.len())?;
-        for (i, part) in data.chunks_mut(CHUNK).enumerate() {
-            self.disk.read_sectors(at + (i * CHUNK / SECTOR_SIZE) as u32, part).map_err(failed)?;
+        for (i, part) in data.chunks_mut(MOST).enumerate() {
+            self.disk.read_sectors(at + (i * MOST / SECTOR_SIZE) as u32, part).map_err(failed)?;
         }
         Ok(())
     }
@@ -65,8 +64,8 @@ impl Device for Part {
             serial_println!("disk: stopped a write into the old files (sector {})", sector);
             return Err(Error::Io);
         }
-        for (i, part) in data.chunks(CHUNK).enumerate() {
-            self.disk.write_sectors(at + (i * CHUNK / SECTOR_SIZE) as u32, part).map_err(failed)?;
+        for (i, part) in data.chunks(MOST).enumerate() {
+            self.disk.write_sectors(at + (i * MOST / SECTOR_SIZE) as u32, part).map_err(failed)?;
         }
         Ok(())
     }
@@ -211,18 +210,33 @@ fn apply(v: &mut Volume<Part>, changes: &mut Changes) -> Result<(u64, Vec<Option
     for c in &changes.nodes {
         let mut place = None;
         match &c.work {
-            Work::File { data, base, extents } => {
-                let blocks = data.len().div_ceil(bs) as u32;
-                // แตกเป็นหลายท่อนเกินไป: เขียนใหม่ทั้งไฟล์ให้ติดกัน จะได้อ่านเร็ว
-                let scattered = extents.len() as u32 > 8 + blocks / 512;
-                let changed = match base {
-                    Some(base) if !scattered && data.len() > SMALL => different(base, data, bs),
-                    _ if blocks == 0 => Vec::new(),
-                    _ => alloc::vec![0..blocks],
-                };
-                let (new, writes) = v.replace(extents, &changed, blocks)?;
+            Work::File { chunks, extents, valid } => {
+                let blocks = (c.attr.size as usize).div_ceil(bs) as u32;
+                let per = (CHUNK / bs) as u32;
+                // ชิ้นที่ติดกันรวมเป็นช่วงเดียว จะได้ที่ว่างติดกันบนดิสก์
+                let mut changed: Vec<Range<u32>> = Vec::new();
+                for (i, _) in chunks {
+                    let r = i * per..((i + 1) * per).min(blocks);
+                    match changed.last_mut() {
+                        Some(last) if last.end == r.start => last.end = r.end,
+                        _ if r.is_empty() => {}
+                        _ => changed.push(r),
+                    }
+                }
+                let (new, writes) = v.replace(extents, &changed, valid.div_ceil(bs) as u32)?;
+                let mut next = chunks.iter().peekable();
                 for (logical, start, len) in writes {
-                    batch.put(&v.dev, bs, data, logical, start, len)?;
+                    // ช่วงบนดิสก์กับขอบของชิ้นไม่จำเป็นต้องตรงกัน
+                    let mut at = logical;
+                    while at < logical + len {
+                        while next.peek().is_some_and(|(i, _)| (i + 1) * per <= at) {
+                            next.next();
+                        }
+                        let (i, data) = next.peek().ok_or(Error::Damaged("a chunk is missing"))?;
+                        let n = ((i + 1) * per).min(logical + len) - at;
+                        batch.put(&v.dev, bs, data, at - i * per, start + (at - logical) as u64, n)?;
+                        at += n;
+                    }
                     written += len as u64 * bs as u64;
                 }
                 v.set_extents(c.ino, &c.attr, &new)?;
@@ -293,21 +307,19 @@ struct Batch {
 }
 
 impl Batch {
-    fn put(&mut self, dev: &Part, bs: usize, file: &[u8], logical: u32, start: u64, len: u32) -> Result<(), Error> {
+    // block ที่ logical ของชิ้นนี้ไป len block ลงดิสก์ที่ start (เลยท้ายเนื้อ = ศูนย์)
+    fn put(&mut self, dev: &Part, bs: usize, chunk: &[u8], logical: u32, start: u64, len: u32) -> Result<(), Error> {
         let bytes = len as usize * bs;
-        if bytes > CHUNK / 2 {
-            return Volume::write_run(dev, bs, file, logical, start, len); // ใหญ่อยู่แล้ว: เขียนตรง ไม่ต้องก๊อป
-        }
-        if start != self.start + (self.data.len() / bs) as u64 || self.data.len() + bytes > CHUNK {
+        if start != self.start + (self.data.len() / bs) as u64 || self.data.len() + bytes > MOST {
             self.flush(dev, bs)?;
         }
         if self.data.is_empty() {
             self.start = start;
         }
-        let from = logical as usize * bs;
+        let from = (logical as usize * bs).min(chunk.len());
         let end = self.data.len() + bytes;
-        self.data.extend_from_slice(&file[from..(from + bytes).min(file.len())]);
-        self.data.resize(end, 0); // ท้ายไฟล์เติมศูนย์ให้เต็ม block
+        self.data.extend_from_slice(&chunk[from..(from + bytes).min(chunk.len())]);
+        self.data.resize(end, 0);
         Ok(())
     }
 
@@ -326,24 +338,6 @@ impl Batch {
 // ชุดใหญ่มาก (เช่นลงแอปหลายหมื่นไฟล์): commit เป็นช่วง ๆ ก่อนล้น journal
 fn step(v: &mut Volume<Part>, now: u32) -> Result<(), Error> {
     if v.is_large() { v.commit(now) } else { Ok(()) }
-}
-
-// ช่วง block ที่เนื้อต่างจากบนดิสก์ (เทียบใน RAM: เร็วระดับหลาย GB ต่อวินาที)
-fn different(old: &[u8], new: &[u8], bs: usize) -> Vec<Range<u32>> {
-    let mut out: Vec<Range<u32>> = Vec::new();
-    for from in (0..new.len()).step_by(STEP) {
-        let to = (from + STEP).min(new.len());
-        // ท้ายไฟล์เก่าในก้อนนี้: หลังมันบนดิสก์เป็นศูนย์แค่ถึงสุด block จึงถือว่าเปลี่ยนไว้ก่อน
-        if old.get(from..to) == Some(&new[from..to]) && (to < new.len() || old.len() == new.len()) {
-            continue;
-        }
-        let (a, b) = ((from / bs) as u32, to.div_ceil(bs) as u32);
-        match out.last_mut() {
-            Some(last) if last.end == a => last.end = b,
-            _ => out.push(a..b),
-        }
-    }
-    out
 }
 
 // ก่อนปิดเครื่อง: จดบนดิสก์ว่าปิดเรียบร้อย (Linux เปิดต่อได้เลยไม่ต้องกู้)
@@ -467,7 +461,7 @@ fn open_part(part: Part, own: bool, place: &str) -> Option<Mounted> {
     // 1) แบบเดิม
     if first.starts_with(OLD_MAGIC) {
         let Some((reader, conversion)) = Conversion::find(&part, &first, place) else { return bad("all saved data on the disk is damaged") };
-        if reader.left + 64 * CHUNK > crate::heap::free_bytes() {
+        if reader.left + 64 * MOST > crate::heap::free_bytes() {
             return bad("the files on the disk do not fit in the memory of this computer");
         }
         return Some(Mounted::Old(reader, conversion));
@@ -633,7 +627,7 @@ pub struct Reader {
 
 impl Reader {
     fn fill(&mut self) -> Option<()> {
-        let n = self.left.min(CHUNK);
+        let n = self.left.min(MOST);
         self.buffer.resize(n.div_ceil(SECTOR_SIZE) * SECTOR_SIZE, 0);
         self.part.read(self.next, &mut self.buffer).ok()?;
         self.next += (self.buffer.len() / SECTOR_SIZE) as u64;

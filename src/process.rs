@@ -409,16 +409,13 @@ pub fn forget(pid: u32) {
 
 // ---------- ข้อมูลของแต่ละโปรแกรม (แบบ "process control block" ของ Unix แต่เล็กมาก) ----------
 
-// ไฟล์ที่โปรแกรมเปิดอยู่: อ่านทั้งไฟล์มาไว้ใน RAM ตอน open เขียนกลับตอน close (ง่ายและปลอดภัยกับ FAT/USB:
-// ไฟล์บนดิสก์เปลี่ยนครั้งเดียวตอนปิด ไม่ค้างครึ่ง ๆ) ไฟล์ใหญ่สุด = fs::MAX_FILE
+// ไฟล์ที่โปรแกรมเปิดอยู่ (เนื้ออยู่ใน fs.rs ทุกโปรแกรมใช้ร่วมกัน ไฟล์บน FAT เขียนกลับตอน close)
 struct OpenFile {
-    path: String,
-    data: crate::fs::Data,
+    handle: Arc<crate::fs::Handle>,
     pos: usize,
     readable: bool,
     writable: bool,
     append: bool,
-    dirty: bool,
 }
 
 struct Proc {
@@ -489,13 +486,14 @@ fn with_proc<R>(pid: u32, f: impl FnOnce(&mut Proc) -> R) -> Option<R> {
 
 // เขียนไฟล์ที่แก้แล้วกลับลงระบบไฟล์ (ตอน close หรือโปรแกรมจบ)
 fn flush(file: &OpenFile) -> i64 {
-    if !file.dirty {
-        return 0;
-    }
-    match crate::fs::store_any(&file.path, file.data.clone()) {
+    match file.handle.flush() {
         Ok(()) => 0,
         Err(e) => errno(e),
     }
+}
+
+fn set_position(pid: u32, fd: u64, pos: usize) {
+    with_proc(pid, |p| if let Some(Some(f)) = p.files.get_mut(fd as usize) { f.pos = pos });
 }
 
 fn flush_all(pid: u32) {
@@ -742,43 +740,31 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             if a == 0 {
                 return read_line(pid, buffer);
             }
-            with_proc(pid, |p| match p.files.get_mut(a as usize) {
-                Some(Some(f)) if f.readable => {
-                    let n = f.data.len().saturating_sub(f.pos).min(buffer.len());
-                    buffer[..n].copy_from_slice(&f.data[f.pos..f.pos + n]);
-                    f.pos += n;
+            // หยิบไฟล์ออกมาก่อน: อ่านดิสก์อาจนาน ห้ามถือกุญแจ PROCS รอ
+            let open = with_proc(pid, |p| p.files.get(a as usize).and_then(|f| f.as_ref()).filter(|f| f.readable).map(|f| (f.handle.clone(), f.pos))).flatten();
+            let Some((handle, pos)) = open else { return -EBADF };
+            match handle.read(pos, buffer) {
+                Ok(n) => {
+                    set_position(pid, a, pos + n);
                     n as i64
                 }
-                _ => -EBADF,
-            })
-            .unwrap_or(-EBADF)
+                Err(e) => errno(e),
+            }
         }
         12 => {
             let Some(bytes) = user_slice(b, c) else { return -EINVAL };
             if a == 1 || a == 2 {
                 return handle(1, b, c, 0, 0); // จอ = system call write เดิม
             }
-            with_proc(pid, |p| match p.files.get_mut(a as usize) {
-                Some(Some(f)) if f.writable => {
-                    if f.append {
-                        f.pos = f.data.len();
-                    }
-                    let end = f.pos + bytes.len();
-                    if end > crate::fs::MAX_FILE {
-                        return -EFBIG;
-                    }
-                    let Ok(data) = crate::fs::own(&mut f.data) else { return -ENOSPC };
-                    if end > data.len() {
-                        data.resize(end, 0);
-                    }
-                    data[f.pos..end].copy_from_slice(bytes);
-                    f.pos = end;
-                    f.dirty = true;
-                    bytes.len() as i64
+            let open = with_proc(pid, |p| p.files.get(a as usize).and_then(|f| f.as_ref()).filter(|f| f.writable).map(|f| (f.handle.clone(), if f.append { None } else { Some(f.pos) }))).flatten();
+            let Some((handle, pos)) = open else { return -EBADF };
+            match handle.write(pos, bytes) {
+                Ok((n, end)) => {
+                    set_position(pid, a, end);
+                    n as i64
                 }
-                _ => -EBADF,
-            })
-            .unwrap_or(-EBADF)
+                Err(e) => errno(e),
+            }
         }
         // lseek(fd, offset, whence): 0 = จากต้นไฟล์, 1 = จากตำแหน่งปัจจุบัน, 2 = จากท้ายไฟล์
         13 => with_proc(pid, |p| match p.files.get_mut(a as usize) {
@@ -786,7 +772,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
                 let base = match c {
                     0 => 0,
                     1 => f.pos as i64,
-                    2 => f.data.len() as i64,
+                    2 => f.handle.len() as i64,
                     _ => return -EINVAL,
                 };
                 let new = base + b as i64;
@@ -1211,7 +1197,7 @@ fn http_request(table: u64, flags: u64) -> i64 {
     if tasks::should_stop() {
         tasks::end(Exit::Stopped, Some(String::from("stopped")));
     }
-    let file = OpenFile { path: String::new(), data: Arc::new(data), pos: 0, readable: true, writable: false, append: false, dirty: false };
+    let file = OpenFile { handle: Arc::new(crate::fs::Handle::text(data)), pos: 0, readable: true, writable: false, append: false };
     add_file(pid, file)
 }
 
@@ -1248,7 +1234,7 @@ fn http_poll(pid: u32, id: u32) -> i64 {
     }
     let data = fetches.remove(i).result.unwrap_or_default();
     drop(fetches);
-    let file = OpenFile { path: String::new(), data: Arc::new(data), pos: 0, readable: true, writable: false, append: false, dirty: false };
+    let file = OpenFile { handle: Arc::new(crate::fs::Handle::text(data)), pos: 0, readable: true, writable: false, append: false };
     add_file(pid, file)
 }
 
@@ -1308,32 +1294,23 @@ fn open(pid: u32, path: String, flags: u64) -> i64 {
     if crate::fs::FS.lock().is_dir(&path) {
         return -EISDIR;
     }
-    let data = if flags & O_TRUNC != 0 && writable {
-        Arc::default()
-    } else {
-        match crate::fs::open_any(&path) {
-            Ok(d) => d,
-            Err(crate::fs::FsError::NotFound) if flags & O_CREAT != 0 && writable => Arc::default(),
-            Err(e) => return errno(e),
+    let exists = crate::fs::FS.lock().stat(&path).is_ok();
+    // ตรวจสิทธิ์ตั้งแต่เปิด (ไม่งั้นโปรแกรมจะรู้ว่าทำไม่ได้ตอนปิดไฟล์ ซึ่งสายไป)
+    for (wanted, right) in [(readable, crate::fs::R), (writable, crate::fs::W)] {
+        match crate::fs::FS.lock().check(&path, right) {
+            Err(e) if wanted && exists => return errno(e),
+            _ => {}
         }
+    }
+    if writable && (flags & O_TRUNC != 0 || !exists && flags & O_CREAT != 0) {
+        if let Err(e) = crate::fs::write_any(&path, &[]) {
+            return errno(e);
+        }
+    }
+    let file = match crate::fs::open_handle(&path) {
+        Ok(handle) => OpenFile { handle: Arc::new(handle), pos: 0, readable, writable, append: flags & O_APPEND != 0 },
+        Err(e) => return errno(e),
     };
-    // ไฟล์ที่มีอยู่แล้ว: ตรวจสิทธิ์เขียนตั้งแต่เปิด (ไม่งั้นโปรแกรมจะรู้ว่าเขียนไม่ได้ตอนปิดไฟล์ ซึ่งสายไป)
-    if writable {
-        match crate::fs::FS.lock().check(&path, crate::fs::W) {
-            Ok(()) | Err(crate::fs::FsError::NotFound) => {}
-            Err(e) => return errno(e),
-        }
-    }
-    let mut file = OpenFile { path, data, pos: 0, readable, writable, append: flags & O_APPEND != 0, dirty: false };
-    // สร้างไฟล์ใหม่/ตัดไฟล์ทิ้ง = เขียนลงระบบไฟล์ทันที (โปรแกรมอื่นเห็นว่ามีไฟล์แล้ว และรู้เร็วถ้าเขียนไม่ได้)
-    if writable && flags & (O_TRUNC | O_CREAT) != 0 {
-        file.dirty = true;
-        let e = flush(&file);
-        if e < 0 {
-            return e;
-        }
-        file.dirty = false;
-    }
     add_file(pid, file)
 }
 

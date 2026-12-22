@@ -105,9 +105,8 @@ struct Listing {
 
 struct File {
     path: String,
-    data: fs::Data, // ทั้งไฟล์อยู่ใน RAM ร่วมกับที่ fs.rs จำไว้ (แก้เมื่อไรค่อยแยกสำเนา) เขียนกลับตอนปิด
+    handle: Arc<fs::Handle>, // เนื้อไฟล์อยู่ใน fs.rs ทุกโปรแกรมที่เปิดไฟล์นี้ใช้ชุดเดียวกัน
     pos: usize,
-    dirty: bool,
     readable: bool,
     writable: bool,
     append: bool,
@@ -283,17 +282,8 @@ fn add_fd(object: Object, flags: u64, lowest: usize) -> i64 {
 }
 
 fn flush(file: &SpinLock<File>) -> i64 {
-    let (path, data) = {
-        let mut f = file.lock();
-        if !core::mem::take(&mut f.dirty) {
-            return 0;
-        }
-        (f.path.clone(), f.data.clone()) // ปล่อยกุญแจก่อนเขียนดิสก์
-    };
-    if path.is_empty() {
-        return 0; // ถูกลบไปแล้วตั้งแต่ยังเปิดอยู่ (ไฟล์ชั่วคราว): หายไปพร้อมกับ fd
-    }
-    fs::store_any(&path, data).map_or_else(errno, |_| 0)
+    let handle = file.lock().handle.clone(); // ปล่อยกุญแจก่อนเขียนดิสก์
+    simple(handle.flush())
 }
 
 // ปิด fd: คนสุดท้ายที่ใช้ไฟล์เป็นคนเขียนกลับ
@@ -1318,9 +1308,9 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
     if flags & 0x10000 != 0 {
         return if exists { -ENOTDIR } else { -ENOENT }; // O_DIRECTORY
     }
-    let mut data = fs::Data::default();
-    if let Some(text) = proc_file(&path) {
-        data = Arc::new(text.into_bytes());
+    let mut text = None;
+    if let Some(t) = proc_file(&path) {
+        text = Some(t);
     } else if !exists {
         if !create {
             return -ENOENT;
@@ -1340,15 +1330,21 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
             if let Err(e) = fs::write_any(&path, &[]) {
                 return errno(e);
             }
-        } else {
-            match fs::open_any(&path) {
-                Ok(d) => data = d,
-                Err(FsError::Denied) if !readable => return errno(FsError::Denied),
-                Err(e) => return errno(e),
+        }
+        if readable {
+            if let Err(e) = FS.lock().check(&path, fs::R) {
+                return errno(e);
             }
         }
     }
-    let file = File { path, data, pos: 0, dirty: false, readable, writable, append: flags & 0x400 != 0 };
+    let handle = match text {
+        Some(text) => fs::Handle::text(text.into_bytes()),
+        None => match fs::open_handle(&path) {
+            Ok(h) => h,
+            Err(e) => return errno(e),
+        },
+    };
+    let file = File { path, handle: Arc::new(handle), pos: 0, readable, writable, append: flags & 0x400 != 0 };
     add_fd(Object::File(Arc::new(SpinLock::new(file))), flags, 0)
 }
 
@@ -1404,13 +1400,19 @@ fn read(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
             if !f.readable {
                 return -EBADF;
             }
-            let from = at.map_or(f.pos, |a| a as usize).min(f.data.len());
-            let n = (f.data.len() - from).min(out.len());
-            out[..n].copy_from_slice(&f.data[from..from + n]);
-            if at.is_none() {
-                f.pos = from + n;
+            if let Some(at) = at {
+                // pread: ไม่ใช้ตำแหน่งร่วม หลาย thread อ่านพร้อมกันได้
+                let handle = f.handle.clone();
+                drop(f);
+                return handle.read(at as usize, out).map_or_else(errno, |n| n as i64);
             }
-            n as i64
+            match f.handle.read(f.pos, out) {
+                Ok(n) => {
+                    f.pos += n;
+                    n as i64
+                }
+                Err(e) => errno(e),
+            }
         }
         Object::Folder { .. } => -EISDIR,
         Object::Null => 0,
@@ -1473,29 +1475,19 @@ fn write(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
             if !f.writable {
                 return -EBADF;
             }
-            let from = if f.append { f.data.len() } else { at.map_or(f.pos, |a| a as usize) };
-            let end = from.saturating_add(bytes.len());
-            if end > fs::MAX_FILE {
-                return -EFBIG;
+            let from = if f.append { None } else { Some(at.map_or(f.pos, |a| a as usize)) };
+            if at.is_some() {
+                let handle = f.handle.clone();
+                drop(f);
+                return handle.write(from, bytes).map_or_else(errno, |(n, _)| n as i64);
             }
-            // เช็กที่ว่างทุก 64 KB ที่โตขึ้น: บอกโปรแกรมตอน write เลย (ENOSPC) ดีกว่ารอพังตอนปิดไฟล์
-            if end > f.data.len() && end >> 16 != f.data.len() >> 16 && !FS.lock().has_room(end) {
-                return errno(FsError::DiskFull);
-            }
-            let Ok(data) = fs::own(&mut f.data) else { return errno(FsError::DiskFull) };
-            if from == data.len() {
-                data.extend_from_slice(bytes); // เขียนต่อท้าย (ปกติ): ไม่ต้องเติมศูนย์ก่อน
-            } else {
-                if end > data.len() {
-                    data.resize(end, 0);
+            match f.handle.write(from, bytes) {
+                Ok((n, end)) => {
+                    f.pos = end;
+                    n as i64
                 }
-                data[from..end].copy_from_slice(bytes);
+                Err(e) => errno(e),
             }
-            f.dirty = true;
-            if at.is_none() {
-                f.pos = end;
-            }
-            bytes.len() as i64
         }
         Object::Null | Object::Zero | Object::Random => bytes.len() as i64,
         Object::Socket(s) => {
@@ -1580,7 +1572,7 @@ fn seek(fd: u64, offset: i64, whence: u64) -> i64 {
             let base = match whence {
                 0 => 0,
                 1 => f.pos as i64,
-                2 => f.data.len() as i64,
+                2 => f.handle.len() as i64,
                 _ => return -EINVAL,
             };
             match base.checked_add(offset).filter(|&n| n >= 0) {
@@ -1635,23 +1627,31 @@ fn stat_path(path: &str, follow: bool) -> Result<Stat, i64> {
         return other(0o040755, 4096);
     }
     let e = if follow { FS.lock().stat(path) } else { FS.lock().lstat(path) }.map_err(errno)?;
+    Ok(stat_of(path, &e))
+}
+
+fn stat_of(path: &str, e: &fs::Entry) -> Stat {
     let (kind, size) = match &e.link {
         Some(target) => (0o120000, target.len() as u64),
         None if e.is_dir => (0o040000, 4096),
         None => (0o100000, e.size as u64),
     };
     let inode = if e.id == 0 { inode(path) } else { e.id };
-    Ok(Stat { mode: kind | e.meta.mode as u32, size, uid: e.meta.uid, gid: e.meta.gid, inode, links: e.links, times: [e.atime, e.mtime, e.ctime] })
+    Stat { mode: kind | e.meta.mode as u32, size, uid: e.meta.uid, gid: e.meta.gid, inode, links: e.links, times: [e.atime, e.mtime, e.ctime] }
 }
 
 fn stat_fd(fd: u64) -> Result<Stat, i64> {
     let own = |mode, size, path: &str| Stat { mode, size, uid: tasks::cred().uid, gid: tasks::cred().gid, inode: inode(path), links: 1, times: [crate::tls::unix_now() as u32; 3] };
     Ok(match object(fd).ok_or(-EBADF)? {
         Object::File(file) => {
-            let (path, size) = {
+            let (path, handle) = {
                 let f = file.lock();
-                (f.path.clone(), f.data.len() as u64) // ขนาดล่าสุด แม้ยังไม่เขียนลงดิสก์
+                (f.path.clone(), f.handle.clone())
             };
+            let size = handle.len() as u64;
+            if let Some(e) = handle.stat() {
+                return Ok(stat_of(&path, &e)); // แม้ชื่อเปลี่ยนหรือถูกลบไปแล้ว
+            }
             let mut s = Some(&path).filter(|p| !p.is_empty()).and_then(|p| stat_path(p, true).ok()).unwrap_or(Stat { links: 0, ..own(0o100600, size, "deleted") });
             s.size = size;
             s
@@ -1981,11 +1981,21 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
     state(|s| s.maps.insert(start, start + length));
     if let Some(file) = contents {
         let f = file.lock();
-        let from = (offset as usize).min(f.data.len());
-        let n = (f.data.len() - from).min(length as usize);
-        let data = f.data.clone();
+        let handle = f.handle.clone();
         drop(f);
-        with_memory(|m| m.copy_in(start, &data[from..from + n], 0));
+        // ทีละ 1 MB: ไม่ต้องมีสำเนาของทั้งไฟล์
+        let mut part = alloc::vec![0u8; (length as usize).min(1 << 20)];
+        let mut done = 0;
+        while done < length as usize {
+            let want = part.len().min(length as usize - done);
+            let n = match handle.read(offset as usize + done, &mut part[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => return errno(e),
+            };
+            with_memory(|m| m.copy_in(start + done as u64, &part[..n], 0));
+            done += n;
+        }
     }
     start as i64
 }
@@ -2259,24 +2269,20 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
                 return -EFBIG;
             }
             if number == 76 {
-                return path(HERE, a, &|p| match fs::read_any(p) {
-                    Ok(mut data) => {
-                        data.resize(b as usize, 0);
-                        simple(fs::write_any(p, &data))
-                    }
+                return path(HERE, a, &|p| match FS.lock().check(p, fs::W).and_then(|_| fs::open_handle(p)) {
+                    Ok(h) => simple(h.set_len(b as usize).and_then(|_| h.flush())),
                     Err(e) => errno(e),
                 });
             }
             match object(a) {
                 Some(Object::File(file)) => {
-                    let mut f = file.lock();
+                    let f = file.lock();
                     if !f.writable {
                         return -EINVAL;
                     }
-                    let Ok(data) = fs::own(&mut f.data) else { return errno(FsError::DiskFull) };
-                    data.resize(b as usize, 0);
-                    f.dirty = true;
-                    0
+                    let handle = f.handle.clone();
+                    drop(f);
+                    simple(handle.set_len(b as usize))
                 }
                 Some(_) => -EINVAL,
                 None => -EBADF,
@@ -2482,6 +2488,7 @@ fn renamed(from: &str, to: &str) {
         let mut f = file.lock();
         if f.path == from {
             f.path = String::from(to);
+            f.handle.moved(to);
         }
     }
 }

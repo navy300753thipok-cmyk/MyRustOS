@@ -8,6 +8,8 @@
 //   ใช้นาน ๆ RAM ไม่พอก็ทิ้งไฟล์ที่ไม่ได้ใช้นานที่สุดออกจาก RAM ก่อน บนดิสก์ยังมีอยู่
 // - เขียนไฟล์ = แก้ใน RAM แล้วกลับทันที งาน disksync เก็บสิ่งที่เปลี่ยนไปลงดิสก์ทุก 0.2 วินาที (write-back)
 //   ลงเฉพาะส่วนที่เปลี่ยน: ไฟล์ 100 MB ที่แก้ตัวเดียว เขียนจริงแค่ 64 KB
+// - เนื้อไฟล์ใน RAM เป็นชิ้น (chunk) ละ 64 KB โหลดเฉพาะชิ้นที่มีคนอ่าน ไฟล์จึงใหญ่กว่า RAM ได้
+//   ทุกโปรแกรมที่เปิดไฟล์เดียวกัน (Handle) อ่าน/เขียนชิ้นเดียวกัน จึงเห็นของกันทันที
 //
 // - เจ้าของและสิทธิ์ (แบบ Unix): mode คือบิต 9 ตัว rwxrwxrwx (เจ้าของ / กลุ่ม / คนอื่น) เขียนเป็นเลขฐานแปดเช่น 644 = rw-r--r--
 //   ทุกฟังก์ชันสาธารณะของ RamFs ตรวจสิทธิ์จาก Cred ของงานที่เรียก (tasks::cred) ผู้เรียกไม่ต้องตรวจเอง
@@ -30,7 +32,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_NAME: usize = 255; // ชื่อแต่ละท่อน (เท่า Linux)
 pub const MAX_PATH: usize = 1024; // path เต็ม
-pub const SMALL: usize = 64 * 1024; // ไฟล์ไม่เกินนี้เขียนใหม่ทั้งไฟล์ ใหญ่กว่านี้เขียนเฉพาะช่วงที่เปลี่ยน
+pub const CHUNK: usize = 64 * 1024; // ขนาดชิ้นของเนื้อไฟล์ใน RAM และหน่วยเล็กสุดที่เขียนลงดิสก์ของไฟล์ใหญ่
 
 // เจ้าของและสิทธิ์
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,6 +233,7 @@ struct Node {
     ino: u32, // เลขบนดิสก์ (0 = ยังไม่เคยบันทึก)
     meta: Meta,
     names: u32, // มีกี่ชื่อชี้มา (hard link) เหลือ 0 = ลบจริง
+    opens: u32, // มีกี่ Handle เปิดอยู่: ลบชื่อแล้วเนื้อยังอยู่จนคนสุดท้ายปิด (กติกาของ Unix)
     atime: u32,
     mtime: u32, // เนื้อหาเปลี่ยนล่าสุด (วินาทีนับจาก 1970)
     ctime: u32, // ข้อมูลใน inode เปลี่ยนล่าสุด
@@ -246,18 +249,34 @@ enum Body {
 
 struct Content {
     size: usize,
-    // เนื้อไฟล์ใน RAM (None = อยู่บนดิสก์อย่างเดียว) RefCell = เติมได้แม้ถือแค่ &self ตอนมีคนอ่านครั้งแรก
-    data: RefCell<Option<Data>>,
-    base: Option<Data>, // ไฟล์ที่แก้แล้วยังไม่บันทึก: เนื้อแบบที่อยู่บนดิสก์ตอนนี้ (เทียบกันจะรู้ว่าต้องเขียนตรงไหน)
+    // ชิ้นที่อยู่ใน RAM (ไม่มีในนี้ = อยู่บนดิสก์ หรือเป็นรูที่อ่านได้ศูนย์) RefCell = เติมได้แม้ถือแค่ &self
+    chunks: RefCell<BTreeMap<u32, Chunk>>,
     extents: Arc<Vec<Extent>>,
-    dirty: bool, // เนื้อใน RAM ใหม่กว่าบนดิสก์: ห้ามทิ้ง
-    used: Cell<u64>, // ใช้ล่าสุดเมื่อไร (ไว้เลือกว่าจะทิ้งไฟล์ไหนจาก RAM ก่อน)
+    valid: usize, // ของบนดิสก์ใช้ได้ถึงไบต์ไหน (ไฟล์ถูกตัดให้สั้นลง: เลยจากนี้เป็นของเก่า ต้องอ่านเป็นศูนย์)
+    cut: usize,   // ถูกตัดสั้นสุดเหลือเท่าไรตั้งแต่เริ่มบันทึกรอบล่าสุด
+    dirty: bool,  // มีอะไรต้องบันทึก (ชิ้นที่แก้ หรือขนาด)
+}
+
+struct Chunk {
+    data: Data, // สั้นกว่า 64 KB ได้: ที่เหลือเป็นศูนย์
+    dirty: bool, // ใหม่กว่าบนดิสก์: ห้ามทิ้ง
+    used: Cell<u64>, // ใช้ล่าสุดเมื่อไร (ไว้เลือกว่าจะทิ้งชิ้นไหนจาก RAM ก่อน)
 }
 
 impl Content {
-    fn new(data: Data) -> Content {
-        Content { size: data.len(), data: RefCell::new(Some(data)), base: None, extents: Arc::new(Vec::new()), dirty: true, used: Cell::new(0) }
+    fn new() -> Content {
+        Content { size: 0, chunks: RefCell::new(BTreeMap::new()), extents: Arc::new(Vec::new()), valid: 0, cut: usize::MAX, dirty: true }
     }
+
+    // ชิ้นที่ i บนดิสก์มีเนื้อกี่ไบต์ (0 = ไม่ต้องอ่านดิสก์ เป็นศูนย์ล้วน)
+    fn on_disk(&self, i: u32) -> usize {
+        if self.extents.is_empty() { 0 } else { self.valid.saturating_sub(i as usize * CHUNK).min(CHUNK) }
+    }
+}
+
+// ชิ้นหนึ่งกินที่บนดิสก์เท่าไร
+fn on_disk_size(bytes: usize) -> u64 {
+    bytes.next_multiple_of(4096) as u64
 }
 
 pub struct RamFs {
@@ -300,7 +319,8 @@ pub enum Work {
     Attr, // เปลี่ยนแค่เจ้าของ สิทธิ์ เวลา
     Dir,
     Link(String),
-    File { data: Data, base: Option<Data>, extents: Arc<Vec<Extent>> },
+    // ชิ้นที่แก้ (เลขชิ้น, เนื้อ) ที่อยู่เดิม และของเดิมบนดิสก์ใช้ได้ถึงไบต์ไหน
+    File { chunks: Vec<(u32, Data)>, extents: Arc<Vec<Extent>>, valid: usize },
 }
 
 pub struct Name {
@@ -322,7 +342,12 @@ pub fn sync() {
 
 fn save() -> bool {
     let _saving = SAVING.lock();
-    let changes = FS.lock().snapshot();
+    let closed = core::mem::take(&mut *CLOSED.lock());
+    let changes = {
+        let mut fs = FS.lock();
+        closed.into_iter().for_each(|id| fs.closed(id));
+        fs.snapshot()
+    };
     let mut good = true;
     if let Some(mut changes) = changes {
         let start = crate::pic::ticks();
@@ -347,6 +372,7 @@ fn save() -> bool {
 
 // ก่อนปิดเครื่อง: บันทึกให้หมด แล้วจดบนดิสก์ว่าปิดเรียบร้อย คืน false = ยังมีของที่บันทึกไม่ได้
 pub fn close() -> bool {
+    FS.lock().drop_nameless();
     let good = save();
     let _saving = SAVING.lock();
     good && crate::storage::close()
@@ -375,7 +401,7 @@ impl RamFs {
         *self = RamFs::empty();
         self.version = version;
         let now = now();
-        let root = Node { ino: crate::ext4::ROOT, meta: Meta::DIR, names: 1, atime: now, mtime: now, ctime: now, body: Body::Dir(BTreeMap::new()) };
+        let root = Node { ino: crate::ext4::ROOT, meta: Meta::DIR, names: 1, opens: 0, atime: now, mtime: now, ctime: now, body: Body::Dir(BTreeMap::new()) };
         self.nodes.insert(TOP, root);
         self.dirty.insert(TOP);
     }
@@ -411,7 +437,7 @@ impl RamFs {
                                 Seen::Extents(list) => list,
                                 _ => v.extents(ino)?,
                             };
-                            Body::File(Content { size: attr.size as usize, data: RefCell::new(None), base: None, extents: Arc::new(extents), dirty: false, used: Cell::new(0) })
+                            Body::File(Content { size: attr.size as usize, valid: attr.size as usize, extents: Arc::new(extents), dirty: false, ..Content::new() })
                         }
                         (kind, _) => Body::Other(kind),
                     };
@@ -441,7 +467,7 @@ impl RamFs {
     }
 
     fn node_of(ino: u32, a: &Attr, body: Body) -> Node {
-        Node { ino, meta: Meta { uid: a.uid, gid: a.gid, mode: a.mode & 0o7777 }, names: 1, atime: a.atime, mtime: a.mtime, ctime: a.ctime, body }
+        Node { ino, meta: Meta { uid: a.uid, gid: a.gid, mode: a.mode & 0o7777 }, names: 1, opens: 0, atime: a.atime, mtime: a.mtime, ctime: a.ctime, body }
     }
 
     // ถ่ายสิ่งที่เปลี่ยนตั้งแต่ครั้งก่อน เนื้อไฟล์เป็นแค่ตัวชี้ (Arc) จึงเร็วไม่ว่าไฟล์จะใหญ่แค่ไหน
@@ -460,6 +486,9 @@ impl RamFs {
         let mut out = Changes { nodes: Vec::new(), names: Vec::new(), dead: core::mem::take(&mut self.dead), inos: BTreeMap::new(), bytes: core::mem::take(&mut self.pending) };
         self.saving = out.bytes;
         for id in core::mem::take(&mut self.dirty) {
+            if let Some(Node { body: Body::File(c), .. }) = self.nodes.get_mut(&id) {
+                c.cut = usize::MAX;
+            }
             let Some(n) = self.nodes.get(&id) else { continue };
             let (kind, size, links) = match &n.body {
                 Body::File(c) => (ext4::FILE, c.size, n.names),
@@ -470,10 +499,13 @@ impl RamFs {
             };
             let attr = Attr { mode: kind | n.meta.mode, uid: n.meta.uid, gid: n.meta.gid, size: size as u64, links: links.min(65000) as u16, atime: n.atime, mtime: n.mtime, ctime: n.ctime };
             let work = match &n.body {
-                Body::File(c) if c.dirty => match c.data.borrow().as_ref() {
-                    Some(data) => Work::File { data: data.clone(), base: c.base.clone(), extents: c.extents.clone() },
-                    None => Work::Attr,
-                },
+                Body::File(c) if c.dirty => {
+                    let chunks = c.chunks.borrow();
+                    // ไฟล์แตกเป็นหลายท่อนบนดิสก์มาก และทั้งไฟล์อยู่ใน RAM พอดี: เขียนใหม่ให้ติดกัน จะได้อ่านเร็ว
+                    let whole = c.extents.len() > 8 + c.size / (4 * CHUNK) && chunks.len() == c.size.div_ceil(CHUNK) && crate::storage::free().is_some_and(|f| f > 4 * c.size as u64 + (64 << 20));
+                    let chunks = chunks.iter().filter(|(_, chunk)| chunk.dirty || whole).map(|(i, chunk)| (*i, chunk.data.clone())).collect();
+                    Work::File { chunks, extents: c.extents.clone(), valid: c.valid }
+                }
                 Body::Link(target) if n.ino == 0 => Work::Link(target.clone()),
                 Body::Dir(_) => Work::Dir,
                 _ => Work::Attr,
@@ -517,11 +549,18 @@ impl RamFs {
                 continue;
             };
             n.ino = change.ino;
-            let (Body::File(c), Work::File { data, .. }, Some(extents)) = (&mut n.body, change.work, extents) else { continue };
+            let size = change.attr.size as usize;
+            let (Body::File(c), Work::File { chunks, .. }, Some(extents)) = (&mut n.body, change.work, extents) else { continue };
             c.extents = Arc::new(extents);
-            let same = c.data.borrow().as_ref().is_some_and(|d| Arc::ptr_eq(d, &data));
-            c.dirty = !same;
-            c.base = if same || data.len() <= SMALL { None } else { Some(data) };
+            c.valid = size.min(c.cut);
+            let mut held = c.chunks.borrow_mut();
+            for (i, data) in chunks {
+                // ยังเป็นเนื้อก้อนเดิม = ไม่มีใครแก้ระหว่างที่บันทึก
+                if let Some(chunk) = held.get_mut(&i).filter(|chunk| Arc::ptr_eq(&chunk.data, &data)) {
+                    chunk.dirty = false;
+                }
+            }
+            c.dirty = c.size != size || c.cut != usize::MAX || held.values().any(|chunk| chunk.dirty);
             self.loaded.set(true);
         }
     }
@@ -532,41 +571,88 @@ impl RamFs {
         self.dirty.extend(changes.nodes.iter().map(|c| c.id).filter(|id| self.nodes.contains_key(id)));
         self.names.extend(changes.names.into_iter().map(|n| (n.dir, n.name)));
         self.dead.extend(changes.dead);
+        for change in &changes.nodes {
+            if let Some(Node { body: Body::File(c), .. }) = self.nodes.get_mut(&change.id) {
+                c.dirty |= matches!(change.work, Work::File { .. });
+            }
+        }
+    }
+
+    // Handle หนึ่งถูกปิด: ไฟล์ที่ไม่มีชื่อเหลือแล้วหายไปจริงตอนนี้
+    fn closed(&mut self, id: Id) {
+        if let Some(n) = self.nodes.get_mut(&id) {
+            n.opens = n.opens.saturating_sub(1);
+            if n.names == 0 {
+                self.let_go(id);
+            }
+        }
+    }
+
+    // ก่อนปิดเครื่อง: ไฟล์ที่ถูกลบแล้วแต่ยังมีคนเปิดค้าง ไม่ต้องรอเขาปิด
+    fn drop_nameless(&mut self) {
+        let list: Vec<Id> = self.nodes.iter().filter(|(_, n)| n.names == 0).map(|(id, _)| *id).collect();
+        for id in list {
+            if let Some(n) = self.nodes.get_mut(&id) {
+                n.opens = 0;
+            }
+            self.let_go(id);
+        }
     }
 
     // ---------- เนื้อไฟล์: RAM กับดิสก์ ----------
 
-    // เนื้อทั้งไฟล์ (ตัวชี้ร่วม ไม่ก๊อป) ถ้ายังไม่อยู่ใน RAM อ่านจากดิสก์แล้วจำไว้
-    fn content(&self, id: Id) -> Result<Data, FsError> {
-        let c = self.file(id)?;
-        self.clock.set(self.clock.get() + 1);
-        c.used.set(self.clock.get());
-        if let Some(data) = c.data.borrow().as_ref() {
-            return Ok(data.clone());
+    // ชิ้นที่ i ถ้าอยู่ใน RAM แล้ว (หรือไม่ต้องอ่านดิสก์)
+    fn cached(&self, c: &Content, i: u32) -> Option<Data> {
+        if let Some(chunk) = c.chunks.borrow().get(&i) {
+            self.clock.set(self.clock.get() + 1);
+            chunk.used.set(self.clock.get());
+            return Some(chunk.data.clone());
         }
-        let data = Arc::new(self.load(c.size, &c.extents)?);
-        self.keep(id, &c.extents, &data);
+        (c.on_disk(i) == 0).then(Data::default)
+    }
+
+    // ชิ้นที่ i อ่านจากดิสก์ตรงนี้เลยถ้ายังไม่มี (ถือกุญแจ FS อยู่ ใช้กับไฟล์เล็ก) ไฟล์ใหญ่ใช้ page_in
+    fn chunk(&self, id: Id, i: u32) -> Result<Data, FsError> {
+        let c = self.file(id)?;
+        if let Some(data) = self.cached(c, i) {
+            return Ok(data);
+        }
+        if !self.make_room(CHUNK) {
+            return Err(FsError::TooBig);
+        }
+        let mut data = alloc::vec![0u8; c.on_disk(i)];
+        crate::storage::read(&c.extents, i as u64 * CHUNK as u64, &mut data).map_err(|_| FsError::DiskIo)?;
+        let data = Arc::new(data);
+        self.keep(c, i, &data);
         Ok(data)
     }
 
-    fn load(&self, size: usize, extents: &[Extent]) -> Result<Vec<u8>, FsError> {
+    // จำชิ้นที่เพิ่งอ่านมาจากดิสก์
+    fn keep(&self, c: &Content, i: u32, data: &Data) {
+        self.clock.set(self.clock.get() + 1);
+        c.chunks.borrow_mut().entry(i).or_insert_with(|| Chunk { data: data.clone(), dirty: false, used: Cell::new(self.clock.get()) });
+        self.loaded.set(true);
+    }
+
+    // เนื้อทั้งไฟล์เป็นก้อนเดียว (ไฟล์ชิ้นเดียวได้ตัวชี้ร่วม ไม่ก๊อป)
+    fn content(&self, id: Id) -> Result<Data, FsError> {
+        let size = self.file(id)?.size;
+        if size <= CHUNK {
+            let data = self.chunk(id, 0)?;
+            if data.len() == size {
+                return Ok(data);
+            }
+        }
         if !self.make_room(size) {
             return Err(FsError::TooBig);
         }
-        let mut data = alloc::vec![0u8; size];
-        crate::storage::read(extents, 0, &mut data).map_err(|_| FsError::DiskIo)?;
-        Ok(data)
-    }
-
-    // จำเนื้อที่เพิ่งอ่านมา คืน false = ไฟล์เปลี่ยนไประหว่างอ่าน (ที่อ่านมาอาจเก่าหรือถูกเขียนทับแล้ว)
-    fn keep(&self, id: Id, extents: &Arc<Vec<Extent>>, data: &Data) -> bool {
-        let Ok(c) = self.file(id) else { return false };
-        if c.dirty || !Arc::ptr_eq(&c.extents, extents) || c.size != data.len() {
-            return false;
+        let mut out = alloc::vec![0u8; size];
+        for (i, part) in out.chunks_mut(CHUNK).enumerate() {
+            let data = self.chunk(id, i as u32)?;
+            let n = data.len().min(part.len());
+            part[..n].copy_from_slice(&data[..n]);
         }
-        *c.data.borrow_mut() = Some(data.clone());
-        self.loaded.set(true);
-        true
+        Ok(Arc::new(out))
     }
 
     fn file(&self, id: Id) -> Result<&Content, FsError> {
@@ -583,22 +669,33 @@ impl RamFs {
     fn make_room(&self, need: usize) -> bool {
         let goal = need.saturating_add(RESERVE);
         if crate::heap::free_bytes() <= goal {
-            self.forget(|_| crate::heap::free_bytes() > goal + RESERVE);
+            self.forget(|_| crate::heap::free_bytes() > goal + 4 * RESERVE);
         }
         crate::heap::free_bytes() > goal
     }
 
     fn forget(&self, enough: impl Fn(usize) -> bool) {
-        let clean = |c: &Content| !c.dirty && c.size > 0 && c.data.borrow().is_some();
-        let mut list: Vec<(u64, &Content)> = self.nodes.values().filter_map(|n| if let Body::File(c) = &n.body { Some(c) } else { None }).filter(|c| clean(c)).map(|c| (c.used.get(), c)).collect();
-        let mut held: usize = list.iter().map(|(_, c)| c.size).sum();
-        list.sort_unstable_by_key(|(used, _)| *used);
-        for (_, c) in list {
+        let mut list: Vec<(u64, &Content, u32)> = Vec::new();
+        let mut held = 0;
+        for n in self.nodes.values() {
+            if let Body::File(c) = &n.body {
+                for (i, chunk) in c.chunks.borrow().iter().filter(|(_, chunk)| !chunk.dirty) {
+                    held += chunk.data.len();
+                    list.push((chunk.used.get(), c, *i));
+                }
+            }
+        }
+        if enough(held) {
+            return;
+        }
+        list.sort_unstable_by_key(|(used, ..)| *used);
+        for (_, c, i) in list {
+            if let Some(chunk) = c.chunks.borrow_mut().remove(&i) {
+                held -= chunk.data.len();
+            }
             if enough(held) {
                 break;
             }
-            *c.data.borrow_mut() = None;
-            held -= c.size;
         }
     }
 
@@ -612,19 +709,120 @@ impl RamFs {
         }
     }
 
-    // ใส่เนื้อใหม่ให้ไฟล์
+    // เปลี่ยนเนื้อทั้งไฟล์ ชิ้นที่เหมือนเดิมไม่ต้องเขียนลงดิสก์ซ้ำ
     fn put_content(&mut self, id: Id, data: Data) {
-        self.pending += data.len() as u64 + 4096;
-        let now = now();
-        let Some(Node { body: Body::File(c), mtime, ctime, .. }) = self.nodes.get_mut(&id) else { return };
-        let old = c.data.replace(Some(data.clone()));
-        if !c.dirty {
-            c.base = old.filter(|d| d.len() > SMALL); // ไฟล์เล็กเขียนใหม่ทั้งไฟล์เร็วกว่าหาว่าต่างตรงไหน
-            c.dirty = true;
+        let Some(Node { body: Body::File(c), .. }) = self.nodes.get_mut(&id) else { return };
+        let old = core::mem::take(c.chunks.get_mut());
+        let mut added = 0;
+        for i in 0..data.len().div_ceil(CHUNK) {
+            let part = &data[i * CHUNK..(i * CHUNK + CHUNK).min(data.len())];
+            let chunk = match old.get(&(i as u32)) {
+                Some(chunk) if chunk.data.as_slice() == part => Chunk { data: chunk.data.clone(), dirty: chunk.dirty, used: chunk.used.clone() },
+                _ => {
+                    added += on_disk_size(part.len());
+                    Chunk { data: if part.len() == data.len() { data.clone() } else { Arc::new(part.to_vec()) }, dirty: true, used: Cell::new(self.clock.get()) }
+                }
+            };
+            c.chunks.get_mut().insert(i as u32, chunk);
         }
         c.size = data.len();
-        (*mtime, *ctime) = (now, now);
+        c.valid = c.valid.min(data.len());
+        c.cut = c.cut.min(data.len());
+        c.dirty = true;
+        self.pending += added;
+        self.written(id);
+    }
+
+    // เนื้อเปลี่ยน: เวลาแก้ไขเป็นตอนนี้
+    fn written(&mut self, id: Id) {
+        let now = now();
+        if let Some(n) = self.nodes.get_mut(&id) {
+            (n.mtime, n.ctime) = (now, now);
+        }
         self.changed(id);
+    }
+
+    // เขียนลงชิ้นเดียว ตั้งแต่ไบต์ at ของไฟล์ (bytes ต้องไม่ข้ามชิ้น) คืน false = ต้องอ่านชิ้นนี้จากดิสก์ก่อน (page_in) แล้วเรียกใหม่
+    fn poke(&mut self, id: Id, at: usize, bytes: &[u8]) -> Result<bool, FsError> {
+        let (i, from) = ((at / CHUNK) as u32, at % CHUNK);
+        let end = from + bytes.len();
+        let c = self.file(id)?;
+        let on_disk = c.on_disk(i);
+        let here = c.chunks.borrow().contains_key(&i);
+        if !here && on_disk > 0 && (from > 0 || end < on_disk) {
+            return Ok(false); // แก้แค่บางส่วน ที่เหลือของชิ้นอยู่บนดิสก์
+        }
+        let (was, dirty) = c.chunks.borrow().get(&i).map_or((0, false), |chunk| (chunk.data.len(), chunk.dirty));
+        let new = on_disk_size(was.max(end)) - if dirty { on_disk_size(was) } else { 0 };
+        if new > 0 && !self.disk_room(new as usize) {
+            return Err(FsError::DiskFull);
+        }
+        if !self.make_room(2 * CHUNK) {
+            return Err(FsError::TooBig);
+        }
+        self.clock.set(self.clock.get() + 1);
+        let tick = self.clock.get();
+        let Some(Node { body: Body::File(c), .. }) = self.nodes.get_mut(&id) else { return Err(FsError::NotFound) };
+        let chunk = c.chunks.get_mut().entry(i).or_insert_with(|| Chunk { data: Data::default(), dirty: false, used: Cell::new(tick) });
+        // make_mut: ถ้ากำลังบันทึกชิ้นนี้อยู่ ได้สำเนา 64 KB มาแก้แทน ของที่กำลังลงดิสก์ไม่เพี้ยน
+        let data = Arc::make_mut(&mut chunk.data);
+        if from == data.len() {
+            data.extend_from_slice(bytes);
+        } else {
+            if end > data.len() {
+                data.resize(end, 0);
+            }
+            data[from..end].copy_from_slice(bytes);
+        }
+        chunk.dirty = true;
+        chunk.used.set(tick);
+        c.size = c.size.max(at + bytes.len());
+        c.dirty = true;
+        self.pending += new;
+        self.written(id);
+        Ok(true)
+    }
+
+    // ตัดหรือขยายไฟล์ คืน false = ต้องอ่านชิ้นท้ายจากดิสก์ก่อน (page_in)
+    fn set_size(&mut self, id: Id, size: usize) -> Result<bool, FsError> {
+        let c = self.file(id)?;
+        let last = (size / CHUNK) as u32;
+        let rest = size % CHUNK;
+        if size < c.size && rest > 0 && rest < c.on_disk(last) && !c.chunks.borrow().contains_key(&last) {
+            return Ok(false);
+        }
+        let mut new = 0;
+        let Some(Node { body: Body::File(c), .. }) = self.nodes.get_mut(&id) else { return Err(FsError::NotFound) };
+        if size < c.size {
+            let chunks = c.chunks.get_mut();
+            chunks.retain(|i, _| *i < last || *i == last && rest > 0);
+            // ชิ้นท้ายที่เหลือบางส่วนต้องเขียนใหม่ ให้ท้าย block บนดิสก์เป็นศูนย์จริง
+            if let Some(chunk) = chunks.get_mut(&last).filter(|chunk| chunk.data.len() > rest) {
+                Arc::make_mut(&mut chunk.data).truncate(rest);
+                new = if chunk.dirty { 0 } else { on_disk_size(rest) };
+                chunk.dirty = true;
+            }
+            c.valid = c.valid.min(size);
+            c.cut = c.cut.min(size);
+        }
+        c.size = size;
+        c.dirty = true;
+        self.pending += new;
+        self.written(id);
+        Ok(true)
+    }
+
+    // สำเนาที่ใช้ชิ้นเดียวกันใน RAM จนกว่าจะมีใครแก้
+    fn duplicate(&self, id: Id) -> Result<Content, FsError> {
+        let size = self.file(id)?.size;
+        let mut new = Content { size, ..Content::new() };
+        for i in 0..size.div_ceil(CHUNK) as u32 {
+            let data = self.chunk(id, i)?;
+            if !data.is_empty() {
+                new.chunks.get_mut().insert(i, Chunk { data, dirty: true, used: Cell::new(self.clock.get()) });
+            }
+        }
+        Ok(new)
     }
 
     // ---------- เดินตาม path ----------
@@ -992,7 +1190,7 @@ impl RamFs {
 
     // เนื้อไฟล์ที่อยู่ใน RAM ตอนนี้
     pub fn cached_bytes(&self) -> usize {
-        self.nodes.values().map(|n| if let Body::File(c) = &n.body { c.data.borrow().as_ref().map_or(0, |d| d.len()) } else { 0 }).sum()
+        self.nodes.values().map(|n| if let Body::File(c) = &n.body { c.chunks.borrow().values().map(|chunk| chunk.data.len()).sum() } else { 0 }).sum()
     }
 
     // ---------- แก้ไข ----------
@@ -1013,7 +1211,7 @@ impl RamFs {
         self.next += 1;
         self.links += matches!(body, Body::Link(_)) as usize;
         self.pending += 1024; // inode + ชื่อ
-        self.nodes.insert(id, Node { ino: 0, meta, names: 0, atime: now, mtime: now, ctime: now, body });
+        self.nodes.insert(id, Node { ino: 0, meta, names: 0, opens: 0, atime: now, mtime: now, ctime: now, body });
         self.changed(id);
         id
     }
@@ -1050,7 +1248,7 @@ impl RamFs {
     fn let_go(&mut self, id: Id) {
         let mut todo = alloc::vec![id];
         while let Some(id) = todo.pop() {
-            if self.nodes.get(&id).is_none_or(|n| n.names > 0) {
+            if self.nodes.get(&id).is_none_or(|n| n.names > 0 || n.opens > 0) {
                 continue;
             }
             let Some(n) = self.nodes.remove(&id) else { continue };
@@ -1092,7 +1290,7 @@ impl RamFs {
         if !self.has_room(0) {
             return Err(FsError::DiskFull);
         }
-        let id = self.add_node(Meta::new(&cred(), 0o644), Body::File(Content::new(Arc::new(Vec::new()))));
+        let id = self.add_node(Meta::new(&cred(), 0o644), Body::File(Content::new()));
         self.put_name(name, id);
         Ok(id)
     }
@@ -1116,20 +1314,16 @@ impl RamFs {
             return self.store(name, Arc::new(data.to_vec()));
         }
         let id = self.writable(name)?;
-        let mut all = self.content(id)?;
-        if !self.has_room(all.len() + data.len()) {
-            return Err(FsError::DiskFull);
-        }
-        // ปล่อยตัวชี้ใน node ก่อน: ถ้าไม่มีใครถืออยู่อีก make_mut จะต่อท้ายได้เลยโดยไม่ก๊อปทั้งไฟล์
-        let waiting = all.len() as u64;
-        if let Some(Node { body: Body::File(c), .. }) = self.nodes.get_mut(&id) {
-            if c.dirty {
-                c.data.replace(None);
+        let mut rest = data;
+        while !rest.is_empty() {
+            let at = self.file(id)?.size;
+            let (part, next) = rest.split_at(rest.len().min(CHUNK - at % CHUNK));
+            if self.poke(id, at, part)? {
+                rest = next;
+            } else {
+                self.chunk(id, (at / CHUNK) as u32)?;
             }
         }
-        Arc::make_mut(&mut all).extend_from_slice(data);
-        self.put_content(id, all);
-        self.pending = self.pending.saturating_sub(waiting); // ส่วนเดิมไม่ได้เขียนใหม่ทั้งหมด
         Ok(())
     }
 
@@ -1238,7 +1432,7 @@ impl RamFs {
             let body = match &self.nodes[&id].body {
                 Body::Dir(_) => Body::Dir(BTreeMap::new()),
                 Body::Link(target) => Body::Link(target.clone()),
-                Body::File(_) => Body::File(Content::new(self.content(id)?)),
+                Body::File(_) => Body::File(self.duplicate(id)?),
                 Body::Other(_) => continue,
             };
             if let Body::File(c) = &body {
@@ -1531,8 +1725,8 @@ impl RamFs {
             self.put_name(&path, id);
         }
         for (path, data) in files {
-            self.pending += data.len() as u64 + 4096;
-            let id = self.add_node(saved.get(path.as_str()).copied().unwrap_or(Meta::FILE), Body::File(Content::new(data)));
+            let id = self.add_node(saved.get(path.as_str()).copied().unwrap_or(Meta::FILE), Body::File(Content::new()));
+            self.put_content(id, data);
             self.put_name(&path, id);
         }
         let top = saved.get(".").copied().unwrap_or(Meta::DIR);
@@ -1554,7 +1748,10 @@ impl RamFs {
                     && match (&n.body, &m.body) {
                         (Body::Dir(_), Body::Dir(_)) => true,
                         (Body::Link(p), Body::Link(q)) => p == q,
-                        (Body::File(p), Body::File(q)) => p.size == q.size && self.content(x).is_ok_and(|have| other.load(q.size, &q.extents).is_ok_and(|read| *have == read)),
+                        (Body::File(p), Body::File(q)) => p.size == q.size && self.content(x).is_ok_and(|have| have.chunks(1 << 20).enumerate().all(|(i, part)| {
+                            let mut read = alloc::vec![0u8; part.len()];
+                            crate::storage::read(&q.extents, (i as u64) << 20, &mut read).is_ok() && read == part
+                        })),
                         _ => false,
                     }
             })
@@ -1645,8 +1842,8 @@ fn now() -> u32 {
 // ส่วนอื่นของ OS ใช้ฟังก์ชันด้านล่าง (read_any, write_any, ...) ซึ่งเลือกให้เองว่าไป RAM หรือดิสก์
 
 pub const MOUNT_DIR: &str = "mnt";
-// ไฟล์เดียวใหญ่สุด: ไฟล์ที่เปิดอยู่ทั้งไฟล์ต้องอยู่ใน RAM ได้ (RAM ว่างไม่พอก็ได้ error แม้ไม่ถึงเลขนี้)
-pub const MAX_FILE: usize = 1024 * 1024 * 1024;
+pub const MAX_FILE: usize = 1 << 40; // ไฟล์บนดิสก์ของเรา (จริง ๆ คือเท่าที่ดิสก์ว่าง)
+pub const MAX_WHOLE: usize = 1 << 30; // ไฟล์บน FAT: อ่าน/เขียนทั้งไฟล์ทีเดียว จึงต้องอยู่ใน RAM ได้
 
 pub enum Mount {
     List,              // "mnt" เอง: รายชื่อดิสก์
@@ -1677,7 +1874,245 @@ fn real(path: &str, last: bool) -> Cow<'_, str> {
     FS.lock().real(path, last)
 }
 
-// เนื้อทั้งไฟล์ เป็นตัวชี้ร่วมกับที่จำไว้ใน RAM (ไม่ก๊อป) ไม่ถือกุญแจ FS ระหว่างอ่านดิสก์: หน้าจอไม่ต้องรอ
+// ---------- ไฟล์ที่เปิดอยู่ ----------
+
+static CLOSED: SpinLock<Vec<Id>> = SpinLock::new(Vec::new()); // Handle ที่ปิดแล้ว รอ save() ไปนับ (ปิดได้แม้มีคนถือกุญแจ FS อยู่)
+
+struct Opened(Id);
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        CLOSED.lock().push(self.0);
+    }
+}
+
+// ไฟล์ที่โปรแกรมเปิดไว้ โปรแกรมไหนเปิดไฟล์เดียวกันก็ใช้เนื้อชุดเดียวกัน: เขียนแล้วอีกฝ่ายเห็นทันที
+pub enum Handle {
+    Disk(DiskFile),
+    Whole(SpinLock<Whole>), // ไฟล์บน FAT หรือข้อความที่สร้างขึ้น (/proc): ทั้งก้อนใน RAM เขียนกลับตอน flush
+}
+
+pub struct DiskFile(Opened);
+
+pub struct Whole {
+    path: String, // ว่าง = ไม่มีที่ให้เขียนกลับ
+    data: Data,
+    dirty: bool,
+}
+
+// เปิดไฟล์ที่มีอยู่แล้ว (ผู้เรียกตรวจสิทธิ์อ่าน/เขียนเองตามแบบที่จะใช้)
+pub fn open_handle(path: &str) -> Result<Handle, FsError> {
+    let path = &*real(path, true);
+    if is_mounted(path) {
+        return Ok(Handle::Whole(SpinLock::new(Whole { path: String::from(path), data: open_any(path)?, dirty: false })));
+    }
+    let mut fs = FS.lock();
+    if !fs.reachable(path, &cred()) {
+        return Err(FsError::Denied);
+    }
+    let id = fs.find(path).ok_or(FsError::NotFound)?;
+    fs.file(id)?;
+    if let Some(n) = fs.nodes.get_mut(&id) {
+        n.opens += 1;
+    }
+    Ok(Handle::Disk(DiskFile(Opened(id))))
+}
+
+impl Handle {
+    // ข้อความที่อยู่ใน RAM อย่างเดียว
+    pub fn text(data: Vec<u8>) -> Handle {
+        Handle::Whole(SpinLock::new(Whole { path: String::new(), data: Arc::new(data), dirty: false }))
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Handle::Disk(f) => FS.lock().file(f.0 .0).map_or(0, |c| c.size),
+            Handle::Whole(w) => w.lock().data.len(),
+        }
+    }
+
+    // อ่านตั้งแต่ไบต์ at คืนจำนวนที่ได้ (0 = เลยท้ายไฟล์)
+    pub fn read(&self, at: usize, out: &mut [u8]) -> Result<usize, FsError> {
+        match self {
+            Handle::Disk(f) => read_chunks(f.0 .0, at, out),
+            Handle::Whole(w) => {
+                let data = w.lock().data.clone();
+                let from = at.min(data.len());
+                let n = (data.len() - from).min(out.len());
+                out[..n].copy_from_slice(&data[from..from + n]);
+                Ok(n)
+            }
+        }
+    }
+
+    // เขียนตั้งแต่ไบต์ at (None = ต่อท้าย) คืน (เขียนได้กี่ไบต์, จบที่ไบต์ไหนของไฟล์)
+    pub fn write(&self, at: Option<usize>, bytes: &[u8]) -> Result<(usize, usize), FsError> {
+        match self {
+            Handle::Disk(f) => write_chunks(f.0 .0, at, bytes),
+            Handle::Whole(w) => {
+                let mut w = w.lock();
+                let from = at.unwrap_or(w.data.len());
+                let end = from.saturating_add(bytes.len());
+                if end > MAX_WHOLE || end > w.data.len() && !FS.lock().make_room(2 * end) {
+                    return Err(FsError::TooBig);
+                }
+                let data = own(&mut w.data)?;
+                if end > data.len() {
+                    data.resize(end, 0);
+                }
+                data[from..end].copy_from_slice(bytes);
+                w.dirty = true;
+                Ok((bytes.len(), end))
+            }
+        }
+    }
+
+    pub fn set_len(&self, size: usize) -> Result<(), FsError> {
+        match self {
+            Handle::Disk(_) if size > MAX_FILE => Err(FsError::TooBig),
+            Handle::Disk(f) => loop {
+                if FS.lock().set_size(f.0 .0, size)? {
+                    return Ok(());
+                }
+                page_in(f.0 .0, (size / CHUNK) as u32)?;
+            },
+            Handle::Whole(w) => {
+                let mut w = w.lock();
+                if size > MAX_WHOLE || size > w.data.len() && !FS.lock().make_room(2 * size) {
+                    return Err(FsError::TooBig);
+                }
+                own(&mut w.data)?.resize(size, 0);
+                w.dirty = true;
+                Ok(())
+            }
+        }
+    }
+
+    // ไฟล์บน FAT: เขียนกลับ (ไฟล์บนดิสก์ของเรา ทุกคนเห็นตั้งแต่ตอน write แล้ว)
+    pub fn flush(&self) -> Result<(), FsError> {
+        let Handle::Whole(w) = self else { return Ok(()) };
+        let (path, data) = {
+            let mut w = w.lock();
+            if !core::mem::take(&mut w.dirty) || w.path.is_empty() {
+                return Ok(());
+            }
+            (w.path.clone(), w.data.clone())
+        };
+        store_any(&path, data)
+    }
+
+    // ข้อมูลของไฟล์นี้ แม้ชื่อเปลี่ยนหรือถูกลบไปแล้ว (fstat)
+    pub fn stat(&self) -> Option<Entry> {
+        let Handle::Disk(f) = self else { return None };
+        FS.lock().entry("", f.0 .0)
+    }
+
+    // ไฟล์บน FAT ถูกเปลี่ยนชื่อ (หรือลบ: to ว่าง) ตอนปิดต้องเขียนกลับให้ถูกที่
+    pub fn moved(&self, to: &str) {
+        if let Handle::Whole(w) = self {
+            w.lock().path = String::from(to);
+        }
+    }
+}
+
+// อ่านชิ้นที่ i จากดิสก์เข้า RAM โดยไม่ถือกุญแจ FS ระหว่างรอดิสก์ อ่านไล่กันมา = เผื่อชิ้นถัดไปด้วย (read-ahead)
+fn page_in(id: Id, i: u32) -> Result<Data, FsError> {
+    loop {
+        let (count, bytes, extents, valid) = {
+            let fs = FS.lock();
+            let c = fs.file(id)?;
+            if let Some(data) = fs.cached(c, i) {
+                return Ok(data);
+            }
+            let chunks = c.chunks.borrow();
+            let most = if i == 0 || chunks.contains_key(&(i - 1)) { 16 } else { 1 };
+            let count = (0..most).take_while(|k| c.on_disk(i + k) > 0 && !chunks.contains_key(&(i + k))).count();
+            let bytes = (0..count).map(|k| c.on_disk(i + k as u32)).sum::<usize>();
+            if !fs.make_room(bytes + CHUNK) {
+                return Err(FsError::TooBig);
+            }
+            (count, bytes, c.extents.clone(), c.valid)
+        };
+        let mut data = alloc::vec![0u8; bytes];
+        crate::storage::read(&extents, i as u64 * CHUNK as u64, &mut data).map_err(|_| FsError::DiskIo)?;
+        let mut parts: Vec<Data> = if count == 1 { alloc::vec![Arc::new(data)] } else { data.chunks(CHUNK).map(|p| Arc::new(p.to_vec())).collect() };
+        let fs = FS.lock();
+        let c = fs.file(id)?;
+        // ไฟล์ถูกบันทึกใหม่หรือถูกตัดระหว่างที่เราอ่าน: block ที่อ่านมาอาจเป็นของคนอื่นไปแล้ว อ่านใหม่
+        if !Arc::ptr_eq(&c.extents, &extents) || c.valid != valid {
+            continue;
+        }
+        parts.iter().enumerate().for_each(|(k, data)| fs.keep(c, i + k as u32, data));
+        // คนอื่นอาจเขียนชิ้นนี้ไปแล้วระหว่างนั้น: ของเขาใหม่กว่า
+        return Ok(fs.cached(c, i).unwrap_or_else(|| parts.swap_remove(0)));
+    }
+}
+
+fn read_chunks(id: Id, at: usize, out: &mut [u8]) -> Result<usize, FsError> {
+    let mut done = 0;
+    while done < out.len() {
+        let from = at + done;
+        let (i, skip) = ((from / CHUNK) as u32, from % CHUNK);
+        let (size, data) = {
+            let fs = FS.lock();
+            let c = fs.file(id)?;
+            if from >= c.size {
+                break;
+            }
+            (c.size, fs.cached(c, i))
+        };
+        let data = match data {
+            Some(data) => data,
+            None if crate::tasks::should_stop() => return Err(FsError::Stopped),
+            None => page_in(id, i)?,
+        };
+        // ก๊อปหลังปล่อยกุญแจ: Arc ในมือไม่มีใครแก้ได้
+        let n = (CHUNK - skip).min(out.len() - done).min(size - from);
+        let have = data.len().saturating_sub(skip).min(n);
+        out[done..done + have].copy_from_slice(&data[skip.min(data.len())..][..have]);
+        out[done + have..done + n].fill(0);
+        done += n;
+    }
+    Ok(done)
+}
+
+fn write_chunks(id: Id, at: Option<usize>, bytes: &[u8]) -> Result<(usize, usize), FsError> {
+    if at.is_some_and(|at| at.saturating_add(bytes.len()) > MAX_FILE) {
+        return Err(FsError::TooBig);
+    }
+    let (mut done, mut end) = (0, at.unwrap_or(0));
+    let mut tried = false;
+    while done < bytes.len() {
+        // เขียนเร็วกว่าดิสก์: พอมีของรอเขียนเกินหนึ่งในแปดของ RAM คนเขียนต้องช่วยรอ ไม่งั้น RAM หมด
+        if crate::storage::ready() && FS.lock().pending > (crate::heap::size() / 8) as u64 {
+            save();
+        }
+        let result = {
+            let mut fs = FS.lock();
+            let from = match at {
+                Some(at) => at + done,
+                None => fs.file(id)?.size, // ต่อท้าย: ดูขนาดกับเขียนในจังหวะเดียว สองโปรแกรมต่อท้ายพร้อมกันไม่ทับกัน
+            };
+            let n = (CHUNK - from % CHUNK).min(bytes.len() - done);
+            fs.poke(id, from, &bytes[done..done + n]).map(|ok| (ok, from, n))
+        };
+        match result {
+            Ok((true, from, n)) => {
+                done += n;
+                end = from + n;
+                tried = false;
+            }
+            Ok((false, from, _)) => drop(page_in(id, (from / CHUNK) as u32)?),
+            // ที่ว่างจากไฟล์ที่เพิ่งลบ หรือ RAM ของชิ้นที่รอเขียน: บันทึกให้เสร็จก่อนแล้วลองอีกครั้ง
+            Err(FsError::DiskFull | FsError::TooBig) if !tried && save() => tried = true,
+            Err(_) if done > 0 => break, // เขียนได้บางส่วน: บอกเท่าที่ได้ (กติกาของ Unix)
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((done, end))
+}
+
+// เนื้อทั้งไฟล์เป็นก้อนเดียว ไม่ถือกุญแจ FS ระหว่างอ่านดิสก์: หน้าจอไม่ต้องรอ
 pub fn open_any(path: &str) -> Result<Data, FsError> {
     let path = &*real(path, true);
     match mounted(path) {
@@ -1685,33 +2120,24 @@ pub fn open_any(path: &str) -> Result<Data, FsError> {
         Some(Mount::In(v, inner)) => return crate::fat::read_file(v, &inner).map(Arc::new),
         None => {}
     }
-    loop {
-        let (id, size, extents) = {
-            let fs = FS.lock();
-            fs.check(path, R)?;
-            let id = fs.find(path).ok_or(FsError::NotFound)?;
-            let c = fs.file(id)?;
-            if c.data.borrow().is_some() || c.size <= SMALL {
-                return fs.content(id); // อยู่ใน RAM แล้ว หรือเล็กจนอ่านเลยเร็วกว่า
-            }
-            if !fs.make_room(c.size) {
-                return Err(FsError::TooBig);
-            }
-            (id, c.size, c.extents.clone())
-        };
-        let mut data = alloc::vec![0u8; size];
-        for (i, part) in data.chunks_mut(1 << 20).enumerate() {
-            if crate::tasks::should_stop() {
-                return Err(FsError::Stopped);
-            }
-            crate::storage::read(&extents, (i as u64) << 20, part).map_err(|_| FsError::DiskIo)?;
+    let size = {
+        let fs = FS.lock();
+        fs.check(path, R)?;
+        let id = fs.find(path).ok_or(FsError::NotFound)?;
+        let size = fs.file(id)?.size;
+        if size <= CHUNK {
+            return fs.content(id); // ชิ้นเดียว: อ่านเลยเร็วกว่า
         }
-        let data = Arc::new(data);
-        // ไฟล์ถูกแก้ระหว่างที่เราอ่าน: block ที่อ่านมาอาจเป็นของคนอื่นไปแล้ว อ่านใหม่
-        if FS.lock().keep(id, &extents, &data) {
-            return Ok(data);
+        if !fs.make_room(size) {
+            return Err(FsError::TooBig);
         }
-    }
+        size
+    };
+    let file = open_handle(path)?;
+    let mut data = alloc::vec![0u8; size];
+    let n = file.read(0, &mut data)?;
+    data.truncate(n);
+    Ok(Arc::new(data))
 }
 
 // เหมือน open_any แต่ได้สำเนาของเราเอง เอาไปแก้ต่อได้
@@ -1739,6 +2165,38 @@ pub fn size_of(path: &str) -> usize {
     fs.tree(path).iter().filter_map(|p| fs.find(p)).filter_map(|id| fs.file(id).ok()).map(|c| c.size).sum()
 }
 pub const QUICK: usize = 8 << 20; // ก๊อปไม่เกินนี้ทำทันทีได้
+const WARM: usize = 32 << 20; // ก๊อปไม่เกินนี้อ่านเข้า RAM ทั้งหมดก่อนแล้วทำทีเดียว
+
+// ก๊อปไฟล์เดียวทีละ 1 MB: ใหญ่กว่า RAM ก็ได้ (ปลายทางบน FAT ยังต้องอยู่ใน RAM ทั้งไฟล์)
+fn copy_file(from: &str, to: &str) -> Result<(), FsError> {
+    if is_mounted(&real(from, true)) || is_mounted(&real(to, true)) {
+        return store_any(to, open_any(from)?);
+    }
+    FS.lock().check(from, R)?;
+    if *real(from, true) == *real(to, true) {
+        return Ok(());
+    }
+    let source = open_handle(from)?;
+    write_any(to, &[])?;
+    let target = open_handle(to)?;
+    let mode = FS.lock().stat(from)?.meta.mode & 0o755;
+    let _ = FS.lock().chmod(to, mode);
+    let mut buffer = alloc::vec![0u8; 1 << 20];
+    let mut at = 0;
+    loop {
+        if crate::tasks::should_stop() {
+            return Err(FsError::Stopped);
+        }
+        let n = source.read(at, &mut buffer)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if target.write(Some(at), &buffer[..n])?.0 < n {
+            return Err(FsError::DiskFull);
+        }
+        at += n;
+    }
+}
 
 // อ่านทุกไฟล์ใต้ path เข้า RAM ไว้ก่อน (ก่อนสั่ง RamFs::copy ซึ่งถือกุญแจ FS ตลอดที่ทำ)
 pub fn warm(path: &str) {
@@ -1868,7 +2326,7 @@ pub fn copy_any(from: &str, to: &str) -> Result<usize, FsError> {
         return Err(FsError::Stopped);
     }
     // อยู่ดิสก์ของเราทั้งคู่: ใช้เนื้อก้อนเดียวกันใน RAM ไม่ต้องก๊อปจริง
-    if !is_mounted(&real(from, true)) && !is_mounted(&real(to, true)) && !FS.lock().exists(to) {
+    if !is_mounted(&real(from, true)) && !is_mounted(&real(to, true)) && !FS.lock().exists(to) && size_of(from) <= WARM {
         warm(&real(from, true));
         let mut fs = FS.lock();
         let count = fs.tree(&fs.real(from, true)).len();
@@ -1876,7 +2334,7 @@ pub fn copy_any(from: &str, to: &str) -> Result<usize, FsError> {
     }
     let is_dir = FS.lock().is_dir(from);
     if !is_dir {
-        store_any(to, open_any(from)?)?;
+        copy_file(from, to)?;
         return Ok(1);
     }
     if to == from || to.starts_with(&alloc::format!("{}/", from)) {

@@ -957,7 +957,7 @@ pub fn read_file(volume: usize, path: &str) -> Result<Vec<u8>, FsError> {
         let (size, chain) = v.open_file(path)?;
         (size, chain, v.cluster_bytes())
     };
-    if size > crate::fs::MAX_FILE {
+    if size > crate::fs::MAX_WHOLE {
         return Err(FsError::TooBig);
     }
     let needed = (size + per - 1) / per;
