@@ -21,7 +21,7 @@ $code = $LASTEXITCODE
 Pop-Location
 if ($code -ne 0) { throw "user programs build failed" }
 New-Item -ItemType Directory -Force user\out | Out-Null
-foreach ($program in "hello", "count", "crash", "spinner") {
+foreach ($program in "hello", "count", "crash", "spinner", "calculator", "calendar", "clock") {
     & $lld -flavor gnu -T user\user.ld --gc-sections --strip-all -e _start `
         -o "user\out\$program.elf" "user\target\x86_64-unknown-linux-gnu\release\lib$program.a"
     if ($LASTEXITCODE -ne 0) { throw "linking user program $program failed" }

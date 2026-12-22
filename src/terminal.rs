@@ -101,7 +101,7 @@ Disks: mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writin
 Sound (PC speaker): beep [HZ] [MS], play [NOTES]  e.g. play C D E F G:2 - C5
 User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint (C), lua [FILE]  or  run FILE [ARGS]  (Ctrl+C stops)
-Apps: cal [M Y], calendar, clock, wallpaper [NAME]
+Apps: store (App Store), cal [M Y], wallpaper [NAME]
 Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], browser [URL], web [URL]
 Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears
 Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
@@ -111,7 +111,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
     "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "mount",
-    "crashjob", "panicjob", "cal", "calendar", "clock", "wallpaper",
+    "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "web",
 ];
 
@@ -121,10 +121,9 @@ const MAX_HISTORY: usize = 100;
 // สิ่งที่ terminal ขอให้ desktop ทำแทน (terminal เปิดหน้าต่างเองไม่ได้ เพราะอยู่ข้างใน desktop)
 pub enum Request {
     Edit(String),
-    Calculator,
     TaskManager,
-    Calendar,
-    Clock,
+    App(String), // เปิดแอปที่ติดตั้งจาก App Store (ไม่มี = พาไปที่ร้าน)
+    Store,
     Wallpaper(usize),
     Browser(Option<String>),
     Web(Option<String>), // แอป Web (เว็บหน้าตาจริงผ่าน webhost)
@@ -1157,7 +1156,7 @@ impl Terminal {
             }
             "calc" => {
                 if args.is_empty() {
-                    self.request = Some(Request::Calculator);
+                    self.request = Some(Request::App(String::from("calculator")));
                 } else {
                     // ใช้ตัวคำนวณเดียวกับแอป Calculator
                     match crate::calc::evaluate(args) {
@@ -1173,8 +1172,8 @@ impl Terminal {
             }
             "mem" => self.mem(),
             "ps" => self.ps(),
-            "calendar" => self.request = Some(Request::Calendar),
-            "clock" => self.request = Some(Request::Clock),
+            "calendar" | "clock" | "calculator" => self.request = Some(Request::App(String::from(command))),
+            "store" | "appstore" => self.request = Some(Request::Store),
             "cal" => self.cal(args),
             "wallpaper" => {
                 if args.is_empty() {
@@ -1360,6 +1359,7 @@ impl Terminal {
             }
             // ชื่อโปรแกรมที่มากับ OS พิมพ์ตรง ๆ ได้ (แบบ /bin ของ Unix)
             _ if crate::programs::find(command).is_some() => self.start_program(command, line),
+            _ if crate::apps::installed().iter().any(|a| a.id == command) => self.request = Some(Request::App(String::from(command))),
             _ => {
                 self.color = Color::Red;
                 let _ = writeln!(self, "{}: command not found", command);

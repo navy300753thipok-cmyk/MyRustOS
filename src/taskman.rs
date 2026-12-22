@@ -212,7 +212,7 @@ impl TaskManager {
             .map(|w| Row { id: Some(Id::Window(w.slot)), icon: Some(w.icon), name: w.title.clone(), state: String::from("open"), cpu: None, memory: None })
             .collect();
         let alive = |t: &&TaskInfo| !matches!(t.state, State::Done(_));
-        apps.extend(self.tasks.iter().filter(|t| t.user).filter(alive).map(|t| Row { icon: Some((Rgb(110, 90, 200), 'C')), ..task_row(t) }));
+        apps.extend(self.tasks.iter().filter(|t| t.user).filter(alive).map(|t| Row { icon: Some(crate::apps::icon_of(t.name.as_str()).unwrap_or((Rgb(110, 90, 200), 'C'))), ..task_row(t) }));
         let mut background: Vec<Row> = self.tasks.iter().filter(|t| !t.user && t.name.as_str() != "idle").filter(alive).map(task_row).collect();
         self.sort_rows(&mut apps);
         self.sort_rows(&mut background);
@@ -444,9 +444,8 @@ impl TaskManager {
             if self.tab == Tab::Processes {
                 heat(c, columns[2].2, 86, row.cpu.unwrap_or(0));
                 heat(c, columns[3].2, 126, (row.memory.unwrap_or(0) as u64 * 100 / self.memory.size.max(1) as u64) as u32);
-                if let Some((color, letter)) = row.icon {
-                    c.fill_rect(Rect::new(x + 20, ry + 3, 16, 16), color);
-                    c.draw_char(x + 24, ry + 3, letter as u8, WHITE, None);
+                if let Some(icon) = row.icon {
+                    crate::desktop::draw_icon(c, x + 20, ry + 3, 16, icon);
                 }
                 let room = columns[1].2 - 60;
                 c.draw_text(x + 44, ry + 3, &crate::desktop::fit_text(&row.name, room), TEXT);

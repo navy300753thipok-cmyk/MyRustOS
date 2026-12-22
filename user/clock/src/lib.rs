@@ -1,12 +1,15 @@
-// clock.rs — นาฬิกาเข็ม + นาฬิกาจับเวลา (stopwatch)
+// clock — แอปนาฬิกา (ติดตั้งจาก App Store): นาฬิกาเข็ม + นาฬิกาจับเวลา (stopwatch)
 //
 // เข็มนาฬิกาต้องใช้ sin/cos หามุม แต่ core ของ Rust (ไม่มี std) ไม่มีให้ เราจึงเขียนเอง
 // ด้วยอนุกรมเทย์เลอร์: sin x = x - x³/3! + x⁵/5! - x⁷/7! + ... (ยิ่งบวกหลายพจน์ยิ่งแม่น)
 // stopwatch นับจาก timer interrupt (100 ครั้ง/วินาที) จึงละเอียด 1/100 วินาที
 
-use crate::gfx::{text_width, Canvas, Rect, Rgb};
-use crate::keyboard::Key;
-use crate::rtc::{self, DateTime};
+#![no_std]
+extern crate alloc;
+
+use ui::gfx::{text_width, Canvas, Rect, Rgb};
+use ui::keyboard::Key;
+use ui::rtc::{self, DateTime};
 use alloc::format;
 
 pub const PIXEL_WIDTH: i32 = 300;
@@ -81,7 +84,7 @@ pub struct Clock {
 
 impl Clock {
     pub fn new() -> Clock {
-        let now = crate::pic::ticks();
+        let now = ui::pic::ticks();
         Clock { time: rtc::now(), now, last_read: now, running: false, started: 0, accumulated: 0, last_drawn: 0 }
     }
 
@@ -194,4 +197,24 @@ impl Clock {
         c.fill_rect(Rect::new(ox + reset.x, oy + reset.y, reset.w, reset.h), BUTTON);
         c.draw_text(ox + reset.x + (reset.w - text_width("Reset")) / 2, oy + reset.y + 6, "Reset", TEXT);
     }
+}
+
+impl ui::App for Clock {
+    fn key(&mut self, key: Key) {
+        Clock::key(self, key)
+    }
+    fn click(&mut self, x: i32, y: i32) {
+        Clock::click(self, x, y)
+    }
+    fn update(&mut self, now: u64) -> bool {
+        Clock::update(self, now)
+    }
+    fn draw(&self, c: &mut Canvas) {
+        Clock::draw(self, c, 0, 0)
+    }
+}
+
+#[no_mangle]
+fn main() -> i32 {
+    ui::run("Clock", PIXEL_WIDTH, PIXEL_HEIGHT, Clock::new())
 }

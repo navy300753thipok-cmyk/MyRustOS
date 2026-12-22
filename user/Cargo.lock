@@ -3,6 +3,30 @@
 version = 4
 
 [[package]]
+name = "calculator"
+version = "1.0.0"
+dependencies = [
+ "rt",
+ "ui",
+]
+
+[[package]]
+name = "calendar"
+version = "1.0.0"
+dependencies = [
+ "rt",
+ "ui",
+]
+
+[[package]]
+name = "clock"
+version = "1.0.0"
+dependencies = [
+ "rt",
+ "ui",
+]
+
+[[package]]
 name = "count"
 version = "0.1.0"
 dependencies = [
@@ -29,6 +53,13 @@ version = "0.1.0"
 
 [[package]]
 name = "spinner"
+version = "0.1.0"
+dependencies = [
+ "rt",
+]
+
+[[package]]
+name = "ui"
 version = "0.1.0"
 dependencies = [
  "rt",

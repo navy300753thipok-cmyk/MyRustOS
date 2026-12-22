@@ -55,6 +55,7 @@ struct Surface {
     title_changed: bool,
     dirty: Rect, // ส่วนที่เปลี่ยนตั้งแต่ desktop วาดครั้งล่าสุด (พิกัดในหน้าต่าง)
     events: VecDeque<Event>,
+    fixed: bool, // ผู้ใช้ปรับขนาดไม่ได้ (เช่นเครื่องคิดเลข)
     shown: bool, // desktop เปิดหน้าต่างให้แล้ว
 }
 
@@ -64,7 +65,7 @@ const MAX_EVENTS: usize = 256;
 
 // ---------- ฝั่งโปรแกรม (เรียกจาก system call) ----------
 
-pub fn create(pid: u32, w: i32, h: i32, title: &str) -> i64 {
+pub fn create(pid: u32, w: i32, h: i32, title: &str, fixed: bool) -> i64 {
     if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) {
         return -22;
     }
@@ -83,6 +84,7 @@ pub fn create(pid: u32, w: i32, h: i32, title: &str) -> i64 {
         title_changed: false,
         dirty: Rect::new(0, 0, w, h),
         events: VecDeque::new(),
+        fixed,
         shown: false,
     });
     id as i64
@@ -164,12 +166,21 @@ pub fn forget(pid: u32) {
 
 // ---------- ฝั่ง desktop ----------
 
-// หน้าต่างที่โปรแกรมสร้างแต่ desktop ยังไม่ได้เปิด: (id, กว้าง, สูง, ชื่อ)
-pub fn take_new() -> Vec<(u32, i32, i32, String)> {
+// หน้าต่างที่โปรแกรมสร้างแต่ desktop ยังไม่ได้เปิด
+pub struct NewWindow {
+    pub id: u32,
+    pub pid: u32,
+    pub w: i32,
+    pub h: i32,
+    pub title: String,
+    pub fixed: bool,
+}
+
+pub fn take_new() -> Vec<NewWindow> {
     let mut out = Vec::new();
     for s in SURFACES.lock().iter_mut().filter(|s| !s.shown) {
         s.shown = true;
-        out.push((s.id, s.w, s.h, s.title.clone()));
+        out.push(NewWindow { id: s.id, pid: s.pid, w: s.w, h: s.h, title: s.title.clone(), fixed: s.fixed });
     }
     out
 }

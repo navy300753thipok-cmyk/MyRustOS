@@ -1,0 +1,12 @@
+[package]
+name = "calendar"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+rt = { path = "../rt" }
+ui = { path = "../ui" }

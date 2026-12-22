@@ -1,0 +1,146 @@
+// calendar — แอปปฏิทิน (ติดตั้งจาก App Store)
+#![no_std]
+extern crate alloc;
+
+// calendar.rs อ้างถึง crate::rtc: ที่นี่คือ rtc ของ ui
+use ui::rtc;
+#[allow(dead_code)]
+#[path = "../../../src/calendar.rs"]
+mod days;
+
+use alloc::format;
+use days::{days_in_month, first_weekday, MONTHS};
+use ui::gfx::{text_width, Canvas, Rect, Rgb};
+use ui::keyboard::Key;
+
+const DAY_HEADERS: [&str; 7] = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+
+const MARGIN: i32 = 12;
+const CELL_W: i32 = 44;
+const CELL_H: i32 = 36;
+const HEADER: i32 = 44;
+const DAYS_ROW: i32 = 24;
+pub const PIXEL_WIDTH: i32 = MARGIN * 2 + CELL_W * 7;
+pub const PIXEL_HEIGHT: i32 = HEADER + DAYS_ROW + CELL_H * 6 + 30;
+
+const BACKGROUND: Rgb = Rgb(246, 246, 248);
+const TEXT: Rgb = Rgb(30, 30, 36);
+const DIM: Rgb = Rgb(130, 130, 140);
+const WEEKEND: Rgb = Rgb(200, 60, 60);
+const ACCENT: Rgb = Rgb(53, 132, 228);
+const BUTTON: Rgb = Rgb(225, 225, 232);
+
+pub struct Calendar {
+    year: u16,
+    month: u8,
+}
+
+impl Calendar {
+    pub fn new() -> Calendar {
+        let today = rtc::now();
+        Calendar { year: today.year, month: today.month }
+    }
+
+    fn previous(&mut self) {
+        if self.month == 1 {
+            self.month = 12;
+            self.year -= 1;
+        } else {
+            self.month -= 1;
+        }
+    }
+
+    fn next(&mut self) {
+        if self.month == 12 {
+            self.month = 1;
+            self.year += 1;
+        } else {
+            self.month += 1;
+        }
+    }
+
+    pub fn key(&mut self, key: Key) {
+        match key {
+            Key::Left | Key::PageUp => self.previous(),
+            Key::Right | Key::PageDown => self.next(),
+            Key::Up => self.year -= 1,
+            Key::Down => self.year += 1,
+            Key::Home | Key::Char('t') | Key::Char('T') => *self = Calendar::new(),
+            _ => {}
+        }
+    }
+
+    pub fn click(&mut self, x: i32, y: i32) {
+        if y < HEADER {
+            if x < MARGIN + 40 {
+                self.previous();
+            } else if x > PIXEL_WIDTH - MARGIN - 40 {
+                self.next();
+            }
+        } else if y > PIXEL_HEIGHT - 30 {
+            *self = Calendar::new(); // คลิกแถบล่าง = กลับมาเดือนนี้
+        }
+    }
+
+    pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
+        c.fill_rect(Rect::new(x, y, PIXEL_WIDTH, PIXEL_HEIGHT), BACKGROUND);
+
+        // หัว: ปุ่ม < ชื่อเดือน ปี >
+        let prev = Rect::new(x + MARGIN, y + 8, 32, 28);
+        let next = Rect::new(x + PIXEL_WIDTH - MARGIN - 32, y + 8, 32, 28);
+        c.fill_rect(prev, BUTTON);
+        c.fill_rect(next, BUTTON);
+        c.draw_text(prev.x + 12, prev.y + 6, "<", TEXT);
+        c.draw_text(next.x + 12, next.y + 6, ">", TEXT);
+        let title = format!("{} {}", MONTHS[self.month as usize - 1], self.year);
+        c.draw_text(x + (PIXEL_WIDTH - text_width(&title)) / 2, y + 14, &title, TEXT);
+
+        let grid_x = x + MARGIN;
+        for (i, name) in DAY_HEADERS.iter().enumerate() {
+            let color = if i == 0 || i == 6 { WEEKEND } else { DIM };
+            c.draw_text(grid_x + i as i32 * CELL_W + (CELL_W - 16) / 2, y + HEADER + 2, name, color);
+        }
+
+        let today = rtc::now();
+        let first = first_weekday(self.year, self.month);
+        for day in 1..=days_in_month(self.year, self.month) {
+            let index = first + day as usize - 1;
+            let (col, row) = ((index % 7) as i32, (index / 7) as i32);
+            let cell = Rect::new(grid_x + col * CELL_W, y + HEADER + DAYS_ROW + row * CELL_H, CELL_W, CELL_H);
+            let is_today = today.year == self.year && today.month == self.month && today.day == day;
+            let label = format!("{}", day);
+            let tx = cell.x + (CELL_W - text_width(&label)) / 2;
+            if is_today {
+                c.fill_circle(cell.x + CELL_W / 2, cell.y + CELL_H / 2, 15, ACCENT);
+                c.draw_text(tx, cell.y + 10, &label, Rgb(255, 255, 255));
+            } else {
+                let color = if col == 0 || col == 6 { WEEKEND } else { TEXT };
+                c.draw_text(tx, cell.y + 10, &label, color);
+            }
+        }
+
+        let hint = "< > month   Up/Down year   T today";
+        c.draw_text(x + (PIXEL_WIDTH - text_width(hint)) / 2, y + PIXEL_HEIGHT - 24, hint, DIM);
+    }
+}
+
+impl ui::App for Calendar {
+    fn key(&mut self, key: Key) {
+        Calendar::key(self, key)
+    }
+    fn click(&mut self, x: i32, y: i32) {
+        Calendar::click(self, x, y)
+    }
+    fn update(&mut self, now: u64) -> bool {
+        let _ = now;
+        false
+    }
+    fn draw(&self, c: &mut Canvas) {
+        Calendar::draw(self, c, 0, 0)
+    }
+}
+
+#[no_mangle]
+fn main() -> i32 {
+    ui::run("Calendar", PIXEL_WIDTH, PIXEL_HEIGHT, Calendar::new())
+}

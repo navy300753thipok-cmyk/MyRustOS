@@ -575,8 +575,9 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         }
         // ---------- หน้าต่าง (usergfx.rs) ----------
         18 => {
-            let title = user_slice(c, d.min(200)).map(|t| String::from_utf8_lossy(t).into_owned()).unwrap_or_default();
-            crate::usergfx::create(pid, a as i32, b as i32, &title)
+            // d = ความยาวชื่อ (32 บิตล่าง) + บิต 32 = ขนาดตายตัว
+            let title = user_slice(c, (d & 0xFFFF_FFFF).min(200)).map(|t| String::from_utf8_lossy(t).into_owned()).unwrap_or_default();
+            crate::usergfx::create(pid, a as i32, b as i32, &title, d >> 32 & 1 != 0)
         }
         19 => {
             // pixels = ภาพทั้งหน้าต่างของโปรแกรม (u32 ต่อจุด) ขนาดดูจาก surface ในเคอร์เนลเอง
