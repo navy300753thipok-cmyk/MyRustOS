@@ -4,7 +4,7 @@
 // ถ้าตัดไฟทันทีที่ผู้ใช้สั่ง ของที่เพิ่งเซฟอาจยังไม่ถึงดิสก์ ทุก OS จึงมีข้อความ "กำลังปิดเครื่อง..." ช่วงสั้น ๆ
 // ทำในงานเบื้องหลัง: desktop ยังวาดข้อความนั้นได้ระหว่างรอ
 
-use crate::port::{outb, outw};
+use crate::port::outb;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 const IDLE: u8 = 0;
@@ -31,9 +31,14 @@ fn ask(again: bool) {
             crate::nvme::sleep();
         }
         if again {
-            outb(0x64, 0xFE); // สั่งชิปคีย์บอร์ดให้ส่งสัญญาณรีเซ็ต CPU (วิธีดั้งเดิมของเครื่อง PC)
+            // ลองทีละวิธีจากมาตรฐานที่สุด (acpi.rs) ไปหาวิธีดั้งเดิม
+            crate::acpi::reset();
+            outb(0x64, 0xFE); // สั่งชิปคีย์บอร์ดให้ส่งสัญญาณรีเซ็ต CPU
+            crate::tasks::sleep(20);
+            outb(0xCF9, 0x02); // รีจิสเตอร์รีเซ็ตของชิปเซ็ต Intel
+            outb(0xCF9, 0x06);
         } else {
-            outw(0x604, 0x2000); // พอร์ตปิดเครื่องของ QEMU (เครื่องจริงต้องใช้ ACPI ซึ่งยังไม่มี)
+            crate::acpi::turn_off();
         }
         crate::tasks::sleep(50);
         STATE.store(FAILED, Ordering::Relaxed); // ยังอยู่ตรงนี้ = สั่งแล้วไม่เกิดอะไร
@@ -51,7 +56,7 @@ pub fn message() -> Option<&'static str> {
         SAVING => Some("Saving your files, please wait..."),
         FAILED => {
             STATE.store(IDLE, Ordering::Relaxed);
-            Some("Your files are saved. This PC can't turn itself off yet: use its power button")
+            Some("Your files are saved. This PC did not turn off by itself: use its power button")
         }
         _ => None,
     }

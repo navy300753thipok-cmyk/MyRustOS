@@ -189,6 +189,10 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
             tasks::release(task);
         }
     }
+    acpi::init(multiboot_info); // วิธีปิดเครื่องของเครื่องนี้
+    if let Some(task) = tasks::spawn("powerbutton", false, acpi::watch_button) {
+        tasks::release(task);
+    }
     // งาน "smp": ปลุกคอร์อื่นของ CPU (เลือกเมนู "one core" ตอนบูตเพื่อข้าม ถ้าเครื่องไหนมีปัญหา)
     let cores = if multiboot::has_option(multiboot_info, "cores=1") { alloc::vec::Vec::new() } else { acpi::cpus(multiboot_info) };
     serial_println!("smp: firmware lists {} core(s)", cores.len());

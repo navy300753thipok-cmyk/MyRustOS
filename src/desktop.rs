@@ -1849,11 +1849,12 @@ impl Desktop {
                     let mut store_action = None;
                     let mut task_action = None;
                     let mut select = false; // กดในข้อความ = เริ่มลากเลือก
+                    let mut run = None; // ปุ่ม Run ของ Text Editor
                     if let Some(Some(win)) = self.windows.get_mut(slot) {
                         match &mut win.app {
                             App::Editor(e) => {
-                                e.press(cx, cy);
-                                select = true;
+                                select = e.press(cx, cy);
+                                run = e.run.take().map(|line| (e.name.clone(), line));
                             }
                             App::Terminal(t) => {
                                 t.press(cx, cy);
@@ -1894,6 +1895,7 @@ impl Desktop {
                     self.settings_action(settings_action);
                     self.store_action(store_action);
                     self.task_action(task_action);
+                    self.run_in_terminal(run);
                 }
                 None => {}
             }
@@ -2073,6 +2075,7 @@ impl Desktop {
             ("File", App::Editor(e)) => vec![
                 item("New window", "", MenuCmd::NewWindow(kind), true),
                 key("Save", "Ctrl+S", Key::Ctrl('s'), e.is_modified()),
+                key("Run", "Ctrl+R", Key::Ctrl('r'), e.can_run()),
                 separator(),
                 item("Close", "Ctrl+Q", MenuCmd::Close(slot), true),
             ],
@@ -2116,6 +2119,9 @@ impl Desktop {
                     key("Paste", "Ctrl+V", Key::Ctrl('v'), text_to_paste),
                     separator(),
                     key("Select all", "Ctrl+A", Key::Ctrl('a'), true),
+                    separator(),
+                    key("Find...", "Ctrl+F", Key::Ctrl('f'), true),
+                    key("Replace...", "Ctrl+H", Key::Ctrl('h'), true),
                 ]
             }
             ("Edit", App::Files(f)) => {
@@ -2560,6 +2566,7 @@ impl Desktop {
         let mut files_changed = false; // ไฟล์เปลี่ยน แอป Files ต้องวาดใหม่
         let mut request_cred = crate::tasks::cred(); // คนที่สั่ง (sudo edit = root)
         let mut request = None; // terminal ขอให้เปิดแอปอื่น
+        let mut run = None; // Text Editor ขอให้รันไฟล์
         let mut area = NO_RECT;
         let mut action = None;
         let mut task_action = None;
@@ -2577,6 +2584,7 @@ impl Desktop {
                 }
                 App::Editor(e) => {
                     e.key(key);
+                    run = e.run.take().map(|line| (e.name.clone(), line));
                     close = e.wants_close;
                     files_changed = core::mem::take(&mut e.saved);
                 }
@@ -2638,6 +2646,23 @@ impl Desktop {
         }
         self.files_action(action);
         self.task_action(task_action);
+        self.run_in_terminal(run);
+    }
+
+    // รันไฟล์จาก Text Editor: (ไฟล์, คำสั่ง) ใช้ Terminal ที่ว่างอยู่ก่อน ไม่มีค่อยเปิดใหม่
+    fn run_in_terminal(&mut self, run: Option<(String, String)>) {
+        let Some((file, line)) = run else { return };
+        let dir = String::from(crate::fs::parent(&file));
+        let idle = |s: &usize| matches!(&self.windows[*s], Some(Window { app: App::Terminal(t), .. }) if t.is_idle());
+        match self.windows_of(AppKind::Terminal).into_iter().find(idle) {
+            Some(slot) => self.bring_to_front(slot),
+            None => self.open(AppKind::Terminal),
+        }
+        let Some(slot) = self.focused() else { return };
+        if let Some(Some(Window { app: App::Terminal(t), .. })) = self.windows.get_mut(slot) {
+            t.type_command(&dir, &line);
+        }
+        self.mark(self.work());
     }
 
     // Alt+Tab: กดครั้งแรกเปิดแผงรายการหน้าต่าง (เรียงตามที่ใช้ล่าสุด) กด Tab ซ้ำเลื่อนไปตัวถัดไป ปล่อย Alt = เลือก

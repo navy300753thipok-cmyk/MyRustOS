@@ -131,6 +131,15 @@ const COMMANDS: &[&str] = &[
     "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf",
 ];
 
+// ชื่อไฟล์สำหรับใส่ในบรรทัดคำสั่ง: มีช่องว่างหรืออักขระพิเศษ = ครอบด้วยเครื่องหมายคำพูด
+pub fn quoted(name: &str) -> String {
+    if name.chars().all(|c| c.is_alphanumeric() || "._-+".contains(c) || !c.is_ascii()) {
+        return String::from(name);
+    }
+    let mark = if name.contains('"') { '\'' } else { '"' };
+    alloc::format!("{}{}{}", mark, name, mark)
+}
+
 // บรรทัดนี้ต้องให้ shell จริงทำไหม: มีท่อ | (นอกเครื่องหมายคำพูด) หรือใช้ > < && ; กับคำสั่งจากชุดเครื่องมือ
 fn needs_shell(line: &str, command: &str) -> bool {
     let mut quote = None;
@@ -1206,6 +1215,20 @@ impl Terminal {
     }
 
     // ---------- รับแป้นพิมพ์ ----------
+
+    // ว่างอยู่ที่บรรทัดคำสั่ง (ไม่มีโปรแกรมรัน ไม่ได้พิมพ์ค้าง ไม่ได้ถามรหัส)
+    pub fn is_idle(&self) -> bool {
+        self.foreground.is_none() && self.line.is_empty() && self.ask.is_none() && self.checking.is_none() && self.saved.is_none()
+    }
+
+    // รันบรรทัดนี้ในโฟลเดอร์นี้เหมือนผู้ใช้พิมพ์เอง (ปุ่ม Run ของ Text Editor): เห็นคำสั่ง อยู่ในประวัติ กดขึ้นเพื่อรันซ้ำได้
+    pub fn type_command(&mut self, dir: &str, line: &str) {
+        let go = if self.cwd == dir { None } else { Some(alloc::format!("cd /{}", dir)) };
+        for text in go.iter().map(|g| g.as_str()).chain([line]) {
+            text.chars().for_each(|c| self.key(Key::Char(c)));
+            self.key(Key::Char('\n'));
+        }
+    }
 
     pub fn key(&mut self, key: Key) {
         // Shift+PageUp/PageDown/Home/End เลื่อนดูของเก่า (ตอนไม่มีโปรแกรมใช้จออยู่ ไม่ต้องกด Shift ก็ได้)

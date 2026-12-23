@@ -5,6 +5,7 @@
 //   Backspace ที่ต้นบรรทัด = ต่อบรรทัดนี้เข้ากับบรรทัดบน
 // - จอแสดงได้ VIEW_ROWS x VIEW_COLS ตัวอักษร ถ้าไฟล์ยาว/กว้างกว่านั้น เลื่อน "หน้าต่างมอง" (top, left) ตามเคอร์เซอร์
 // - ปุ่ม: ลูกศร Home End PageUp PageDown, Ctrl+S บันทึก, Ctrl+Q หรือ Esc ปิด (ถ้ายังไม่บันทึกต้องกดสองครั้ง)
+//   Ctrl+F ค้นหา, Ctrl+H ค้นหาและแทนที่, Ctrl+R บันทึกแล้วรันใน Terminal
 
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::gfx::{byte_at_cell, next_cluster, prev_char, prev_cluster, str_cells, Canvas, Rect, Rgb};
@@ -35,6 +36,9 @@ const STATUS_BG: Tone = crate::theme::BAR;
 const STATUS_TEXT: Tone = Tone(Rgb(235, 235, 240), Rgb(36, 36, 40));
 const STATUS_DIM: Tone = Tone(Rgb(160, 160, 170), Rgb(100, 102, 112));
 const SELECTION: Tone = crate::theme::SELECT;
+const MATCH: Tone = Tone(Rgb(96, 80, 22), Rgb(255, 232, 140)); // ทุกที่ที่ค้นเจอ
+const FIND_HEIGHT: i32 = 28; // แถบค้นหาหนึ่งแถว
+const RUN_WIDTH: i32 = 52;
 
 type Pos = (usize, usize); // (บรรทัด, ไบต์ในบรรทัด)
 
@@ -48,8 +52,34 @@ struct Snapshot {
 const UNDO_STEPS: usize = 200; // จำได้กี่ครั้ง
 const UNDO_BYTES: usize = 8 << 20; // รวมกันไม่เกิน 8 MB (ไฟล์ใหญ่ = จำได้น้อยครั้งลง)
 
+// แถบค้นหา (Ctrl+F) และแทนที่ (Ctrl+H) ใต้ข้อความ
+struct Find {
+    text: String,
+    with: String,
+    replacing: bool, // มีแถวที่สอง
+    in_with: bool,   // กำลังพิมพ์ในช่อง "แทนด้วย"
+    focus: bool,     // แป้นไปที่แถบนี้ (คลิกในข้อความ = กลับไปแก้ข้อความ)
+    fresh: bool,     // ยังไม่ได้แก้คำเดิม: พิมพ์ตัวแรก = แทนทั้งคำ
+    from: Pos,       // เคอร์เซอร์อยู่ตรงไหนตอนเปิด (พิมพ์คำค้น = หาจากตรงนี้ไป)
+    found: Vec<(usize, usize, usize)>, // ทุกที่ที่เจอ: (บรรทัด, ไบต์เริ่ม, ไบต์จบ) เรียงแล้ว
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Press {
+    Run,
+    FindField,
+    WithField,
+    Previous,
+    Next,
+    Replace,
+    ReplaceAll,
+    CloseFind,
+}
+
 pub struct Editor {
     pub name: String,
+    find: Option<Find>,
+    pub run: Option<String>, // ขอให้ desktop รันคำสั่งนี้ใน Terminal
     language: Option<Language>, // ใส่สีแบบภาษาไหน None = ไม่ใส่
     states: Vec<State>,         // สถานะของตัวแยกคำที่ต้นแต่ละบรรทัด (syntax.rs)
     lines: Vec<String>, // UTF-8 (ไทยได้) ตัวไทยกิน 3 ไบต์ จึงต้องแปลงไบต์ ↔ ช่องบนจอด้วยฟังก์ชันใน gfx
@@ -104,6 +134,8 @@ impl Editor {
         }
         let mut editor = Editor {
             name: String::from(name),
+            find: None,
+            run: None,
             language: syntax::language(name, lines.first().map_or("", |l| l.as_str())),
             states: Vec::new(),
             lines,
@@ -146,10 +178,262 @@ impl Editor {
     }
 
     pub fn key(&mut self, key: Key) {
+        match key {
+            Key::Ctrl('f') => return self.open_find(false),
+            Key::Ctrl('h') => return self.open_find(true),
+            Key::Ctrl('r') => return self.run_file(),
+            // Esc ปิดแถบค้นหาก่อน กดอีกครั้งจึงปิดหน้าต่าง
+            Key::Escape if self.find.is_some() => return self.close_find(),
+            _ => {}
+        }
+        if self.find.as_ref().is_some_and(|f| f.focus) && self.find_key(key) {
+            return;
+        }
         self.handle_key(key);
         if matches!(key, Key::Char(_) | Key::Delete | Key::Ctrl(_)) {
             self.rescan();
+            self.search();
         }
+    }
+
+    // ---------- รัน ----------
+
+    // คำสั่งที่รันไฟล์นี้ (None = ไม่ใช่โปรแกรมที่รันได้เลย)
+    fn runner(&self) -> Option<&'static str> {
+        match self.language? {
+            Language::Python => Some("python3"),
+            Language::Lua => Some("lua"),
+            Language::Shell => Some("sh"),
+            _ => None,
+        }
+    }
+
+    pub fn can_run(&self) -> bool {
+        self.runner().is_some()
+    }
+
+    fn run_file(&mut self) {
+        let Some(program) = self.runner() else {
+            self.message = String::from("Only Python, Lua and shell files can be run");
+            return;
+        };
+        self.save(); // รันจากดิสก์: ต้องเป็นรุ่นที่เห็นอยู่ และไฟล์ใหม่ต้องมีจริง
+        if self.modified || !crate::fs::FS.lock().exists(&self.name) {
+            return; // บันทึกไม่ได้ (ข้อความบอกเหตุอยู่ในแถบล่างแล้ว)
+        }
+        self.run = Some(alloc::format!("{} {}", program, crate::terminal::quoted(crate::fs::base_name(&self.name))));
+    }
+
+    // ---------- ค้นหาและแทนที่ ----------
+
+    fn open_find(&mut self, replacing: bool) {
+        let from = self.selection().map_or((self.row, self.col), |(a, _)| a);
+        // เลือกคำไว้ในบรรทัดเดียว = ค้นคำนั้นเลย ไม่งั้นใช้คำที่ค้นครั้งก่อน
+        let chosen = self.selected_text().filter(|t| !t.contains('\n'));
+        let (old, with) = self.find.take().map_or((String::new(), String::new()), |f| (f.text, f.with));
+        self.find = Some(Find { text: chosen.unwrap_or(old), with, replacing, in_with: false, focus: true, fresh: true, from, found: Vec::new() });
+        self.layout();
+        self.search();
+        self.go_from_start();
+    }
+
+    fn close_find(&mut self) {
+        // จำคำไว้ไม่ได้ถ้าทิ้งทั้งก้อน แต่เปิดใหม่มักค้นคำใหม่ หรือเลือกคำไว้ก่อน
+        self.find = None;
+        self.layout();
+    }
+
+    // หาทุกที่ที่ตรง (ไม่สนตัวเล็ก/ใหญ่ของอังกฤษ)
+    fn search(&mut self) {
+        let Some(f) = &mut self.find else { return };
+        f.found.clear();
+        let need = f.text.as_bytes();
+        if need.is_empty() {
+            return;
+        }
+        for (row, line) in self.lines.iter().enumerate() {
+            let line = line.as_bytes();
+            let mut at = 0;
+            while at + need.len() <= line.len() {
+                if line[at..at + need.len()].eq_ignore_ascii_case(need) {
+                    f.found.push((row, at, at + need.len()));
+                    at += need.len();
+                } else {
+                    at += 1;
+                }
+            }
+        }
+    }
+
+    // ส่วนที่เลือกอยู่คือที่ที่เจออันไหน
+    fn current_match(&self) -> Option<usize> {
+        let ((r1, c1), (r2, c2)) = self.selection()?;
+        self.find.as_ref()?.found.iter().position(|&m| r1 == r2 && m == (r1, c1, c2))
+    }
+
+    fn show_match(&mut self, index: usize) {
+        let Some(&(row, start, end)) = self.find.as_ref().and_then(|f| f.found.get(index)) else { return };
+        self.anchor = Some((row, start));
+        (self.row, self.col) = (row, end);
+        self.typing = false;
+        self.want_col = self.cursor_cell();
+        if row < self.top || row >= self.top + self.view_rows {
+            self.top = row.saturating_sub(self.view_rows / 2); // กระโดดไกล: ให้อยู่กลางจอ เห็นรอบ ๆ ด้วย
+        }
+        self.scroll_to_cursor();
+    }
+
+    fn go_from_start(&mut self) {
+        let Some(f) = &self.find else { return };
+        if f.found.is_empty() {
+            self.anchor = None;
+            return;
+        }
+        let i = f.found.partition_point(|&(r, c, _)| (r, c) < f.from);
+        self.show_match(i % f.found.len());
+    }
+
+    fn step(&mut self, back: bool) {
+        let count = self.find.as_ref().map_or(0, |f| f.found.len());
+        if count == 0 {
+            return;
+        }
+        let next = match self.current_match() {
+            Some(i) => if back { (i + count - 1) % count } else { (i + 1) % count },
+            None => {
+                // เคอร์เซอร์ย้ายไปที่อื่นแล้ว: นับจากตรงนั้น
+                let here = (self.row, self.col);
+                let i = self.find.as_ref().map_or(0, |f| f.found.partition_point(|&(r, c, _)| (r, c) < here));
+                if back { (i + count - 1) % count } else { i % count }
+            }
+        };
+        self.show_match(next);
+    }
+
+    fn replace_one(&mut self) {
+        if self.current_match().is_some() {
+            let with = self.find.as_ref().map_or(String::new(), |f| f.with.clone());
+            self.begin_change();
+            self.delete_selection();
+            self.insert_text(&with);
+            self.rescan();
+            self.search();
+        }
+        self.step(false);
+    }
+
+    fn replace_all(&mut self) {
+        let Some(f) = &self.find else { return };
+        let (count, with) = (f.found.len(), f.with.clone());
+        if count == 0 {
+            return;
+        }
+        let found = f.found.clone();
+        self.begin_change();
+        for &(row, start, end) in found.iter().rev() {
+            self.lines[row].replace_range(start..end, &with); // จากท้ายมาต้น ตำแหน่งที่เหลือจึงไม่เลื่อน
+        }
+        self.modified = true;
+        self.anchor = None;
+        self.col = self.col.min(self.lines[self.row].len());
+        while !self.lines[self.row].is_char_boundary(self.col) {
+            self.col -= 1;
+        }
+        self.rescan();
+        self.search();
+        self.want_col = self.cursor_cell();
+        self.scroll_to_cursor();
+        self.message = alloc::format!("Replaced {}  Ctrl+Z undo", count);
+    }
+
+    fn begin_change(&mut self) {
+        self.snapshot();
+        self.redo.clear();
+        self.typing = false;
+        self.quit_armed = false;
+    }
+
+    // แป้นขณะพิมพ์ในแถบค้นหา คืน false = ไม่ใช่ของแถบ ส่งให้ข้อความตามปกติ
+    fn find_key(&mut self, key: Key) -> bool {
+        let Some(f) = &mut self.find else { return false };
+        let in_with = f.in_with;
+        let field = if in_with { &mut f.with } else { &mut f.text };
+        let old = field.clone();
+        match key {
+            Key::Char('\n') if in_with => {
+                self.replace_one();
+                return true;
+            }
+            Key::Char('\n') => {
+                self.step(crate::keyboard::shift_held());
+                return true;
+            }
+            Key::Down | Key::Up => {
+                self.step(key == Key::Up);
+                return true;
+            }
+            Key::Char('\t') => {
+                f.in_with = f.replacing && !in_with;
+                f.fresh = true;
+                return true;
+            }
+            Key::Char('\u{8}') if f.fresh => field.clear(),
+            Key::Char('\u{8}') => drop(field.pop()),
+            Key::Char(c) if !c.is_control() => {
+                if f.fresh {
+                    field.clear();
+                }
+                field.push(c);
+            }
+            Key::Ctrl('v') => {
+                let text = crate::clipboard::get();
+                if f.fresh {
+                    field.clear();
+                }
+                field.push_str(text.lines().next().unwrap_or(""));
+            }
+            Key::Ctrl('a') => {
+                f.fresh = true;
+                return true;
+            }
+            Key::Ctrl('c' | 'x') => return true, // ช่องสั้น ๆ ไม่มีส่วนที่เลือก: อย่าไปตัดข้อความจริงโดยไม่ตั้งใจ
+            Key::Ctrl(_) => return false, // บันทึก ย้อน ทำซ้ำ ใช้ได้เหมือนเดิม
+            _ => return true,
+        }
+        f.fresh = false;
+        if !in_with && *field != old {
+            self.search();
+            self.go_from_start();
+        }
+        true
+    }
+
+    // ความสูงของแถบค้นหา (0 = ปิดอยู่)
+    fn find_height(&self) -> i32 {
+        self.find.as_ref().map_or(0, |f| if f.replacing { 2 * FIND_HEIGHT } else { FIND_HEIGHT })
+    }
+
+    // ทุกอย่างที่กดได้นอกข้อความ (นับจากมุมแอป) ใช้ที่เดียวทั้งวาดและคลิก
+    fn buttons(&self) -> Vec<(Rect, Press)> {
+        let mut out = Vec::new();
+        if self.can_run() {
+            out.push((Rect::new(self.width - RUN_WIDTH - 4, self.height - STATUS_HEIGHT + 3, RUN_WIDTH, STATUS_HEIGHT - 6), Press::Run));
+        }
+        let Some(f) = &self.find else { return out };
+        let y = self.height - STATUS_HEIGHT - self.find_height() + 3;
+        let (h, right) = (FIND_HEIGHT - 6, self.width - 6);
+        let field = Rect::new(68, y, (right - 200 - 68).max(60), h);
+        out.push((field, Press::FindField));
+        out.push((Rect::new(right - 86, y, 26, h), Press::Previous));
+        out.push((Rect::new(right - 56, y, 26, h), Press::Next));
+        out.push((Rect::new(right - 26, y, 26, h), Press::CloseFind));
+        if f.replacing {
+            let y = y + FIND_HEIGHT;
+            out.push((Rect { y, ..field }, Press::WithField));
+            out.push((Rect::new(right - 116, y, 64, h), Press::Replace));
+            out.push((Rect::new(right - 48, y, 48, h), Press::ReplaceAll));
+        }
+        out
     }
 
     fn handle_key(&mut self, key: Key) {
@@ -444,8 +728,29 @@ impl Editor {
         (row, byte_at_cell(&self.lines[row], cell))
     }
 
-    // กดเมาส์: วางเคอร์เซอร์ (Shift+คลิก = เลือกจากเคอร์เซอร์เดิมถึงตรงนี้)
-    pub fn press(&mut self, x: i32, y: i32) {
+    // กดเมาส์: วางเคอร์เซอร์ (Shift+คลิก = เลือกจากเคอร์เซอร์เดิมถึงตรงนี้) คืน true = กดในข้อความ ลากต่อเพื่อเลือกได้
+    pub fn press(&mut self, x: i32, y: i32) -> bool {
+        if y >= self.height - STATUS_HEIGHT - self.find_height() {
+            let hit = self.buttons().into_iter().find(|(r, _)| r.contains(x, y)).map(|(_, b)| b);
+            match hit {
+                Some(Press::Run) => self.run_file(),
+                Some(Press::Previous) => self.step(true),
+                Some(Press::Next) => self.step(false),
+                Some(Press::Replace) => self.replace_one(),
+                Some(Press::ReplaceAll) => self.replace_all(),
+                Some(Press::CloseFind) => self.close_find(),
+                Some(field @ (Press::FindField | Press::WithField)) => {
+                    if let Some(f) = &mut self.find {
+                        (f.focus, f.in_with, f.fresh) = (true, field == Press::WithField, false);
+                    }
+                }
+                None => {}
+            }
+            return false;
+        }
+        if let Some(f) = &mut self.find {
+            f.focus = false;
+        }
         let (row, col) = self.pos_at(x, y);
         self.typing = false; // ย้ายเคอร์เซอร์ = เริ่ม undo กลุ่มใหม่
         if crate::keyboard::shift_held() {
@@ -458,6 +763,7 @@ impl Editor {
         self.row = row;
         self.col = col;
         self.want_col = self.cursor_cell();
+        true
     }
 
     // ลากเมาส์ค้าง: เคอร์เซอร์ตามเมาส์ ส่วนที่เลือกขยายตาม
@@ -473,6 +779,11 @@ impl Editor {
     pub fn resize(&mut self, w: i32, h: i32) {
         self.width = w;
         self.height = h;
+        self.layout();
+    }
+
+    fn layout(&mut self) {
+        let (w, h) = (self.width, self.height - self.find_height());
         self.view_cols = ((w - 2 * PADDING) / GLYPH_WIDTH as i32 - GUTTER as i32).max(10) as usize;
         self.view_rows = ((h - 2 * PADDING - STATUS_HEIGHT) / GLYPH_HEIGHT as i32).max(3) as usize;
         self.scroll_to_cursor();
@@ -542,7 +853,7 @@ impl Editor {
     pub fn draw(&self, c: &mut Canvas, x: i32, y: i32, focused: bool) {
         let gw = GLYPH_WIDTH as i32;
         let gh = GLYPH_HEIGHT as i32;
-        let text_height = self.height - STATUS_HEIGHT;
+        let text_height = self.height - STATUS_HEIGHT - self.find_height();
         let gutter_width = GUTTER as i32 * gw + PADDING;
         c.fill_rect(Rect::new(x, y, self.width, text_height), PAGE.now());
         c.fill_rect(Rect::new(x, y, gutter_width, text_height), GUTTER_BG.now());
@@ -556,6 +867,15 @@ impl Editor {
             let py = y + PADDING + screen_row as i32 * gh;
             if index == self.row && focused {
                 c.fill_rect(Rect::new(gutter_width + x, py, self.width - gutter_width, gh), CURRENT_LINE.now());
+            }
+            if let Some(f) = &self.find {
+                let line = &self.lines[index];
+                let first = f.found.partition_point(|m| m.0 < index);
+                for &(_, start, end) in f.found[first..].iter().take_while(|m| m.0 == index) {
+                    let cell = |at: usize| str_cells(&line[..at]).clamp(self.left, self.left + self.view_cols) - self.left;
+                    let (from, to) = (cell(start) as i32, cell(end) as i32);
+                    c.fill_rect(Rect::new(text_x + from * gw, py, (to - from) * gw, gh), MATCH.now());
+                }
             }
             // พื้นสีฟ้าใต้ส่วนที่เลือก (บรรทัดกลาง ๆ เลือกทั้งบรรทัด + ช่องท้ายแทนตัวขึ้นบรรทัด)
             if let Some(((r1, c1), (r2, c2))) = self.selection() {
@@ -595,7 +915,7 @@ impl Editor {
                 }
             }
         }
-        if focused {
+        if focused && !self.find.as_ref().is_some_and(|f| f.focus) {
             // เคอร์เซอร์อาจอยู่นอกจอได้ถ้าเพิ่งเลื่อนด้วยล้อเมาส์ (ไม่วาด)
             if self.row >= self.top && self.row < self.top + self.view_rows {
                 let cx = text_x + (self.cursor_cell() - self.left) as i32 * gw;
@@ -605,7 +925,8 @@ impl Editor {
         }
 
         // แถบสถานะล่าง: ชื่อไฟล์ [+] = ยังไม่บันทึก, ตำแหน่งเคอร์เซอร์, ข้อความ
-        let sy = y + text_height;
+        self.draw_find(c, x, y, focused);
+        let sy = y + self.height - STATUS_HEIGHT;
         c.fill_rect(Rect::new(x, sy, self.width, STATUS_HEIGHT), STATUS_BG.now());
         let left = alloc::format!(
             "{}{}   Ln {}, Col {}",
@@ -615,7 +936,67 @@ impl Editor {
             self.cursor_cell() + 1
         );
         c.draw_text(x + 8, sy + 4, &left, STATUS_TEXT.now());
-        let message_x = x + self.width - 8 - crate::gfx::text_width(&self.message);
+        let mut right = x + self.width - 8;
+        if let Some((r, _)) = self.buttons().into_iter().find(|b| b.1 == Press::Run) {
+            let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
+            c.blend_round(r, 5, crate::theme::ACCENT, 255);
+            c.draw_text(r.x + (r.w - crate::gfx::text_width("Run")) / 2, r.y + 1, "Run", crate::gfx::Rgb(255, 255, 255));
+            right = r.x - 12;
+        }
+        let message_x = right - crate::gfx::text_width(&self.message);
         c.draw_text(message_x.max(x + 8 + crate::gfx::text_width(&left) + 16), sy + 4, &self.message, STATUS_DIM.now());
+    }
+
+    fn draw_find(&self, c: &mut Canvas, x: i32, y: i32, focused: bool) {
+        let Some(f) = &self.find else { return };
+        let top = y + self.height - STATUS_HEIGHT - self.find_height();
+        c.fill_rect(Rect::new(x, top, self.width, self.find_height()), GUTTER_BG.now());
+        c.fill_rect(Rect::new(x, top, self.width, 1), STATUS_BG.now());
+        c.draw_text(x + 10, top + 6, "Find", STATUS_DIM.now());
+        if f.replacing {
+            c.draw_text(x + 10, top + FIND_HEIGHT + 6, "Replace", STATUS_DIM.now());
+        }
+        for (r, what) in self.buttons() {
+            let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
+            let (label, dim) = match what {
+                Press::Run => continue,
+                Press::FindField | Press::WithField => {
+                    let with = what == Press::WithField;
+                    let active = focused && f.focus && f.in_with == with;
+                    let text = if with { &f.with } else { &f.text };
+                    c.fill_rect(r, PAGE.now());
+                    c.stroke_rect(r, if active { CURSOR.now() } else { STATUS_BG.now() });
+                    // คำยาวกว่าช่อง: เห็นส่วนท้าย (ที่กำลังพิมพ์)
+                    let mut from = 0;
+                    while crate::gfx::text_width(&text[from..]) > r.w - 14 {
+                        from = next_cluster(text, from);
+                    }
+                    let shown = &text[from..];
+                    let wide = crate::gfx::text_width(shown);
+                    if active && f.fresh && wide > 0 {
+                        c.fill_rect(Rect::new(r.x + 5, r.y + 3, wide + 2, r.h - 6), SELECTION.now());
+                    }
+                    c.draw_text(r.x + 6, r.y + 3, shown, TEXT.now());
+                    if active {
+                        c.fill_rect(Rect::new(r.x + 7 + wide, r.y + 4, 2, r.h - 8), CURSOR.now());
+                    }
+                    continue;
+                }
+                Press::Previous => ("<", f.found.is_empty()),
+                Press::Next => (">", f.found.is_empty()),
+                Press::Replace => ("Replace", self.current_match().is_none()),
+                Press::ReplaceAll => ("All", f.found.is_empty()),
+                Press::CloseFind => ("x", false),
+            };
+            c.fill_rect(r, STATUS_BG.now());
+            c.draw_text(r.x + (r.w - crate::gfx::text_width(label)) / 2, r.y + 3, label, if dim { GUTTER_TEXT.now() } else { STATUS_TEXT.now() });
+        }
+        let count = match (f.text.is_empty(), self.current_match()) {
+            (true, _) => String::new(),
+            _ if f.found.is_empty() => String::from("Not found"),
+            (_, Some(i)) => alloc::format!("{} of {}", i + 1, f.found.len()),
+            _ => alloc::format!("{} found", f.found.len()),
+        };
+        c.draw_text(x + self.width - 6 - 96 - crate::gfx::text_width(&count), top + 6, &count, STATUS_DIM.now());
     }
 }
