@@ -8,7 +8,6 @@
  * system call 30 decodes into our memory. The work runs in NetSurf's own task, so the desktop
  * stays smooth. Built with -DWITH_PNG -DWITH_JPEG, so image.c calls nspng_init / nsjpeg_init,
  * which this file defines.
- * Limitation: the kernel mixes transparent pixels onto white (pictures are opaque).
  */
 #include <stdbool.h>
 #include <stdlib.h>
@@ -49,12 +48,14 @@ static struct bitmap *myos_image_cache_convert(struct content *c)
 	unsigned long pixels = (unsigned long)c->width * c->height;
 	unsigned *decoded = malloc(pixels * 4);
 	if (decoded == NULL) return NULL;
-	long r = myos_image_decode(data, size, decoded, pixels * 4);
+	long r = myos_image_decode_clear(data, size, decoded, pixels * 4);
 	if (r < 0 || (int)(r & 0xffffffff) != c->width || (int)(r >> 32) != c->height) {
 		free(decoded);
 		return NULL;
 	}
-	struct bitmap *bitmap = guit->bitmap->create(c->width, c->height, BITMAP_OPAQUE);
+	unsigned clear = 0;
+	for (unsigned long i = 0; i < pixels; i++) clear |= decoded[i] >> 24;
+	struct bitmap *bitmap = guit->bitmap->create(c->width, c->height, clear ? BITMAP_NONE : BITMAP_OPAQUE);
 	if (bitmap == NULL) {
 		free(decoded);
 		return NULL;
@@ -68,7 +69,7 @@ static struct bitmap *myos_image_cache_convert(struct content *c)
 			row[x * 4 + 0] = in[x] >> 16;  /* R */
 			row[x * 4 + 1] = in[x] >> 8;   /* G */
 			row[x * 4 + 2] = in[x];        /* B */
-			row[x * 4 + 3] = 0xff;         /* A */
+			row[x * 4 + 3] = 255 - (in[x] >> 24); /* A */
 		}
 	}
 	free(decoded);

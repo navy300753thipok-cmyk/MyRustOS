@@ -719,7 +719,9 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         // พิกเซลละ 4 ไบต์แบบ 0x00RRGGBB คืน ความกว้าง | ความสูง << 32 (ทำใน task ของโปรแกรมเอง desktop ไม่สะดุด)
         30 => {
             let Some(data) = user_slice(a, b) else { return -EINVAL };
-            let image = match crate::image::decode(data) {
+            // บิตบนสุดของ out_len = ขอความใสด้วย (ไบต์บนสุดของพิกเซล = 255 - ความทึบ)
+            let (d, clear) = (d & !(1 << 63), d >> 63 != 0);
+            let image = match crate::image::decode_as(data, clear) {
                 Ok(image) => image,
                 Err(_) => return -EINVAL,
             };

@@ -130,5 +130,9 @@ static inline long myos_image_size(const void *data, unsigned long len) {
 static inline long myos_image_decode(const void *data, unsigned long len, unsigned *out, unsigned long out_len) {
     return __syscall(30, (long)data, (long)len, (long)out, (long)out_len);
 }
+/* the same, but pixels are 0xTTRRGGBB: TT = 255 - alpha, 0 = solid (an older system gives an error) */
+static inline long myos_image_decode_clear(const void *data, unsigned long len, unsigned *out, unsigned long out_len) {
+    return __syscall(30, (long)data, (long)len, (long)out, (long)(out_len | 1ul << 63));
+}
 
 #endif

@@ -25,8 +25,13 @@ type Result<T> = core::result::Result<T, &'static str>;
 
 // ดูจากไบต์แรก ๆ ("magic number") ว่าเป็นไฟล์ชนิดไหน ไม่เชื่อนามสกุลไฟล์
 pub fn decode(data: &[u8]) -> Result<Image> {
+    decode_as(data, false)
+}
+
+// clear = เก็บความใสของ PNG ไว้ (ดู pixel)
+pub fn decode_as(data: &[u8], clear: bool) -> Result<Image> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        png(data)
+        png(data, clear)
     } else if data.starts_with(&[0xFF, 0xD8]) {
         Jpeg::decode(data)
     } else if data.starts_with(b"BM") {
@@ -122,7 +127,11 @@ pub fn shrink(image: Image, max_w: usize, max_h: usize) -> Image {
 }
 
 // ผสมสีกับพื้นขาวตามความทึบ a (0 = ใส, 255 = ทึบ)
-fn on_white(r: u8, g: u8, b: u8, a: u8) -> u32 {
+// clear = ไม่ผสม เก็บความใสไว้ที่ไบต์บนสุดแทน (255 - a: พิกเซลทึบจึงเป็น 0x00RRGGBB เหมือนกันทั้งสองแบบ)
+fn pixel(r: u8, g: u8, b: u8, a: u8, clear: bool) -> u32 {
+    if clear {
+        return (255 - a as u32) << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
+    }
     let mix = |c: u8| -> u32 { (c as u32 * a as u32 + 255 * (255 - a as u32)) / 255 };
     mix(r) << 16 | mix(g) << 8 | mix(b)
 }
@@ -313,7 +322,7 @@ fn inflate_block(bits: &mut Bits, out: &mut Vec<u8>, literal: &Huffman, distance
 
 // ======================= PNG =======================
 
-fn png(data: &[u8]) -> Result<Image> {
+fn png(data: &[u8], clear: bool) -> Result<Image> {
     let mut pos = 8;
     let (mut width, mut height, mut depth, mut color, mut interlace) = (0usize, 0usize, 0u8, 0u8, 0u8);
     let mut palette: Vec<[u8; 3]> = Vec::new();
@@ -437,23 +446,23 @@ fn png(data: &[u8]) -> Result<Image> {
                         let v = sample(s);
                         let a = if key.map_or(false, |k| k[0] as u32 == v) { 0 } else { 255 };
                         let g = to8(v);
-                        on_white(g, g, g, a)
+                        pixel(g, g, g, a, clear)
                     }
                     2 => {
                         let (r, g, b) = (sample(s), sample(s + 1), sample(s + 2));
                         let a = if key.map_or(false, |k| k[0] as u32 == r && k[1] as u32 == g && k[2] as u32 == b) { 0 } else { 255 };
-                        on_white(to8(r), to8(g), to8(b), a)
+                        pixel(to8(r), to8(g), to8(b), a, clear)
                     }
                     3 => {
                         let i = sample(s) as usize;
                         let [r, g, b] = palette.get(i).copied().unwrap_or([0, 0, 0]);
-                        on_white(r, g, b, alpha.get(i).copied().unwrap_or(255))
+                        pixel(r, g, b, alpha.get(i).copied().unwrap_or(255), clear)
                     }
                     4 => {
                         let g = to8(sample(s));
-                        on_white(g, g, g, to8(sample(s + 1)))
+                        pixel(g, g, g, to8(sample(s + 1)), clear)
                     }
-                    _ => on_white(to8(sample(s)), to8(sample(s + 1)), to8(sample(s + 2)), to8(sample(s + 3))),
+                    _ => pixel(to8(sample(s)), to8(sample(s + 1)), to8(sample(s + 2)), to8(sample(s + 3)), clear),
                 };
                 pixels[y * width + x] = value;
             }
