@@ -520,13 +520,15 @@ fn find_partition(disk: &Disk) -> Option<(u32, u32, u32)> {
     None
 }
 
-// ไล่ดิสก์ทุกลูก ใช้ลูกแรกที่เป็นของเรา (ext4 ของเรา, แบบเดิม, ว่างเปล่า หรือมีพาร์ทิชันของเรา)
+// ไล่ดิสก์ทุกลูก ใช้ลูกแรกที่เป็นของเรา (ext4 ของเรา, แบบเดิม หรือมีพาร์ทิชันของเรา) ไม่มีเลยค่อยใช้ลูกที่ว่างเปล่า
+// ต้องสองรอบ: บูตจาก USB ของเราบนเครื่องที่มี SSD ว่างอยู่ข้างใน ต้องใช้ USB ไม่ใช่ไป format SSD นั้น
 pub fn mount() -> Mounted {
     let disks = disk::detect_all();
     if disks.is_empty() {
         return Mounted::Unusable("no disk found");
     }
-    for disk in disks {
+    for (disk, may_format) in disks.iter().map(|d| (d, false)).chain(disks.iter().map(|d| (d, true))) {
+        let disk = disk.clone();
         let name = disk.name();
         let (start, sectors, place, own) = match find_partition(&disk) {
             Some((start, sectors, n)) => (start, sectors, alloc::format!("{}, partition {}", name, n), true),
@@ -536,7 +538,7 @@ pub fn mount() -> Mounted {
             continue; // ตารางพาร์ทิชันเพี้ยน
         }
         let part = Part::new(disk, start as u64, sectors as u64);
-        if let Some(result) = open_part(part, own, &place) {
+        if let Some(result) = open_part(part, own, may_format, &place) {
             if !matches!(result, Mounted::Unusable(_)) {
                 serial_println!("disk: using {}", place);
             }
@@ -549,7 +551,7 @@ pub fn mount() -> Mounted {
 }
 
 // ใช้ที่เก็บนี้ได้ไหม (None = ของระบบอื่น) own = เป็นพาร์ทิชันชนิดของเรา
-fn open_part(part: Part, own: bool, place: &str) -> Option<Mounted> {
+fn open_part(part: Part, own: bool, may_format: bool, place: &str) -> Option<Mounted> {
     let mut first = [0u8; 34 * SECTOR_SIZE];
     part.read(0, &mut first).ok()?; // อ่านไม่ได้ = ไม่แน่ใจ = ไม่แตะ
     let bad = |why: &'static str| {
@@ -587,7 +589,9 @@ fn open_part(part: Part, own: bool, place: &str) -> Option<Mounted> {
     }
     // 3) ว่างเปล่าจริง: 34 sector แรกเป็นศูนย์ทั้งหมด (MBR, ตาราง GPT, boot sector ของระบบไฟล์ทุกแบบอยู่ในช่วงนี้)
     // บนเครื่องจริงดิสก์อาจเป็นของ Windows/Linux ถ้าเขียนทับ = ข้อมูลหายทั้งลูก
-    if first.iter().any(|&b| b != 0) {
+    // แล้วสุ่มดูอีก 64 จุดทั่วดิสก์กับท้ายดิสก์ (ที่เก็บตาราง GPT สำรอง): ดิสก์ที่ต้นหายแต่ข้อมูลยังอยู่ ไม่ใช่ดิสก์ว่าง
+    // พาร์ทิชันชนิดของเรา (own) เป็นของเราแน่อยู่แล้ว แผ่น USB เก่าอาจมีเศษของเดิมค้าง จึงดูแค่ต้น
+    if first.iter().any(|&b| b != 0) || !own && !(may_format && looks_empty(&part)?) {
         return None;
     }
     let sectors = usable(part.sectors);
@@ -601,6 +605,21 @@ fn open_part(part: Part, own: bool, place: &str) -> Option<Mounted> {
             bad("could not make a file system on the disk")
         }
     }
+}
+
+// None = อ่านไม่ได้ (ไม่แน่ใจ = ไม่แตะ)
+fn looks_empty(part: &Part) -> Option<bool> {
+    let mut piece = [0u8; 8 * SECTOR_SIZE];
+    let end = part.sectors.checked_sub(8)?;
+    for i in 0..=68 {
+        let at = if i <= 64 { end / 64 * i } else { end - (i - 64) * 8 };
+        part.read(at.min(end), &mut piece).ok()?;
+        if piece.iter().any(|&b| b != 0) {
+            return Some(false);
+        }
+    }
+    part.read(end, &mut piece).ok()?;
+    Some(piece.iter().all(|&b| b == 0))
 }
 
 fn open_ext4(part: Part, place: &str) -> Result<(), &'static str> {

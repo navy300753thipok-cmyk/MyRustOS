@@ -1,6 +1,6 @@
 // disk.rs — "ดิสก์" แบบไม่สนว่าต่อผ่านอะไร
 //
-// แนวคิด OS: ดิสก์มีหลายชนิด (IDE รุ่นเก่า, SATA ผ่าน AHCI, USB) แต่ละแบบคุยกับฮาร์ดแวร์ต่างกันหมด
+// แนวคิด OS: ดิสก์มีหลายชนิด (IDE รุ่นเก่า, SATA ผ่าน AHCI, NVMe, USB) แต่ละแบบคุยกับฮาร์ดแวร์ต่างกันหมด
 // OS จึงห่อทุกแบบไว้ใต้หน้าตาเดียว "อ่าน/เขียน sector ที่ N" ส่วนที่ใช้ดิสก์ (storage.rs) ไม่ต้องรู้เลยว่าเป็นแบบไหน
 // (Linux เรียกชั้นนี้ว่า block device)
 //
@@ -9,6 +9,7 @@
 use crate::ahci::AhciDisk;
 use crate::ata::AtaDisk;
 pub use crate::ata::{DiskError, SECTOR_SIZE};
+use crate::nvme::NvmeDisk;
 use crate::usb_storage::UsbDisk;
 use crate::spin::SpinLock;
 use alloc::string::String;
@@ -17,7 +18,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 // ดิสก์ลูกเดียวกันอาจถูกใช้สองที่พร้อมกัน (storage.rs เก็บไฟล์ของเรา + fat.rs อ่าน USB พาร์ทิชันอื่น)
-// จึงแชร์ด้วย Arc (นับคนถือ) และให้คำสั่งดิสก์ทุกคำสั่งในเครื่องทำทีละคำสั่งผ่านกุญแจนี้
+// จึงแชร์ด้วย Arc (นับคนถือ) และให้คำสั่งดิสก์ทุกคำสั่งในเครื่องทำทีละคำสั่งผ่านกุญแจนี้ (NVMe มีกุญแจของตัวเอง ไม่ต้องรอดิสก์ช้า)
 static IO: SpinLock<()> = SpinLock::new(());
 
 // ดิสก์ทุกลูกที่เจอตอนบูต
@@ -34,6 +35,7 @@ pub fn traffic() -> (u64, u64) {
 pub enum Disk {
     Ata(AtaDisk),
     Ahci(AhciDisk),
+    Nvme(NvmeDisk),
     Usb(UsbDisk),
 }
 
@@ -42,6 +44,7 @@ impl Disk {
         match self {
             Disk::Ata(d) => d.sectors,
             Disk::Ahci(d) => d.sectors(),
+            Disk::Nvme(d) => d.sectors(),
             Disk::Usb(d) => d.sectors(),
         }
     }
@@ -50,6 +53,7 @@ impl Disk {
         match self {
             Disk::Ata(_) => String::from("IDE disk"),
             Disk::Ahci(d) => alloc::format!("SATA disk (port {})", d.port()),
+            Disk::Nvme(d) => d.name(),
             Disk::Usb(_) => String::from("USB drive"),
         }
     }
@@ -58,10 +62,14 @@ impl Disk {
     pub fn read_sectors(&self, lba: u32, buffer: &mut [u8]) -> Result<(), DiskError> {
         check_range(lba, buffer.len(), self.sectors())?;
         READ_BYTES.fetch_add(buffer.len() as u64, Ordering::Relaxed);
+        if let Disk::Nvme(d) = self {
+            return d.read(lba as u64, buffer);
+        }
         let _io = IO.lock(); // _io ปล่อยกุญแจเองตอนจบฟังก์ชัน
         match self {
             Disk::Ata(d) => d.read_many(lba, buffer),
             Disk::Ahci(d) => d.read(lba as u64, buffer),
+            Disk::Nvme(d) => d.read(lba as u64, buffer),
             Disk::Usb(d) => d.read(lba, buffer),
         }
     }
@@ -69,19 +77,27 @@ impl Disk {
     pub fn write_sectors(&self, lba: u32, buffer: &[u8]) -> Result<(), DiskError> {
         check_range(lba, buffer.len(), self.sectors())?;
         WRITTEN_BYTES.fetch_add(buffer.len() as u64, Ordering::Relaxed);
+        if let Disk::Nvme(d) = self {
+            return d.write(lba as u64, buffer);
+        }
         let _io = IO.lock();
         match self {
             Disk::Ata(d) => d.write_many(lba, buffer),
             Disk::Ahci(d) => d.write(lba as u64, buffer),
+            Disk::Nvme(d) => d.write(lba as u64, buffer),
             Disk::Usb(d) => d.write(lba, buffer),
         }
     }
 
     pub fn flush(&self) -> Result<(), DiskError> {
+        if let Disk::Nvme(d) = self {
+            return d.flush();
+        }
         let _io = IO.lock();
         match self {
             Disk::Ata(d) => d.flush(),
             Disk::Ahci(d) => d.flush(),
+            Disk::Nvme(d) => d.flush(),
             Disk::Usb(_) => Ok(()), // USB stick เขียนลงจริงเมื่อคำสั่งเขียนจบ
         }
     }
@@ -95,7 +111,7 @@ fn check_range(lba: u32, bytes: usize, sectors: u32) -> Result<(), DiskError> {
     Ok(())
 }
 
-// หาดิสก์ทุกลูกในเครื่อง: IDE ก่อน แล้ว SATA ทุกช่อง แล้ว USB
+// หาดิสก์ทุกลูกในเครื่อง: IDE ก่อน แล้ว SATA ทุกช่อง แล้ว NVMe แล้ว USB
 pub fn detect_all() -> Vec<Arc<Disk>> {
     let disks: Vec<Arc<Disk>> = find_all().into_iter().map(Arc::new).collect();
     *DISKS.lock() = disks.clone(); // clone ของ Vec<Arc> = ก๊อปแค่ตัวชี้ ไม่ก๊อปดิสก์
@@ -109,6 +125,9 @@ fn find_all() -> Vec<Disk> {
     }
     for d in crate::ahci::detect() {
         disks.push(Disk::Ahci(d));
+    }
+    for d in crate::nvme::detect() {
+        disks.push(Disk::Nvme(d));
     }
     for d in crate::usb_storage::take_disks() {
         disks.push(Disk::Usb(d));

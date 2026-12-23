@@ -165,11 +165,11 @@ pub fn scan(disks: &[Arc<Disk>]) {
     let mut found = Vec::new();
     for disk in disks {
         let parts = partitions(disk);
-        // ดิสก์นี้มี Windows ไหม: ดูว่ามีพาร์ทิชันไหนเป็น NTFS
+        // ดิสก์นี้มี Windows ไหม: ดูว่ามีพาร์ทิชันไหนเป็น NTFS หรือ NTFS ที่เข้ารหัสด้วย BitLocker
         let mut windows = false;
         for p in &parts {
             let mut boot = [0u8; SECTOR_SIZE];
-            if disk.read_sectors(p.start, &mut boot).is_ok() && &boot[3..11] == b"NTFS    " {
+            if disk.read_sectors(p.start, &mut boot).is_ok() && [b"NTFS    ", b"-FVE-FS-"].iter().any(|n| boot[3..11] == n[..]) {
                 windows = true;
             }
         }

@@ -70,6 +70,7 @@ mod linux;
 mod mem;
 mod mouse;
 mod net;
+mod nvme;
 mod nic;
 mod netsettings;
 mod e1000;
