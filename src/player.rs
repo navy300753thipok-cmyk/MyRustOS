@@ -113,6 +113,7 @@ impl Player {
         self.position = 0;
         let (shared, path) = (self.shared.clone(), self.path.clone());
         self.task = tasks::spawn("music", true, move || {
+            tasks::set_nice(0, -5);
             if let Err(why) = play_file(&path, &shared) {
                 *shared.about.lock() = Some(Err(why));
             }

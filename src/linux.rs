@@ -2755,6 +2755,21 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             _ => -EINVAL,
         },
         202 => futex(a, b, c, d, f),
+        140 if a == 0 => tasks::nice_of(b as u32).map_or(-ESRCH, |(nice, _)| 20 - nice as i64), // getpriority: ตัวเลขดิบของ Linux คือ 1-40
+        141 if a == 0 => {
+            // setpriority: เจ้าของลดความสำคัญของตัวเองได้ เพิ่มได้แค่ root
+            let (me, nice) = (tasks::cred(), (c as i32).clamp(-20, 19) as i8);
+            match tasks::nice_of(b as u32) {
+                None => -ESRCH,
+                Some((_, uid)) if uid != me.uid && !me.is_root() => -EPERM,
+                Some((now, _)) if nice < now && !me.is_root() => -EACCES,
+                Some(_) => {
+                    tasks::set_nice(b as u32, nice);
+                    0
+                }
+            }
+        }
+        140 | 141 => -EINVAL,
         204 => {
             // sched_getaffinity: คอร์ที่ใช้ได้ หนึ่งบิตต่อคอร์
             let mask = (1u64 << tasks::cores().min(63)) - 1;

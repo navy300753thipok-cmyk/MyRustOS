@@ -548,6 +548,7 @@ pub struct Desktop {
     rename_fresh: bool,                    // ชื่อเดิมยังถูกเลือกทั้งหมด: พิมพ์ตัวแรก = แทนทั้งชื่อ (แบบ Mac/Windows)
     clipboard: Option<(Vec<String>, bool)>, // ไฟล์ที่ Copy/Cut ไว้: (path เต็ม, true = Cut ย้ายตอน Paste)
     chosen_icons: Vec<String>,             // ไอคอนที่เลือกไว้หลายตัว (Ctrl+คลิก / ลากกรอบ) เก็บเป็นชื่อ เพราะลำดับไอคอนเปลี่ยนได้
+    foreground: u32, // โปรแกรมที่บอก scheduler ไปแล้วว่าใช้อยู่
     desktop_focus: bool,                   // คลิกที่พื้นหลังล่าสุด: แป้นพิมพ์มาที่ desktop (Enter เปิด, Delete ลบ) ไม่ใช่หน้าต่าง
 }
 
@@ -613,6 +614,7 @@ impl Desktop {
             rename_fresh: false,
             clipboard: None,
             chosen_icons: Vec::new(),
+            foreground: 0,
             desktop_focus: false,
         }
     }
@@ -886,6 +888,19 @@ impl Desktop {
         let dock = self.dock_rect();
         self.menu_bar().contains(x, y) || Rect::new(dock.x, dock.y, dock.w, self.height - dock.y).contains(x, y)
             || (self.dock_zoom > 0 && y >= BAR_H && self.taskbar_targets().iter().any(|(r, _)| r.contains(x, y))) // ไอคอนที่ขยายพ้นแผ่น
+    }
+
+    // บอก scheduler ว่าผู้ใช้กำลังใช้โปรแกรมไหน (เรียกทุกรอบ จึงล็อกตารางงานเฉพาะตอนเปลี่ยน)
+    pub fn mark_foreground(&mut self) {
+        let pid = match self.active_window().and_then(|s| self.windows[s].as_ref()).map(|w| &w.app) {
+            Some(App::User(u)) => u.pid,
+            Some(App::Terminal(t)) => t.running(),
+            _ => 0,
+        };
+        if pid != self.foreground {
+            self.foreground = pid;
+            crate::tasks::set_foreground(pid);
+        }
     }
 
     // หน้าต่างที่รับแป้นพิมพ์: ตัวบนสุดที่ไม่ได้ย่อ
@@ -1166,6 +1181,7 @@ impl Desktop {
         let Some(first) = paths.first() else { return };
         self.show_toast(alloc::format!("{} {}...", doing, crate::fs::base_name(first)));
         let task = crate::tasks::spawn("zip", true, move || {
+            crate::tasks::set_nice(0, 5);
             for path in &paths {
                 crate::downloads::tell(work(path));
             }
@@ -1205,7 +1221,7 @@ impl Desktop {
             let title = if new.title.is_empty() { String::from("Program") } else { new.title };
             // หน้าต่างของแอปที่ติดตั้ง ได้ไอคอนและที่ใน Dock ของแอปนั้น
             let kind = self.launched.iter().find(|(pid, _)| *pid == new.pid).map_or(AppKind::User, |(_, kind)| *kind);
-            self.open_window(kind, &title, App::User(UserWin::new(new.id, new.w, new.h)), new.w, new.h);
+            self.open_window(kind, &title, App::User(UserWin::new(new.id, new.pid, new.w, new.h)), new.w, new.h);
             if let Some(Some(win)) = self.order.last().map(|&slot| &mut self.windows[slot]) {
                 win.fixed = new.fixed;
             }

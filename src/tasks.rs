@@ -9,7 +9,9 @@
 //   CPU ก็ไปทำงานอีกตัวทันที (รวมถึงเปลี่ยน RSP ไปใช้ stack ของงานนั้น)
 // - "preemptive" = timer interrupt (100 ครั้ง/วินาที) บังคับสลับงาน งานที่วนไม่หยุดจึงยึด CPU ไว้คนเดียวไม่ได้
 //   งานยังยอมคืน CPU เองได้ด้วย (yield) ผ่าน software interrupt 0x30 เช่นตอนรอ หรือหลับ (sleep)
-// - "scheduler" = ตัวเลือกว่างานไหนได้ทำต่อ ของเราเป็น round robin (วนผลัดกัน)
+// - "scheduler" = ตัวเลือกว่างานไหนได้ทำต่อ ของเราเป็นแบบ "ใครได้น้อยสุดได้ก่อน" (แนวคิดเดียวกับ CFS ของ Linux):
+//   จดว่าแต่ละงานใช้ CPU ไปเท่าไร (Slot.used) งานสำคัญ (nice ต่ำ) เวลาเดินช้า งานเบื้องหลัง (nice สูง) เวลาเดินเร็ว
+//   งานที่หลับบ่อยแล้วตื่นมาทำนิดเดียว (แอปที่รอเมาส์) จึงได้ CPU ก่อนงานที่คำนวณยาว ๆ เองโดยไม่ต้องตั้งอะไร
 //   + ให้ desktop (งาน 0) ได้ก่อนทันทีที่มีแป้นพิมพ์/เมาส์/เวลาปลุก หน้าจอจึงลื่นแม้มีงานหนักอยู่เบื้องหลัง
 // - งาน "idle" (งาน 1) ทำงานเมื่อไม่มีใครพร้อมเลย: สั่ง hlt ให้ CPU พัก เวลาที่ idle ได้ = CPU ว่าง
 //
@@ -129,6 +131,9 @@ struct Slot {
     futex_woken: bool,              // ตื่นเพราะมีคนปลุก (ไม่ใช่หมดเวลา)
     group_end: Option<GroupEnd>,
     on_core: bool,
+    nice: i8,   // -20 (สำคัญสุด) ถึง 19 (หลีกทางให้ทุกคน) งานลูกได้ค่าเดียวกับคนสร้าง
+    used: u64,  // เวลา CPU ที่ใช้ไป ถ่วงน้ำหนักด้วย nice แล้ว (หน่วย = รอบนาฬิกา TSC)
+    waits_for: u64, // กำลังรอกุญแจที่งานซึ่งใช้ stack นี้ถืออยู่ (0 = ไม่ได้รอ)
     realtime: bool, // งานที่ช้าไม่ได้ (เสียง): ตื่นแล้วได้ CPU ก่อนงานเบื้องหลังอื่น
     urgent: bool, // ทำงานที่ desktop รอผลอยู่: timer ไม่แย่ง CPU ไปให้งานอื่น
     user_context: Context,          // รีจิสเตอร์ของโปรแกรมตอนเรียก system call
@@ -163,6 +168,9 @@ impl Slot {
         futex_woken: false,
         group_end: None,
         on_core: false,
+        nice: 0,
+        used: 0,
+        waits_for: 0,
         realtime: false,
         urgent: false,
         user_context: unsafe { core::mem::zeroed() },
@@ -175,13 +183,18 @@ struct Core {
     online: bool,
     current: usize, // กำลังทำช่องไหน
     apic_id: u32,   // ที่อยู่สำหรับส่งสัญญาณหา
+    since: u64,     // TSC ตอนเริ่มนับเวลาให้งานปัจจุบัน
     kicked: bool,   // ส่งสัญญาณปลุกไปแล้ว ยังไม่ตื่น (ไม่ต้องส่งซ้ำ)
 }
 
 struct Scheduler {
     slots: &'static mut [Slot], // SLOTS ช่อง จองจาก heap ใน init (เป็น static ตรง ๆ จะทำให้ไฟล์เคอร์เนลโตขึ้น 180 KB)
     cores: [Core; MAX_CPUS],
-    last: usize, // งานเบื้องหลังล่าสุดที่ถูกหยิบ ไม่ว่าคอร์ไหน (จุดเริ่มของการวนรอบถัดไป)
+    turn: usize, // การวนรอบ (take_turn) ถึงช่องไหนแล้ว
+    floor: u64,  // งานที่ถูกหยิบล่าสุดใช้เวลาไปเท่าไร: คนที่หลับมานานได้สิทธิ์คืนไม่เกินนี้ - ทุนเล็กน้อย
+    tick_tsc: u64,
+    per_tick: u64,   // หนึ่ง tick ยาวกี่รอบ TSC
+    foreground: u32, // โปรแกรมของหน้าต่างที่ใช้อยู่ (0 = ไม่มี)
     next_id: u32,
     running: bool,
     window_start: u64,
@@ -190,8 +203,12 @@ struct Scheduler {
 
 static mut SCHEDULER: Scheduler = Scheduler {
     slots: &mut [],
-    cores: [Core { online: false, current: 0, apic_id: 0, kicked: false }; MAX_CPUS],
-    last: 0,
+    cores: [Core { online: false, current: 0, apic_id: 0, since: 0, kicked: false }; MAX_CPUS],
+    turn: 0,
+    floor: 0,
+    tick_tsc: 0,
+    per_tick: 0,
+    foreground: 0,
     next_id: 0,
     running: false,
     window_start: 0,
@@ -307,7 +324,7 @@ pub fn init() {
         idle.started = now;
         idle.context = new_context(idle_entry as *const () as u64, idle_stack, 0);
         s.next_id = 2;
-        s.cores[0] = Core { online: true, current: DESKTOP, apic_id: 0, kicked: false };
+        s.cores[0] = Core { online: true, current: DESKTOP, apic_id: 0, since: tsc(), kicked: false };
         s.window_start = now;
         s.running = true;
     });
@@ -380,6 +397,7 @@ pub fn join(cpu: usize) {
         slot.started = now;
         slot.on_core = true;
         s.cores[cpu].current = IDLE + cpu;
+        s.cores[cpu].since = tsc();
         s.cores[cpu].online = true;
     });
     CORES.fetch_add(1, Ordering::Relaxed);
@@ -407,9 +425,61 @@ impl Scheduler {
     }
 
     // มีงานพร้อมเพิ่ม n งาน: ปลุกคอร์ที่ว่างให้มาหยิบทันที ไม่ต้องรอ timer ของมัน (ช้าได้ถึง 10 ms)
+    // ไม่มีคอร์ว่างเลย: ให้คอร์ที่งานของมันใช้เวลาไปมากที่สุดเลือกใหม่ (ถ้างานใหม่ไม่ได้มีสิทธิ์กว่าจริง มันทำงานเดิมต่อ)
     fn kick(&mut self, n: usize) {
-        if cores() == 1 {
+        if self.kick_idle(n) == 0 || self.per_tick == 0 {
             return;
+        }
+        let me = cpu_id();
+        let busy = (0..MAX_CPUS).filter(|&c| c != me && self.cores[c].online && !self.cores[c].kicked).filter(|&c| {
+            let i = self.cores[c].current;
+            i != DESKTOP && i < MAX_TASKS && !self.slots[i].urgent && !self.slots[i].realtime
+        });
+        if let Some(c) = busy.max_by_key(|&c| self.slots[self.cores[c].current].used) {
+            self.cores[c].kicked = true;
+            crate::apic::kick(self.cores[c].apic_id);
+        }
+    }
+
+    // น้ำหนักของงาน: nice ห่างกันหนึ่งขั้น = ได้ CPU ต่างกันราว 1.25 เท่า (สูตรเดียวกับ Linux) nice 0 = 1024
+    fn weight(&self, i: usize) -> u64 {
+        const WEIGHTS: [u64; 40] = {
+            let mut w = [1024u64 << 10; 40]; // << 10 = เก็บเศษไว้ระหว่างคูณ
+            let mut i = 21;
+            while i < 40 {
+                w[i] = w[i - 1] * 4 / 5;
+                i += 1;
+            }
+            let mut i = 19;
+            loop {
+                w[i] = w[i + 1] * 5 / 4;
+                if i == 0 {
+                    break;
+                }
+                i -= 1;
+            }
+            let mut i = 0;
+            while i < 40 {
+                w[i] >>= 10;
+                i += 1;
+            }
+            w
+        };
+        let slot = &self.slots[i];
+        // desktop และโปรแกรมที่ผู้ใช้กำลังใช้อยู่ได้มากกว่าคนอื่นราว 3 และ 2.4 เท่า
+        let nice = if i == DESKTOP { -5 } else { slot.nice as i32 - 4 * (slot.process != 0 && slot.process == self.foreground) as i32 };
+        WEIGHTS[(nice + 20).clamp(0, 39) as usize]
+    }
+
+    // เวลาที่ใช้ไป ตามที่ใช้เทียบกันจริง: หลับมานานแค่ไหนก็ได้เปรียบคนอื่นไม่เกิน 2 tick (ไม่งั้นตื่นมาแล้วยึด CPU ยาว)
+    fn used(&self, i: usize) -> u64 {
+        self.slots[i].used.max(self.floor.saturating_sub(2 * self.per_tick))
+    }
+
+    // ปลุกคอร์ที่ว่าง คืนจำนวนงานที่ยังไม่มีคอร์
+    fn kick_idle(&mut self, n: usize) -> usize {
+        if cores() == 1 {
+            return 0;
         }
         let me = cpu_id();
         let mut left = n;
@@ -424,6 +494,7 @@ impl Scheduler {
                 crate::apic::kick(core.apic_id);
             }
         }
+        left
     }
 }
 
@@ -453,7 +524,9 @@ pub fn spawn(name: &str, killable: bool, job: impl FnOnce() -> String + Send + '
         let id = s.next_id;
         s.next_id += 1;
         let cred = s.slots[s.current()].cred; // งานใหม่ทำในนามของคนที่สร้างมัน
+        let (nice, used) = (s.slots[s.current()].nice, s.floor);
         let slot = &mut s.slots[free];
+        (slot.nice, slot.used, slot.waits_for) = (nice, used, 0);
         slot.id = id;
         slot.cred = cred;
         set_name(&mut slot.name, name);
@@ -626,7 +699,9 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
         let cred = s.slots[s.current()].cred;
         let id = s.next_id;
         s.next_id += 1;
+        let (nice, used) = (s.slots[s.current()].nice, s.floor);
         let slot = &mut s.slots[free];
+        (slot.nice, slot.used, slot.waits_for) = (nice, used, 0);
         slot.id = id;
         slot.cred = cred;
         slot.name = name;
@@ -684,7 +759,9 @@ pub fn spawn_process(mut context: Context, space: Arc<crate::vm::Space>, fs_base
         let (name, cred) = (s.slots[me].name, s.slots[me].cred);
         let id = s.next_id;
         s.next_id += 1;
+        let (nice, used) = (s.slots[s.current()].nice, s.floor);
         let slot = &mut s.slots[free];
+        (slot.nice, slot.used, slot.waits_for) = (nice, used, 0);
         slot.id = id;
         slot.process = id;
         slot.cred = cred;
@@ -1190,6 +1267,37 @@ pub fn idle_cores() -> usize {
     })
 }
 
+// ---------- ความสำคัญ (nice) ----------
+
+// ค่าของงาน/โปรแกรม id (0 = งานที่ถามเอง) พร้อมเจ้าของ
+pub fn nice_of(id: u32) -> Option<(i8, u32)> {
+    with(|s| {
+        let me = s.current();
+        let slot = if id == 0 { Some(&s.slots[me]) } else { s.slots[..MAX_TASKS].iter().find(|t| t.id == id && t.state != State::Free) };
+        slot.map(|t| (t.nice, t.cred.uid))
+    })
+}
+
+// ตั้งให้ทุก thread ของโปรแกรม (คนเรียกตรวจสิทธิ์แล้ว)
+pub fn set_nice(id: u32, nice: i8) {
+    with(|s| {
+        let me = s.current();
+        let (id, process) = if id == 0 { (s.slots[me].id, s.slots[me].process) } else { (id, s.slots.iter().find(|t| t.id == id && t.state != State::Free).map_or(0, |t| t.process)) };
+        for t in s.slots[..MAX_TASKS].iter_mut().filter(|t| t.state != State::Free && (t.id == id || (process != 0 && t.process == process))) {
+            t.nice = nice.clamp(-20, 19);
+        }
+    });
+}
+
+// desktop บอกว่าผู้ใช้กำลังใช้โปรแกรมไหนอยู่ (0 = ไม่มี)
+pub fn set_foreground(process: u32) {
+    with(|s| s.foreground = process);
+}
+
+fn tsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 // งานนี้มีเส้นตาย (เหมือน SCHED_FIFO ของ Linux) ใช้กับงานที่ทำนิดเดียวแล้วหลับเท่านั้น ไม่งั้นงานอื่นอด CPU
 pub fn set_realtime(on: bool) {
     with(|s| {
@@ -1330,6 +1438,7 @@ pub struct TaskInfo {
     pub killable: bool,
     pub age_seconds: u64,
     pub uid: u32,
+    pub nice: i8,
     pub user: bool,    // โปรแกรม ring 3
     pub memory: usize, // ไบต์: หน่วยความจำของโปรแกรม + stack เคอร์เนลของทุก thread
     pub threads: u32, // จำนวน thread (งานของเคอร์เนล = 1)
@@ -1355,6 +1464,7 @@ pub fn list() -> Vec<TaskInfo> {
                 killable: slot.killable,
                 age_seconds: (now - slot.started) / crate::pic::TIMER_HZ,
                 uid: slot.cred.uid,
+                nice: slot.nice,
                 user: slot.process != 0,
                 memory: slot.space.as_ref().map_or(0, |s| s.pages.load(Ordering::Relaxed) * 4096) + if slot.stack.is_null() { 0 } else { STACK_SIZE },
                 threads: 1,
@@ -1421,6 +1531,20 @@ fn schedule(s: &mut Scheduler, cpu: usize, frame: &mut InterruptFrame, fx: *mut 
     let me = s.cores[cpu].current;
     s.cores[cpu].kicked = false;
 
+    // จดเวลาที่งานนี้เพิ่งใช้ไป (ไม่เกิน 1 วินาที: เครื่องเสมือนอาจถูกหยุดไว้ทั้งเครื่อง)
+    let clock = tsc();
+    let spent = clock.wrapping_sub(s.cores[cpu].since).min(100 * s.per_tick);
+    s.cores[cpu].since = clock;
+    if me < MAX_TASKS {
+        s.slots[me].used = s.used(me) + spent * 1024 / s.weight(me);
+    }
+    if cpu == 0 && event == Event::Timer {
+        let tick = clock.wrapping_sub(s.tick_tsc);
+        // ค่าเฉลี่ยเคลื่อนที่: tick เดียวที่มาช้าไม่ทำให้เพี้ยน
+        s.per_tick = if s.tick_tsc == 0 { 0 } else if s.per_tick == 0 { tick } else { (s.per_tick * 15 + tick.min(4 * s.per_tick)) / 16 };
+        s.tick_tsc = clock;
+    }
+
     // โปรแกรมผู้ใช้ที่ถูกสั่งหยุดและกำลังรันใน ring 3: หยุดได้ทันที (ไม่ได้ถือกุญแจของเคอร์เนลอยู่)
     if s.slots[me].user && s.slots[me].stop && frame.cs & 3 == 3 {
         s.slots[me].state = State::Done(Exit::Stopped);
@@ -1463,24 +1587,23 @@ fn schedule(s: &mut Scheduler, cpu: usize, frame: &mut InterruptFrame, fx: *mut 
     } else if s.slots[me].state == State::Ready && (event == Event::Input || (s.slots[me].urgent && event != Event::Yield)) {
         me // interrupt ของอุปกรณ์ที่ไม่มีใครรอ ทำงานเดิมต่อ
     } else {
-        pick_round_robin(s, cpu)
+        pick(s, cpu, event)
     };
     switch_to(s, cpu, next, frame, fx);
     // งานเบื้องหลังที่เพิ่งถูกแย่ง CPU ไปทำต่อบนคอร์อื่นที่ว่างได้เลย
     if next != me && me != DESKTOP && me < MAX_TASKS && s.slots[me].state == State::Ready {
-        woken += 1;
+        s.kick_idle(1);
     }
-    s.kick(woken);
+    if woken > 0 {
+        s.kick(woken);
+    }
 }
 
-// เลือกงานถัดไปของคอร์นี้: desktop กับงานเบื้องหลังผลัดกัน (คอร์แรกเท่านั้น) และงานเบื้องหลังวนกันเองทีละตัว
-// ไม่มีใครพร้อมเลยก็ให้ idle ของคอร์
-// - นับรอบจาก "งานเบื้องหลังล่าสุด" (last) ไม่ใช่งานปัจจุบัน: desktop ตื่นทุก tick ถ้านับจาก desktop (ช่อง 0)
-//   งานช่องแรก ๆ จะได้ CPU ซ้ำทุกรอบ ส่วนช่องท้ายไม่ได้ทำเลย
-// - desktop ที่ยก CPU ให้ (เช่นรอกุญแจที่งานเบื้องหลังถืออยู่) ต้องได้งานเบื้องหลังมาแทนเสมอถ้ามี
-//   ถ้าเลือก desktop ซ้ำ เจ้าของกุญแจจะไม่ได้ทำต่อ = ค้างทั้งเครื่อง
-fn pick_round_robin(s: &Scheduler, cpu: usize) -> usize {
+// เลือกงานถัดไปของคอร์นี้: งานที่พร้อมและใช้ CPU ไปน้อยที่สุด (ถ่วงด้วย nice) ไม่มีใครพร้อมเลยก็ให้ idle ของคอร์
+// desktop ทำบนคอร์แรกเท่านั้น และได้ก่อนเสมอเมื่อพร้อม
+fn pick(s: &mut Scheduler, cpu: usize, event: Event) -> usize {
     let me = s.cores[cpu].current;
+    let still = s.slots[me].state == State::Ready; // ยังมีงานทำอยู่ ไม่ได้หลับหรือจบ
     let desktop_ready = cpu == 0 && s.slots[DESKTOP].state == State::Ready;
     if desktop_ready && me != DESKTOP {
         return DESKTOP;
@@ -1489,14 +1612,51 @@ fn pick_round_robin(s: &Scheduler, cpu: usize) -> usize {
     if let Some(i) = (1..MAX_TASKS).find(|&i| i != me && s.slots[i].realtime && s.slots[i].state == State::Ready && !s.slots[i].on_core) {
         return i;
     }
-    for step in 1..=MAX_TASKS {
-        let i = (s.last + step) % MAX_TASKS;
+    if event == Event::Yield && still {
+        return take_turn(s, cpu);
+    }
+    let mut best = None;
+    for i in 1..MAX_TASKS {
         // on_core: คอร์อื่นทำอยู่ (ถ้าเป็นงานของเราเอง ทำต่อได้)
-        if i != DESKTOP && s.slots[i].state == State::Ready && (!s.slots[i].on_core || i == me) {
+        if s.slots[i].state == State::Ready && (!s.slots[i].on_core || i == me) {
+            let used = s.used(i);
+            if best.is_none_or(|(least, _)| used < least) {
+                best = Some((used, i));
+            }
+        }
+    }
+    let Some((used, i)) = best else { return if desktop_ready { DESKTOP } else { IDLE + cpu } };
+    if desktop_ready && event == Event::Timer && s.used(DESKTOP) <= used {
+        return DESKTOP; // วาดยาวหลาย tick: ได้ทำต่อจนกว่าจะเกินส่วนของตัวเอง
+    }
+    // ถูกเรียกให้เลือกใหม่กลางคัน: ต่างกันนิดเดียวไม่คุ้มสลับ
+    if event == Event::Kick && still && me != i && (1..MAX_TASKS).contains(&me) && used + s.per_tick / 2 > s.used(me) {
+        return me;
+    }
+    s.floor = s.floor.max(used);
+    i
+}
+
+// งานที่ยก CPU ทั้งที่ยังมีงานทำ (มักรอกุญแจที่คนอื่นถืออยู่): ห้ามดูว่าใครใช้น้อยสุด
+// เพราะคนรอสองคนจะสลับกันเองไปเรื่อย ๆ โดยเจ้าของกุญแจไม่ได้ทำเลย = ค้าง
+// รู้ว่าใครถือก็ให้คนนั้น ไม่รู้ก็วนทีละช่องจนครบทุกงาน (round robin)
+fn take_turn(s: &mut Scheduler, cpu: usize) -> usize {
+    let me = s.cores[cpu].current;
+    let ready = |t: &Slot| t.state == State::Ready && !t.on_core;
+    let owner = core::mem::replace(&mut s.slots[me].waits_for, 0);
+    if owner != 0 {
+        if let Some(i) = (1..MAX_TASKS).find(|&i| i != me && s.slots[i].stack as u64 == owner && ready(&s.slots[i])) {
             return i;
         }
     }
-    if desktop_ready { DESKTOP } else { IDLE + cpu }
+    for step in 1..=MAX_TASKS {
+        let i = (s.turn + step) % MAX_TASKS;
+        if i != DESKTOP && i != me && ready(&s.slots[i]) {
+            s.turn = i;
+            return i;
+        }
+    }
+    me // ไม่มีคนอื่นพร้อม
 }
 
 fn switch_to(s: &mut Scheduler, cpu: usize, next: usize, frame: &mut InterruptFrame, fx: *mut u8) {
@@ -1505,6 +1665,7 @@ fn switch_to(s: &mut Scheduler, cpu: usize, next: usize, frame: &mut InterruptFr
         return;
     }
     // เก็บสถานะงานเดิม แล้ววางสถานะงานใหม่ทับลงไปบน stack ของ interrupt
+    s.slots[me].waits_for = 0;
     let old = &mut s.slots[me].context;
     old.frame = *frame;
     unsafe {
@@ -1516,10 +1677,6 @@ fn switch_to(s: &mut Scheduler, cpu: usize, next: usize, frame: &mut InterruptFr
     s.cores[cpu].current = next;
     if !s.slots[next].stack.is_null() {
         crate::paging::forget(s.slots[next].stack as u64); // หน้ากันชนของมันอาจเพิ่งถูกตั้งจากคอร์อื่น
-    }
-    if next != DESKTOP && next < MAX_TASKS && !s.slots[next].realtime {
-        // งาน realtime ไม่นับเป็นคิว ไม่งั้นงานช่องถัดจากมันได้ CPU ซ้ำทุกรอบ
-        s.last = next;
     }
     s.switches += 1;
     // TLS ของ thread ใหม่ (เคอร์เนลเองไม่ใช้ fs จึงสลับเฉพาะตอนเป็นงานของโปรแกรม)
@@ -1567,7 +1724,7 @@ pub fn crash_current(frame: &mut InterruptFrame, fx: *mut u8, reason: core::fmt:
     let handled = mark_crashed(s, reason);
     if handled {
         let cpu = cpu_id();
-        let next = pick_round_robin(s, cpu);
+        let next = pick(s, cpu, Event::Yield);
         switch_to(s, cpu, next, frame, fx);
     }
     unlock_table();
@@ -1577,6 +1734,19 @@ pub fn crash_current(frame: &mut InterruptFrame, fx: *mut u8, reason: core::fmt:
 // SpinLock เรียกระหว่างรอกุญแจ: ถ้าอยู่ในงานปกติ (interrupt เปิด) ให้งานอื่นทำก่อน
 // เจ้าของกุญแจจะได้ทำต่อจนปล่อย แทนที่เราจะวนเปล่า ๆ จนหมดเวลา
 pub fn relax() {
+    relax_for(0)
+}
+
+// ตอนนี้อยู่บน stack ไหน (SpinLock จดไว้ว่าใครถือ)
+#[inline(always)]
+pub fn here() -> u64 {
+    let rsp: u64;
+    unsafe { asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+    rsp
+}
+
+// owner = rsp ของคนที่ถือกุญแจ: ถ้าเขารอ CPU อยู่ ยกให้เขาเลย ไม่ต้องรอให้วนถึง (เขาอาจเป็นงาน nice สูงที่แทบไม่ได้ CPU)
+pub fn relax_for(owner: u64) {
     let flags: u64;
     unsafe { asm!("pushfq", "pop {}", out(reg) flags) };
     let running = unsafe { (*(&raw const SCHEDULER)).running };
@@ -1585,6 +1755,7 @@ pub fn relax() {
         // แล้วคนที่ถือกุญแจ (งานธรรมดา) ไม่มีวันได้ทำจนปล่อย (priority inversion: เคยค้างทุกงานตอนเปิดเครื่อง)
         let urgent = with(|s| {
             let me = s.current();
+            s.slots[me].waits_for = owner & !(STACK_SIZE as u64 - 1);
             core::mem::replace(&mut s.slots[me].realtime, false)
         });
         yield_inside();

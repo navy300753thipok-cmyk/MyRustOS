@@ -109,6 +109,7 @@ Background jobs (run while you keep working):
   id, users, su NAME, sudo COMMAND, passwd [NAME], adduser, userdel, groupadd
   chmod MODE FILE, chown USER[:GROUP] FILE   who may use a file (ls -l shows it)
   ps, kill PID, top  list tasks / stop one / open Task Manager
+  nice [N] COMMAND, renice N PID   who gets the CPU first (19 = last, 0 = normal)
 Disks: df, mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
   swapon, swapoff   the part of memory that is on the disk (/swapfile)
   osupdate          is there a newer My Rust OS?  sudo osupdate install | remove
@@ -129,7 +130,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "ln", "zip", "unzip", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota", "osupdate",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "nice", "renice", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota", "osupdate",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf",
 ];
@@ -1042,18 +1043,61 @@ impl Terminal {
         }
     }
 
+    // nice [N] COMMAND: เริ่มคำสั่งด้วยความสำคัญ N (ไม่ใส่ = 10 หลีกทางให้คนอื่น)
+    fn nice(&mut self, args: &str) {
+        let args = args.strip_prefix("-n").map_or(args, str::trim_start);
+        let (nice, line) = match args.split_once(' ') {
+            Some((n, rest)) if n.parse::<i8>().is_ok() => (n.parse().unwrap_or(10), rest),
+            _ => (10, args),
+        };
+        if line.is_empty() || line.parse::<i8>().is_ok() {
+            self.error("usage: nice [N] COMMAND   (19 = after everybody else, 0 = normal, below 0 only with sudo)");
+        } else if nice < 0 && !tasks::cred().is_root() {
+            self.error("nice: only root can go below 0 (use sudo)");
+        } else {
+            // งานใหม่ได้ค่าเดียวกับคนสร้าง: เปลี่ยนของ desktop ชั่วคราว (ตัว desktop เองไม่ได้ใช้ค่านี้)
+            tasks::set_nice(0, nice);
+            self.run(line);
+            tasks::set_nice(0, 0);
+        }
+    }
+
+    fn renice(&mut self, args: &str) {
+        let args = args.strip_prefix("-n").map_or(args, str::trim_start);
+        let (nice, pid) = args.split_once(' ').unwrap_or((args, ""));
+        let (Ok(nice), Ok(pid)) = (nice.parse::<i8>(), pid.trim().trim_start_matches("-p ").parse::<u32>()) else {
+            self.error("usage: renice N PID   (N from -20 to 19, ps shows it as NI)");
+            return;
+        };
+        let me = tasks::cred();
+        match tasks::nice_of(pid).filter(|_| pid != 0) {
+            None => self.error("renice: no such task"),
+            Some((_, uid)) if !me.is_root() && (uid != me.uid || nice < 0) => self.error("renice: not allowed (use sudo)"),
+            Some((now, _)) => {
+                tasks::set_nice(pid, nice);
+                let _ = writeln!(self, "{}: {} -> {}", pid, now, nice.clamp(-20, 19));
+            }
+        }
+    }
+
+    // โปรแกรมที่รันอยู่หน้าจอนี้ (0 = ไม่มี)
+    pub fn running(&self) -> u32 {
+        self.foreground.as_ref().map_or(0, |(pid, _)| *pid)
+    }
+
     fn ps(&mut self) {
-        let _ = writeln!(self, "  PID  USER      NAME          STATE     THR  CPU%   TIME  AGE");
+        let _ = writeln!(self, "  PID  USER      NAME          STATE     THR   NI  CPU%   TIME  AGE");
         for t in tasks::list() {
             let owner = users::name_of(t.uid);
             let _ = writeln!(
                 self,
-                "{:5}  {:<8}  {:<12}  {:<9} {:3} {:4}% {:5}s {:4}s",
+                "{:5}  {:<8}  {:<12}  {:<9} {:3}  {:3}  {:4}% {:5}s {:4}s",
                 t.id,
                 owner,
                 t.name.as_str(),
                 t.state.name(),
                 t.threads,
+                t.nice,
                 t.cpu_percent,
                 t.cpu_seconds,
                 t.age_seconds
@@ -1659,6 +1703,8 @@ impl Terminal {
                 let page = crate::settings::find_page(args).unwrap_or(crate::settings::Page::Personalization);
                 self.request = Some(Request::Settings(page));
             }
+            "nice" => self.nice(args),
+            "renice" => self.renice(args),
             "kill" => match args.parse::<u32>() {
                 // parse::<u32>() = แปลงข้อความเป็นตัวเลข ได้ Result (Ok(เลข) หรือ Err ถ้าไม่ใช่ตัวเลข)
                 Ok(pid) if !tasks::cred().is_root() && tasks::owner(pid).map_or(false, |uid| uid != tasks::cred().uid) => {

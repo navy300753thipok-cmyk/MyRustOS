@@ -127,6 +127,7 @@ impl Store {
         let answer: Answer<T> = Arc::new(SpinLock::new(None));
         let result = answer.clone();
         let task = tasks::spawn("appstore", true, move || {
+            tasks::set_nice(0, 5);
             let outcome = work();
             *result.lock() = Some(outcome);
             String::new()

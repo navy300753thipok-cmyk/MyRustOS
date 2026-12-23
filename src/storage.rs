@@ -1061,6 +1061,7 @@ fn resume() {
     }
     let _root = crate::tasks::AsUser::root();
     if let Some(task) = crate::tasks::spawn("encrypt", false, || {
+        crate::tasks::set_nice(0, 10);
         if let Err(e) = keep_moving() {
             serial_println!("disk: encryption stopped: {:?} (it goes on after a restart)", e);
         }

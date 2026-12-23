@@ -363,6 +363,7 @@ fn run_desktop(mut screen: Screen) -> ! {
     let mut usb_input = alloc::vec::Vec::new();
     loop {
         takeover::poll();
+        desktop.mark_foreground();
         // รับทุกอย่างที่รออยู่ในคิวให้หมดก่อน แล้วค่อยวาดครั้งเดียว
         while let Some(data) = ps2::poll() {
             match data {

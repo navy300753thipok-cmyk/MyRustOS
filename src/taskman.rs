@@ -268,8 +268,8 @@ impl TaskManager {
         let w = self.width;
         if self.tab == Tab::Details {
             alloc::vec![
-                ("PID", None, 12), ("Name", Some(Sort::Name), 62), ("User", None, 190), ("State", Some(Sort::State), 270),
-                ("Thr", None, 356), ("CPU", Some(Sort::Cpu), 400), ("CPU time", None, 460), ("Memory", Some(Sort::Memory), 556),
+                ("PID", None, 12), ("Name", Some(Sort::Name), 62), ("User", None, 186), ("State", Some(Sort::State), 250),
+                ("Thr", None, 326), ("Nice", None, 362), ("CPU", Some(Sort::Cpu), 408), ("CPU time", None, 460), ("Memory", Some(Sort::Memory), 556),
             ]
         } else {
             alloc::vec![("Name", Some(Sort::Name), 12), ("Status", Some(Sort::State), w - 330), ("CPU", Some(Sort::Cpu), w - 210), ("Memory", Some(Sort::Memory), w - 120)]
@@ -299,6 +299,17 @@ impl TaskManager {
 
     fn end_button(&self) -> Rect {
         Rect::new(self.width - 116, self.height - FOOT_H + 9, 104, 28)
+    }
+
+    fn nice_button(&self) -> Rect {
+        Rect::new(self.width - 266, self.height - FOOT_H + 9, 140, 28)
+    }
+
+    // งานที่เลือกอยู่ และชื่อความสำคัญของมัน (เฉพาะงานที่เราปิดได้ ก็ปรับได้)
+    fn priority(&self) -> Option<(u32, i8, &'static str)> {
+        let Some(Id::Task(id)) = self.selected.filter(|_| self.can_end()) else { return None };
+        let nice = self.tasks.iter().find(|t| t.id == id)?.nice;
+        Some((id, nice, match nice { ..=-1 => "High", 0 => "Normal", _ => "Low" }))
     }
 
     // ปิดสิ่งที่เลือกได้ไหม (งานของระบบ และงานของคนอื่นปิดไม่ได้)
@@ -334,6 +345,14 @@ impl TaskManager {
         if self.tab == Tab::Performance {
             if let Some(i) = (0..4).find(|&i| self.card_rect(i).contains(x, y)) {
                 self.graph = i;
+            }
+            return None;
+        }
+        if self.nice_button().contains(x, y) {
+            // วน Normal → Low → (High เฉพาะ root) → Normal
+            if let Some((id, nice, _)) = self.priority() {
+                tasks::set_nice(id, match nice { 0 => 10, 1.. if tasks::cred().is_root() => -5, _ => 0 });
+                self.last_sample = None;
             }
             return None;
         }
@@ -481,7 +500,7 @@ impl TaskManager {
             } else if let Some(t) = self.tasks.iter().find(|t| id == Id::Task(t.id)) {
                 let seconds = t.cpu_seconds;
                 let time = format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
-                let cells = [format!("{}", t.id), row.name.clone(), users::name_of(t.uid), row.state.clone(), format!("{}", t.threads), cpu, time, memory];
+                let cells = [format!("{}", t.id), row.name.clone(), users::name_of(t.uid), row.state.clone(), format!("{}", t.threads), format!("{}", t.nice), cpu, time, memory];
                 for (cell, col) in cells.iter().zip(&columns) {
                     c.draw_text(x + col.2, ry + 3, cell, TEXT.now());
                 }
@@ -499,6 +518,13 @@ impl TaskManager {
         c.fill_rect(Rect::new(x, foot, self.width, 1), LINE.now());
         let threads: u32 = self.tasks.iter().filter(|t| t.name.as_str() != "idle").map(|t| t.threads).sum();
         c.draw_text(x + 12, foot + 15, &format!("{} tasks, {} threads", self.tasks.len(), threads), DIM.now());
+        if let Some((_, _, word)) = self.priority() {
+            let b = self.nice_button();
+            let b = Rect::new(b.x + x, b.y + y, b.w, b.h);
+            c.blend_round(b, 6, SELECT.now(), 255);
+            let text = format!("Priority: {}", word);
+            c.draw_text(b.x + (b.w - text_width(&text)) / 2, b.y + 6, &text, TEXT.now());
+        }
         let b = self.end_button();
         let b = Rect::new(b.x + x, b.y + y, b.w, b.h);
         let on = self.can_end();

@@ -323,13 +323,14 @@ pub fn key_event(key: Key, shift: bool) -> Option<Event> {
 // สิ่งที่ desktop ถือไว้ในหน้าต่าง: แค่เลขของ surface (ภาพจริงอยู่ใน SURFACES)
 pub struct UserWin {
     pub id: u32,
+    pub pid: u32,
     width: i32,
     height: i32,
 }
 
 impl UserWin {
-    pub fn new(id: u32, width: i32, height: i32) -> UserWin {
-        UserWin { id, width, height }
+    pub fn new(id: u32, pid: u32, width: i32, height: i32) -> UserWin {
+        UserWin { id, pid, width, height }
     }
 
     // ผู้ใช้ลากขอบหน้าต่าง: บอกโปรแกรม (โปรแกรมเรียก resize แล้ววาดใหม่ตามขนาดใหม่)

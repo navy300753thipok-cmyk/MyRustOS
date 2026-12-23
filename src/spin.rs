@@ -15,10 +15,11 @@
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // <T> = generic: SpinLock ใช้ห่อข้อมูลได้ทุก type เช่น SpinLock<Writer>, SpinLock<u32>
 pub struct SpinLock<T> {
+    owner: AtomicU64, // rsp ของคนที่ถืออยู่ (0 = ไม่รู้): คนรอจะได้ยก CPU ให้ถูกคน (tasks.rs)
     locked: AtomicBool, // AtomicBool = bool ที่ CPU อ่าน-เขียนได้ในจังหวะเดียว ไม่มีใครแทรกกลางทางได้
     data: UnsafeCell<T>, // UnsafeCell = ทางเดียวใน Rust ที่ยอมให้แก้ข้อมูลผ่าน & ธรรมดาได้ (ต้องใช้ unsafe)
 }
@@ -36,7 +37,7 @@ impl<T: Default> Default for SpinLock<T> {
 impl<T> SpinLock<T> {
     // const fn ทำให้สร้างใน static ได้ (static ต้องรู้ค่าตั้งแต่ตอนคอมไพล์)
     pub const fn new(data: T) -> SpinLock<T> {
-        SpinLock { locked: AtomicBool::new(false), data: UnsafeCell::new(data) }
+        SpinLock { owner: AtomicU64::new(0), locked: AtomicBool::new(false), data: UnsafeCell::new(data) }
     }
 
     // '_ = lifetime: บอกว่า guard มีอายุได้ไม่เกินตัว SpinLock ที่มันยืมมา (ให้ Rust หาชื่อให้เอง)
@@ -61,8 +62,9 @@ impl<T> SpinLock<T> {
                     continue;
                 }
             }
-            crate::tasks::relax(); // ยังมีคนถืออยู่: ยกเวลาให้งานอื่น (เจ้าของกุญแจจะได้ทำจนปล่อย)
+            crate::tasks::relax_for(self.owner.load(Ordering::Relaxed)); // ยังมีคนถืออยู่: ยกเวลาให้งานอื่น (เจ้าของกุญแจจะได้ทำจนปล่อย)
         }
+        self.owner.store(crate::tasks::here(), Ordering::Relaxed);
         SpinLockGuard { lock: self }
     }
 
@@ -70,6 +72,7 @@ impl<T> SpinLock<T> {
     // ใช้ในที่ที่ห้ามรอ เช่น panic handler (ถ้ารอ อาจค้างตลอดไป)
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
         if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            self.owner.store(crate::tasks::here(), Ordering::Relaxed);
             Some(SpinLockGuard { lock: self })
         } else {
             None

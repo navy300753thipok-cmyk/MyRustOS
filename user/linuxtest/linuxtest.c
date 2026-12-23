@@ -407,6 +407,15 @@ done:
     check("select", r == 0 && w == 1, r);
     r = S3(1, 1, 0x40003F000000, 10);
     check("a pointer to missing memory gives EFAULT", r == -14, r);
+    // getpriority gives 20 - nice; a child starts with the value of its parent
+    long before = S3(140, 0, 0, 0);
+    pid = S3(57, 0, 0, 0);
+    if (pid == 0) {
+        long same = S3(140, 0, 0, 0) == before, lower = S3(141, 0, 0, 25 - before), now = S3(140, 0, 0, 0), back = S3(141, 0, 0, 20 - before), id = S3(102, 0, 0, 0);
+        S3(60, same && lower == 0 && now == before - 5 && (id == 0 ? back == 0 : back == -13) && S3(140, 0, 99999, 0) == -3 && S3(140, 9, 0, 0) == -22 ? 0 : 1, 0, 0);
+    }
+    long code = status_of(pid);
+    check("nice: a program may only step back, not forward", code == 0 && S3(140, 0, 0, 0) == before, code);
 }
 
 __attribute__((used)) static void start(u64 *sp) {

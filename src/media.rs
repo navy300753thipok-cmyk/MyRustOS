@@ -223,6 +223,7 @@ impl Media {
     fn task(self: &Arc<Media>, name: &str, job: impl FnOnce(&Media) + Send + 'static) -> Result<(), String> {
         let m = self.clone();
         let id = tasks::spawn(name, true, move || {
+            tasks::set_nice(0, -5); // ภาพและเสียงมีกำหนดเวลา
             job(&m);
             String::new()
         });
