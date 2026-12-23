@@ -40,6 +40,7 @@
 #include "image/webp.h"
 #include "image/image.h"
 #include "myos/svg_myos.h"
+#include "myos/video_myos.h"
 
 /**
  * Initialise image content handlers
@@ -81,6 +82,9 @@ nserror image_init(void)
 #endif
 
 #ifdef WITH_PNG
+	error = myos_video_init(); /* myos */
+	if (error != NSERROR_OK)
+		return error;
 	error = myos_svg_init(); /* myos */
 	if (error != NSERROR_OK)
 		return error;

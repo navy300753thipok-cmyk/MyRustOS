@@ -51,6 +51,7 @@
 #include "html/box_construct.h"
 #include "html/box_special.h"
 #include "myos/svg_myos.h"
+#include "myos/video_myos.h"
 #include "html/box_textarea.h"
 #include "html/form_internal.h"
 
@@ -1200,7 +1201,7 @@ static bool box_svg(dom_node *n, html_content *content, struct box *box, bool *c
 	*convert_children = false;
 	if (box->style == NULL || ns_computed_display(box->style, box_is_root(n)) == CSS_DISPLAY_NONE)
 		return true;
-	url = myos_svg_url(n, box);
+	url = myos_video_is(n) ? myos_video_url(n) : myos_svg_url(n, box);
 	if (url == NULL)
 		return true;
 	box->flags |= IS_REPLACED;
@@ -1937,7 +1938,7 @@ convert_special_elements(dom_node *node,
 		tag_type = DOM_HTML_ELEMENT_TYPE__UNKNOWN;
 	}
 
-	if (myos_svg_is(node)) /* myos */
+	if (myos_svg_is(node) || myos_video_is(node)) /* myos */
 		return box_svg(node, content, box, convert_children);
 
 	switch (tag_type) {

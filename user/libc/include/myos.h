@@ -14,7 +14,7 @@ enum {
     SYS_GETUID = 41, SYS_CHMOD = 42, SYS_CHOWN = 43, SYS_STAT_FULL = 44, SYS_USER = 45,
     SYS_AUDIO_OPEN = 46, SYS_AUDIO_WRITE = 47, SYS_AUDIO_CONTROL = 48,
     SYS_FONT = 49, SYS_THEME = 50, /* 0 = dark, 1 = light */
-    SYS_WIN_MENUS = 51, SYS_CLIPBOARD = 52, SYS_DOWNLOAD = 53, SYS_RANDOM = 54,
+    SYS_WIN_MENUS = 51, SYS_CLIPBOARD = 52, SYS_DOWNLOAD = 53, SYS_RANDOM = 54, SYS_MEDIA = 55,
 };
 
 static inline long __syscall(long n, long a, long b, long c, long d) {
@@ -85,6 +85,15 @@ static inline int myos_win_title(int id, const char *t, size_t n) { return (int)
 static inline int myos_win_menus(int id, const char *text, size_t n) { return (int)__syscall(SYS_WIN_MENUS, id, (long)text, (long)n, 0); }
 /* the text clipboard of the whole system. get: returns the full length, copies only when it fits */
 static inline long myos_clipboard_get(char *buf, size_t n) { return __syscall(SYS_CLIPBOARD, (long)buf, (long)n, 0, 0); }
+/* video and sound of web pages (kernel: media.rs). what = one of these, id = what the first two return (> 0):
+   URL(table of 4: url, bytes, headers, bytes)  LIVE() waits for APPEND  CLOSE  PLAY(0/1)  SEEK(us)  VOLUME(0-100)
+   STATUS(long[10]: picture number, width, height, now us, length us, flags, bytes kept, shown, skipped, -)
+   FRAME(buffer, bytes) -> width << 32 | height of the picture, 0x00RRGGBB   APPEND(table of 6: feed, data, bytes, offset, from, to)
+   -> 0, 1 = damaged, 2 = full   REMOVE(lane, from, to)  BUFFERED(lane, long[2 n], n) -> count   BOX(w, h)  FULL(0/1)  LENGTH(us)  WHY(buffer, bytes) */
+enum { MYOS_MEDIA_URL, MYOS_MEDIA_LIVE, MYOS_MEDIA_CLOSE, MYOS_MEDIA_PLAY, MYOS_MEDIA_SEEK, MYOS_MEDIA_VOLUME, MYOS_MEDIA_STATUS, MYOS_MEDIA_FRAME,
+       MYOS_MEDIA_APPEND, MYOS_MEDIA_REMOVE, MYOS_MEDIA_BUFFERED, MYOS_MEDIA_BOX, MYOS_MEDIA_FULL, MYOS_MEDIA_LENGTH, MYOS_MEDIA_WHY };
+enum { MYOS_MEDIA_KNOWN = 1, MYOS_MEDIA_FAILED = 2, MYOS_MEDIA_PLAYING = 4, MYOS_MEDIA_ENDED = 8, MYOS_MEDIA_WAITING = 16, MYOS_MEDIA_SEEKING = 32, MYOS_MEDIA_ALL = 64, MYOS_MEDIA_ENOUGH = 128 };
+static inline long myos_media(int what, int id, long b, long c, long d) { return __syscall(SYS_MEDIA, what | (long)id << 8, b, c, d); }
 /* random numbers nobody can guess; 0 = done */
 static inline long myos_random(void *buf, size_t n) { return __syscall(SYS_RANDOM, (long)buf, (long)n, 0, 0); }
 static inline long myos_clipboard_set(const char *text, size_t n) { return __syscall(SYS_CLIPBOARD, (long)text, (long)n, 1, 0); }

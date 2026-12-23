@@ -53,6 +53,7 @@
 #include "javascript/duktape/duktape.h"
 #include "javascript/duktape/dukky.h"
 
+#include "myos/video_myos.h"
 #include "myos/css_myos.h"
 #include "myos/csspage_myos.h"
 #include "myos/selector_myos.h"
@@ -1517,6 +1518,92 @@ static duk_ret_t n_random(duk_context *ctx)
 	return 1;
 }
 
+/* video(what, element or number, ...): <video> and <audio>, see video_myos.c and modern.js. Numbers come from us only,
+   and the kernel checks that they belong to this program */
+static duk_ret_t n_video(duk_context *ctx)
+{
+	struct page *p = page_of(ctx);
+	int what = duk_to_int(ctx, 0), id;
+	long v[10];
+
+	if (p == NULL || p->closed)
+		return 0;
+	if (what == MYOS_MEDIA_URL || what == MYOS_MEDIA_LIVE) { /* element, address -> number */
+		dom_node *n = node_at(ctx, 1);
+		if (n == NULL)
+			return 0;
+		myos_video_attach(p->c, n, 0);
+		if (what == MYOS_MEDIA_URL) {
+			duk_size_t length;
+			const char *url = duk_to_lstring(ctx, 2, &length);
+			char head[2100];
+			int m = snprintf(head, sizeof(head), "Referer: %.2000s\r\n", nsurl_access(content_get_url(&p->c->base)));
+			char *hash = strchr(head, '#');
+			if (hash != NULL) m = snprintf(hash, 3, "\r\n") + (int)(hash - head);
+			if (strncmp(nsurl_access(content_get_url(&p->c->base)), "http", 4) != 0 || m >= (int)sizeof(head)) m = 0;
+			v[0] = (long)url, v[1] = (long)length, v[2] = (long)head, v[3] = m;
+			id = (int)myos_media(what, 0, (long)v, 0, 0);
+		} else {
+			id = (int)myos_media(what, 0, 0, 0, 0);
+		}
+		if (id > 0)
+			myos_video_attach(p->c, n, id);
+		duk_push_int(ctx, id);
+		return 1;
+	}
+	if (what == MYOS_MEDIA_CLOSE) {
+		dom_node *n = node_at(ctx, 1);
+		if (n != NULL)
+			myos_video_attach(p->c, n, 0);
+		return 0;
+	}
+	id = duk_to_int(ctx, 1);
+	switch (what) {
+	case MYOS_MEDIA_STATUS:
+		if (myos_media(what, id, (long)v, 0, 0) != 0)
+			return 0;
+		duk_push_array(ctx);
+		for (int i = 0; i < 9; i++) duk_push_number(ctx, (double)v[i]), duk_put_prop_index(ctx, -2, i);
+		return 1;
+	case MYOS_MEDIA_APPEND: { /* number, feed, bytes, offset, from, to */
+		duk_size_t n = 0;
+		void *data = myos_js_bytes(ctx, 3, &n);
+		if (data == NULL && n > 0)
+			return 0;
+		v[0] = duk_to_int(ctx, 2), v[1] = (long)data, v[2] = (long)n;
+		for (int i = 0; i < 3; i++) {
+			double d = (duk_is_number(ctx, 4 + i) ? duk_require_number(ctx, 4 + i) : 0);
+			v[3 + i] = d >= 9e18 || d != d ? 0x7fffffffffffffffL : d <= -9e18 ? -0x7fffffffffffffffL : (long)d;
+		}
+		duk_push_int(ctx, n == 0 ? 0 : (int)myos_media(what, id, (long)v, 0, 0));
+		return 1;
+	}
+	case MYOS_MEDIA_BUFFERED: { /* number, lane -> from, to, from, to ... */
+		long r[128];
+		int n = (int)myos_media(what, id, duk_to_int(ctx, 2), (long)r, 64);
+		duk_push_array(ctx);
+		for (int i = 0; i < n * 2; i++) duk_push_number(ctx, (double)r[i]), duk_put_prop_index(ctx, -2, i);
+		return 1;
+	}
+	case MYOS_MEDIA_WHY: {
+		char why[200];
+		long n = myos_media(what, id, (long)why, sizeof(why), 0);
+		duk_push_lstring(ctx, why, n > 0 ? (duk_size_t)n : 0);
+		return 1;
+	}
+	case MYOS_MEDIA_REMOVE:
+	case MYOS_MEDIA_PLAY: case MYOS_MEDIA_SEEK: case MYOS_MEDIA_VOLUME: case MYOS_MEDIA_FULL: case MYOS_MEDIA_LENGTH: {
+		for (int i = 0; i < 3; i++) {
+			double d = (duk_is_number(ctx, 2 + i) ? duk_require_number(ctx, 2 + i) : 0);
+			v[i] = d != d ? 0 : d >= 9e18 ? 0x7fffffffffffffffL : d <= -9e18 ? -0x7fffffffffffffffL : (long)d;
+		}
+		myos_media(what, id, v[0], v[1], v[2]);
+		return 0;
+	}
+	}
+	return 0;
+}
+
 static duk_ret_t n_encode(duk_context *ctx)
 {
 	duk_size_t n;
@@ -1652,7 +1739,7 @@ void myos_script_page(duk_context *ctx, void *window, void *document)
 		{ "media", n_media, 1 }, { "supports", n_supports, 1 }, { "viewport", n_viewport, 0 }, { "scrolled", n_scrolled, 0 }, { "scroll", n_scroll, 2 },
 		{ "submit", n_submit, 1 }, { "focus", n_focus, 1 }, { "join", n_join, 2 }, { "base", n_base, 0 }, { "url", n_url, 0 }, { "go", n_go, 2 }, { "post", n_post, 2 },
 		{ "reload", n_reload, 0 }, { "history", n_history, 1 }, { "shown", n_shown, 1 }, { "title", n_title, 1 }, { "currentScript", n_script, 0 }, { "comment", n_comment, 1 },
-		{ "link", n_link, 1 }, { "hold", n_hold, 1 }, { "drop", n_drop, 1 }, { "debug", n_debug, 0 }, { "now", n_now, 0 }, { "random", n_random, 1 }, { "encode", n_encode, 1 }, { "decode", n_decode, 3 }, { "read", n_read, 0 },
+		{ "link", n_link, 1 }, { "hold", n_hold, 1 }, { "drop", n_drop, 1 }, { "debug", n_debug, 0 }, { "now", n_now, 0 }, { "random", n_random, 1 }, { "video", n_video, 7 }, { "encode", n_encode, 1 }, { "decode", n_decode, 3 }, { "read", n_read, 0 },
 		{ "write", n_write, 1 }, { "copy", n_copy, 1 }, { "prototypes", n_prototypes, 0 }, { "ready", n_ready, 2 },
 	};
 	struct page *p = calloc(1, sizeof(*p));
@@ -1693,6 +1780,7 @@ void myos_script_page_end(duk_context *ctx)
 	struct page *p = page_of(ctx);
 	if (p == NULL) return;
 	p->closed = true; /* no more scripts: the page is half gone */
+	myos_video_leave(p->c);
 	for (struct page **at = &pages; *at != NULL; at = &(*at)->next) if (*at == p) { *at = p->next; break; }
 	for (struct job **at = &jobs; *at != NULL;) {
 		struct job *j = *at;

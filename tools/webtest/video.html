@@ -1,0 +1,9 @@
+<!doctype html><meta charset=utf-8><title>video</title><style>body{font:14px sans-serif;margin:8px}</style>
+<video id=v src=av.mp4 width=480 controls muted autoplay></video> <audio id=au src=song.m4a controls></audio><pre id=o></pre>
+<script>
+const v=document.getElementById("v"),o=document.getElementById("o"),t0=performance.now(); let n={};
+for(const e of "loadstart durationchange loadedmetadata loadeddata canplay canplaythrough play playing waiting pause seeking seeked ended error volumechange".split(" ")) v.addEventListener(e,()=>{ n[e]=(n[e]||0)+1; o.textContent+=((performance.now()-t0)|0)+" "+e+" "+v.currentTime.toFixed(2)+" r"+v.readyState+"\n"; });
+v.ontimeupdate=()=>{n.on=(n.on||0)+1}; v.addEventListener("timeupdate",()=>n.tu=(n.tu||0)+1);
+setTimeout(()=>{ o.textContent+="now "+v.currentTime.toFixed(2)+" of "+v.duration+" "+v.videoWidth+"x"+v.videoHeight+" buffered "+v.buffered.length+" "+(v.buffered.length?v.buffered.end(0):"")+" "+JSON.stringify(n)+"\n"; v.currentTime=30; },4000);
+setTimeout(()=>{ o.textContent+="after seek "+v.currentTime.toFixed(2)+"\n"; v.pause(); },6000);
+</script>

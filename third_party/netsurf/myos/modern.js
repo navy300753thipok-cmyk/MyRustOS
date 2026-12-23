@@ -212,6 +212,7 @@ define(P.EventTarget, {
 	}
 });
 define(window, { __proto__: null, EventTarget });
+const blobs = new Map();
 const fire = (target, type, C = Event, init) => target.dispatchEvent(new C(type, init));
 
 /* ---------- nodes ---------- */
@@ -231,6 +232,7 @@ const inside = n => { for (; n; n = n.parentNode) if (n === document) return tru
 const parts = n => n.nodeType === 11 ? Array.from(n.childNodes) : [n];
 /* scripts put into the page by a script run; <script> made by innerHTML do not */
 function arrived(nodes) {
+	for (const n of nodes) if (n.nodeType === 1 && (n.firstChild || /^(VIDEO|AUDIO|SOURCE)$/.test(n.nodeName))) wakeMedia(n);
 	if (shadowCount > 0) { slotsLater(); for (const n of nodes) scopeStyles(n); }
 	if (registry.size > 0) for (const n of nodes) if (inside(n)) upgradeTree(n);
 }
@@ -281,7 +283,7 @@ define(NodeP, {
 { /* textContent: the setter must tell observers */
 	const d = Object.getOwnPropertyDescriptor(NodeP, "textContent");
 	define(NodeP, {
-		get textContent() { return this.nodeType === 9 ? null : d.get.call(this); },
+		get textContent() { return this.nodeType === 9 ? null : d.get.call(this) ?? ""; },
 		set textContent(v) {
 			const old = observers.size > 0 || registry.size > 0 ? Array.from(this.childNodes) : [];
 			d.set.call(this, v === null || v === undefined ? "" : String(v));
@@ -564,10 +566,271 @@ const insides = new WeakMap();
 const insideOf = f => { if (!inside(f)) return null; let w = insides.get(f); if (!w) { const d = document.implementation.createHTMLDocument(""); define(d, { __proto__: null, open() { return d; }, write() {}, writeln() {}, close() {} }); insides.set(f, w = define(new EventTarget(), { __proto__: null, document: d, frameElement: f, parent: window, top: window, postMessage() {}, focus() {}, location: { href: "about:blank", replace() {} }, getComputedStyle: e => window.getComputedStyle(e) })); define(d, { __proto__: null, defaultView: w }); } return w; };
 define(P.HTMLIFrameElement, { get contentWindow() { return insideOf(this); }, get contentDocument() { const w = attr(this, "src") ? null : insideOf(this); return w && w.document; } });
 reflect(P.HTMLMetaElement, ["name", "content", "httpEquiv", "charset"], "text");
-for (const n of ["HTMLVideoElement", "HTMLAudioElement"]) if (P[n]) {
-	reflect(P[n], ["src", "poster"], "url"), reflect(P[n], ["autoplay", "loop", "controls", "muted", "playsInline"], "bool"), reflect(P[n], ["preload"], "text");
-	define(P[n], { play() { return Promise.reject(new DOMException("this browser plays no media", "NotSupportedError")); }, pause() {}, load() {}, canPlayType() { return ""; }, paused: true, ended: false, currentTime: 0, duration: NaN, volume: 1, readyState: 0, networkState: 0, buffered: { length: 0 }, videoWidth: 0, videoHeight: 0 });
+/* ---------- video and sound: the kernel plays (N.video), this is what a page sees of it ---------- */
+
+const V = { url: 0, live: 1, close: 2, play: 3, seek: 4, volume: 5, status: 6, append: 8, remove: 9, buffered: 10, full: 12, length: 13, why: 14 };
+const medias = new WeakMap(), working = new Set();
+let gesture = false; /* the user has clicked or typed something: from then on a page may make sound by itself */
+const ranges = list => { const r = Object.create(TimeRanges.prototype); rangeLists.set(r, list); return r; };
+const rangeLists = new WeakMap();
+class TimeRanges {
+	constructor() { throw new TypeError("Illegal constructor"); }
+	get length() { return rangeLists.get(this).length; }
+	start(i) { const l = rangeLists.get(this); if (!(i >= 0 && i < l.length)) throw new DOMException("no such range", "IndexSizeError"); return l[i][0]; }
+	end(i) { const l = rangeLists.get(this); if (!(i >= 0 && i < l.length)) throw new DOMException("no such range", "IndexSizeError"); return l[i][1]; }
 }
+const pairs = (id, lane) => { const v = N.video(V.buffered, id, lane) || [], out = []; for (let i = 0; i < v.length; i += 2) out.push([v[i] / 1e6, v[i + 1] / 1e6]); return out; };
+const common = (a, b) => { const out = []; for (const x of a) for (const y of b) { const l = Math.max(x[0], y[0]), h = Math.min(x[1], y[1]); if (l < h) out.push([l, h]); } return out; };
+/* what we can play: H.264 up to High and AAC-LC, in MP4 */
+function plays(type) {
+	const t = String(type).toLowerCase(), kind = t.split(";")[0].trim();
+	if (!/^(video|audio)\/(mp4|x-m4v|x-m4a|m4a|quicktime)$/.test(kind)) return "";
+	const number = name => { const m = new RegExp("[; ]" + name + "=\"?([\\d.]+)").exec(t); return m ? Number(m[1]) : 0; };
+	if (number("width") > 1920 || number("height") > 1920 || number("framerate") > 61) return "";
+	const light = /eotf="?([\w.-]+)/.exec(t);
+	if (light && light[1] !== "bt709") return "";
+	const m = /codecs="?([^"]*)/.exec(t);
+	if (!m) return "maybe";
+	for (const c of m[1].split(",")) if (!/^(avc[13]\.(42|4d|58|64)[0-9a-f]{2}([0-2][0-9a-f]|3[0-3])|mp4a\.40\.(2|02)|mp4a\.67)$/.test(c.trim())) return "";
+	return "probably";
+}
+const mediaError = (code, message) => { const e = Object.create(MediaError.prototype); return define(e, { __proto__: null, code, message }); };
+class MediaError { constructor() { throw new TypeError("Illegal constructor"); } }
+for (const [i, n] of ["MEDIA_ERR_ABORTED", "MEDIA_ERR_NETWORK", "MEDIA_ERR_DECODE", "MEDIA_ERR_SRC_NOT_SUPPORTED"].entries()) MediaError[n] = MediaError.prototype[n] = i + 1;
+function mediaOf(e) {
+	let m = medias.get(e);
+	if (!m) medias.set(e, m = { e, id: 0, src: "", ready: 0, net: 0, paused: true, ended: false, duration: NaN, w: 0, h: 0, volume: 1, muted: e.hasAttribute("muted"), rate: 1, seeking: false, now: 0, error: null, waiting: [], source: null, told: 0, running: false, shown: 0, dropped: 0, serial: 0, auto: true, tracks: null, asked: false });
+	return m;
+}
+const tell = (m, type) => {
+	const event = new Event(type), before = m.e["on" + type];
+	m.e.dispatchEvent(event);
+	if (typeof before === "function" && Object.hasOwn(m.e, "on" + type)) guard(before, m.e, event);
+	else if (before === undefined && attr(m.e, "on" + type)) guard(() => (0, eval)("(function(event){" + attr(m.e, "on" + type) + "\n})").call(m.e, event));
+};
+const settle = (m, error) => { const list = m.waiting; m.waiting = []; for (const [yes, no] of list) error ? no(error) : yes(); };
+const loud = m => m.id && N.video(V.volume, m.id, m.muted ? 0 : Math.round(m.volume * 100));
+function unload(m) {
+	if (m.id) N.video(V.close, m.e);
+	if (m.source) { const s = m.source; m.source = null; closeSource(s); }
+	working.delete(m);
+	const was = m.ready;
+	Object.assign(m, { id: 0, ready: 0, net: 0, ended: false, duration: NaN, w: 0, h: 0, seeking: false, now: 0, error: null, running: false, serial: 0, src: "", first: false });
+	if (was > 0) tell(m, "emptied");
+}
+function choose(e) {
+	const own = attr(e, "src");
+	if (own !== null) return own === "" ? "" : N.join(document.baseURI, own) || "";
+	for (const s of e.querySelectorAll("source")) { const type = attr(s, "type"); if (attr(s, "src") && (!type || plays(type))) return N.join(document.baseURI, attr(s, "src")) || ""; }
+	return e.querySelector("source") ? "" : null;
+}
+function failed(m, code, why) {
+	m.error = mediaError(code, why); m.net = 3; m.asked = false;
+	settle(m, new DOMException(why, "NotSupportedError"));
+	tell(m, "error");
+}
+function open(e) {
+	const m = mediaOf(e), src = choose(e);
+	unload(m);
+	if (src === null) return m;
+	m.src = src; m.net = 2; m.auto = true;
+	const blob = src.startsWith("blob:") ? blobs.get(src) : null;
+	later(() => {
+		if (m.src !== src || m.id) return;
+		tell(m, "loadstart");
+		if (blob instanceof MediaSource) {
+			m.id = N.video(V.live, e);
+			if (m.id > 0) { m.source = blob; openSource(blob, m); }
+		} else if (/^https?:/.test(src)) m.id = N.video(V.url, e, src);
+		if (!(m.id > 0)) { m.id = 0; failed(m, 4, "this browser cannot play " + (src.length > 100 ? src.slice(0, 100) : src || "this")); return; }
+		loud(m);
+		working.add(m);
+		watch();
+		if (!m.paused) N.video(V.play, m.id, 1);
+	});
+	return m;
+}
+let watching = null;
+function watch() { if (!watching && working.size > 0) watching = setInterval(() => { for (const m of [...working]) guard(step, null, m); if (working.size === 0) { clearInterval(watching); watching = null; } }, 40); }
+function step(m) {
+	const s = N.video(V.status, m.id);
+	if (!s) return;
+	const [serial, w, h, now, length, flags, , shown, dropped] = s, known = flags & 1, enough = flags & 128;
+	m.shown = shown; m.dropped = dropped;
+	if (flags & 2) { const why = N.video(V.why, m.id); working.delete(m); failed(m, m.ready > 0 ? 3 : 4, why || "cannot be played"); return; }
+	if (!known) return;
+	m.now = now / 1e6;
+	const duration = m.source ? sourceOf(m.source).duration : length > 0 ? length / 1e6 : NaN;
+	if (duration !== m.duration && !(isNaN(duration) && isNaN(m.duration))) { m.duration = duration; tell(m, "durationchange"); }
+	if (w !== m.w || h !== m.h) { m.w = w; m.h = h; if (m.ready > 0) tell(m, "resize"); }
+	if (m.ready < 1) { m.ready = 1; tell(m, "loadedmetadata"); if (m.id === 0) return; }
+	if (m.ready < 2 && (serial > 0 || w === 0 && enough)) { m.ready = 2; if (!m.first) { m.first = true; tell(m, "loadeddata"); } if (m.id === 0) return; }
+	if (m.ready >= 2 && m.ready < 4 && enough) {
+		m.ready = 4; tell(m, "canplay"); tell(m, "canplaythrough");
+		if (m.auto && m.paused && m.e.hasAttribute("autoplay") && (gesture || m.muted)) { m.paused = false; tell(m, "play"); if (m.id) N.video(V.play, m.id, 1); }
+	}
+	if (m.id === 0) return;
+	if (m.seeking && !(flags & 32) && (enough || m.serial !== serial)) { m.seeking = false; tell(m, "timeupdate"); tell(m, "seeked"); }
+	m.serial = serial;
+	const running = !m.paused && !(flags & 16) && !!(flags & 4);
+	if (running && !m.running) { m.running = true; settle(m); tell(m, "playing"); }
+	if (!running && m.running && !(flags & 8)) { m.running = false; if (!m.paused && !m.seeking) { m.ready = 2; tell(m, "waiting"); } }
+	if ((flags & 8) && !m.ended) {
+		if (m.e.hasAttribute("loop")) { N.video(V.seek, m.id, 0); N.video(V.play, m.id, 1); return; }
+		m.ended = true; m.running = false;
+		if (!isNaN(m.duration)) m.now = m.duration;
+		tell(m, "timeupdate");
+		if (!m.paused) { m.paused = true; tell(m, "pause"); }
+		tell(m, "ended");
+		return;
+	}
+	if (Math.abs(m.now - m.told) >= 0.25) { m.told = m.now; tell(m, "timeupdate"); if (!m.source && !(flags & 64)) tell(m, "progress"); }
+}
+function play(m) {
+	if (!gesture && !m.muted) return Promise.reject(new DOMException("play() needs a click or a key first, or no sound", "NotAllowedError"));
+	if (m.error) return Promise.reject(new DOMException(m.error.message, "NotSupportedError"));
+	if (!m.src) open(m.e);
+	m.auto = false;
+	if (m.ended) { m.ended = false; if (m.id) N.video(V.seek, m.id, 0); }
+	if (m.paused) { m.paused = false; later(() => { tell(m, "play"); if (m.ready < 3) tell(m, "waiting"); }); }
+	if (m.id) N.video(V.play, m.id, 1);
+	return m.running ? Promise.resolve() : new Promise((yes, no) => m.waiting.push([yes, no]));
+}
+function pause(m) {
+	m.auto = false;
+	if (m.paused) return;
+	m.paused = true; m.running = false;
+	if (m.id) N.video(V.play, m.id, 0);
+	later(() => { tell(m, "timeupdate"); tell(m, "pause"); });
+	settle(m, new DOMException("pause() was called before it could play", "AbortError"));
+}
+function seek(m, t) {
+	t = Number(t);
+	if (!Number.isFinite(t)) throw new TypeError("not a time");
+	if (!m.id) { m.now = t; return; }
+	t = Math.max(0, isNaN(m.duration) ? t : Math.min(t, m.duration));
+	m.now = m.told = t; m.ended = false; m.seeking = true;
+	if (m.ready > 1) m.ready = 1;
+	N.video(V.seek, m.id, t * 1e6);
+	if (!m.paused) N.video(V.play, m.id, 1);
+	later(() => tell(m, "seeking"));
+}
+/* the controls that video_myos.c draws */
+function press(e, x, y) {
+	const m = mediaOf(e), r = e.getBoundingClientRect(), px = x - r.left, line = r.width - 130;
+	if (y > r.bottom - 36 && px > 34 && px < 46 + line && m.duration > 0) { seek(m, (px - 40) / line * m.duration); return; }
+	if (y > r.bottom - 36 && px > 46 + line) return;
+	if (m.paused) play(m).catch(() => {}); else pause(m);
+}
+if (!P.HTMLMediaElement) P.HTMLMediaElement = Object.create(P.HTMLElement);
+for (const n of ["HTMLVideoElement", "HTMLAudioElement"]) { Object.setPrototypeOf(P[n], P.HTMLMediaElement); reflect(P[n], ["width", "height"], "number"); }
+reflect(P.HTMLVideoElement, ["poster"], "url"), reflect(P.HTMLVideoElement, ["playsInline"], "bool");
+reflect(P.HTMLMediaElement, ["autoplay", "loop", "controls"], "bool"), reflect(P.HTMLMediaElement, ["preload", "crossOrigin"], "text");
+const setAttr = (e, n, v) => e.setAttribute(n, v);
+define(P.HTMLMediaElement, {
+	get src() { const s = attr(this, "src"); return s === null ? "" : s === "" ? "" : N.join(document.baseURI, s) || s; }, set src(v) { setAttr(this, "src", String(v)); open(this); },
+	get currentSrc() { return mediaOf(this).src; }, get srcObject() { return null; }, set srcObject(v) { if (v !== null) throw new TypeError("not supported"); },
+	load() { const m = mediaOf(this); m.paused = true; settle(m, new DOMException("a new load", "AbortError")); open(this); },
+	play() { return play(mediaOf(this)); }, pause() { pause(mediaOf(this)); }, canPlayType(t) { return plays(t); },
+	get paused() { return mediaOf(this).paused; }, get ended() { return mediaOf(this).ended; }, get seeking() { return mediaOf(this).seeking; }, get error() { return mediaOf(this).error; },
+	get readyState() { return mediaOf(this).ready; }, get networkState() { return mediaOf(this).net; }, get duration() { return mediaOf(this).duration; },
+	get currentTime() { const m = mediaOf(this); if (m.id && m.running) { const s = N.video(V.status, m.id); if (s) m.now = s[3] / 1e6; } return m.now; }, set currentTime(t) { seek(mediaOf(this), t); }, fastSeek(t) { seek(mediaOf(this), t); },
+	get volume() { return mediaOf(this).volume; }, set volume(v) { v = Number(v); if (!(v >= 0 && v <= 1)) throw new DOMException("volume is 0 to 1", "IndexSizeError"); const m = mediaOf(this); if (m.volume === v) return; m.volume = v; loud(m); later(() => tell(m, "volumechange")); },
+	get muted() { return mediaOf(this).muted; }, set muted(v) { const m = mediaOf(this); if (m.muted === !!v) return; m.muted = !!v; loud(m); later(() => tell(m, "volumechange")); },
+	get defaultMuted() { return this.hasAttribute("muted"); }, set defaultMuted(v) { this.toggleAttribute("muted", !!v); },
+	get playbackRate() { return mediaOf(this).rate; }, set playbackRate(v) { const m = mediaOf(this); if (m.rate !== Number(v)) { m.rate = 1; later(() => tell(m, "ratechange")); } }, defaultPlaybackRate: 1, preservesPitch: true,
+	get buffered() { const m = mediaOf(this); if (!m.id) return ranges([]); if (m.source) return ranges(bufferedOf(m.source)); const v = pairs(m.id, 0), a = pairs(m.id, 1); return ranges(v.length && a.length ? common(v, a) : v.length ? v : a); },
+	get seekable() { const m = mediaOf(this); return ranges(m.duration > 0 && m.duration < Infinity ? [[0, m.duration]] : []); }, get played() { const m = mediaOf(this); return ranges(m.now > 0 ? [[0, m.now]] : []); },
+	get textTracks() { const m = mediaOf(this); return m.tracks || (m.tracks = define(new EventTarget(), { __proto__: null, length: 0, getTrackById: () => null, [Symbol.iterator]: () => [][Symbol.iterator]() })); }, addTextTrack(kind, label = "", language = "") { return define(new EventTarget(), { __proto__: null, kind, label, language, mode: "disabled", cues: null, activeCues: null, addCue() {}, removeCue() {} }); },
+	get mediaKeys() { return null; }, setMediaKeys() { return Promise.reject(new DOMException("no protected media here", "NotSupportedError")); }, get sinkId() { return ""; }, disableRemotePlayback: true, captureStream() { throw new DOMException("not supported", "NotSupportedError"); }
+});
+/* <video src> that came by innerHTML or appendChild, <source> put into one, src set as an attribute */
+function wakeMedia(n) {
+	const list = /^(VIDEO|AUDIO)$/.test(n.nodeName) ? [n] : n.nodeName === "SOURCE" ? (n.parentNode && /^(VIDEO|AUDIO)$/.test(n.parentNode.nodeName) ? [n.parentNode] : []) : n.querySelectorAll("video,audio");
+	for (const e of list) { const m = mediaOf(e); if (!m.src && !m.id && choose(e)) open(e); }
+}
+for (const n of ["HTMLVideoElement", "HTMLAudioElement"]) define(P[n], { setAttribute(name, value) { P.Element.setAttribute.call(this, name, value); if (String(name).toLowerCase() === "src") open(this); } });
+define(P.HTMLVideoElement, {
+	get videoWidth() { const m = mediaOf(this); return m.ready > 0 ? m.w : 0; }, get videoHeight() { const m = mediaOf(this); return m.ready > 0 ? m.h : 0; }, disablePictureInPicture: true,
+	getVideoPlaybackQuality() { const m = mediaOf(this); return { creationTime: performance.now(), totalVideoFrames: m.shown + m.dropped, droppedVideoFrames: m.dropped, corruptedVideoFrames: 0 }; },
+	requestPictureInPicture() { return Promise.reject(new DOMException("not supported", "NotSupportedError")); }
+});
+for (const [i, n] of ["HAVE_NOTHING", "HAVE_METADATA", "HAVE_CURRENT_DATA", "HAVE_FUTURE_DATA", "HAVE_ENOUGH_DATA"].entries()) P.HTMLMediaElement[n] = i;
+for (const [i, n] of ["NETWORK_EMPTY", "NETWORK_IDLE", "NETWORK_LOADING", "NETWORK_NO_SOURCE"].entries()) P.HTMLMediaElement[n] = i;
+
+/* Media Source Extensions: the page loads the pieces itself and hands them over */
+const sources = new WeakMap(), buffers = new WeakMap();
+const sourceOf = s => sources.get(s), bufferOf = b => buffers.get(b);
+const mediaListOf = items => Object.assign(define(new EventTarget(), { __proto__: null, get length() { return items.length; }, [Symbol.iterator]: () => items[Symbol.iterator](), item: i => items[i] || null }), {});
+const refresh = list => { for (let i = 0; i < 4; i++) { if (i < list.items.length) list[i] = list.items[i]; else delete list[i]; } };
+const makeList = () => { const items = [], l = mediaListOf(items); define(l, { __proto__: null, items }); return l; };
+class MediaSource extends EventTarget {
+	constructor() { super(); sources.set(this, { state: "closed", duration: NaN, all: makeList(), media: null, next: 0 }); define(this, { __proto__: null, onsourceopen: null, onsourceended: null, onsourceclose: null }); }
+	get readyState() { return sourceOf(this).state; } get sourceBuffers() { return sourceOf(this).all; } get activeSourceBuffers() { return sourceOf(this).all; }
+	get duration() { const s = sourceOf(this); return s.state === "closed" ? NaN : s.duration; }
+	set duration(v) { const s = sourceOf(this); v = Number(v); if (!(v >= 0)) throw new TypeError("not a duration"); if (s.state !== "open" || s.all.items.some(b => b.updating)) throw new DOMException("not now", "InvalidStateError"); s.duration = v; N.video(V.length, s.media.id, v === Infinity ? 0 : v * 1e6); }
+	addSourceBuffer(type) {
+		const s = sourceOf(this);
+		if (!type) throw new TypeError("no type");
+		if (!plays(type)) throw new DOMException("cannot play " + type, "NotSupportedError");
+		if (s.state !== "open") throw new DOMException("the source is not open", "InvalidStateError");
+		if (s.next >= 4) throw new DOMException("too many", "QuotaExceededError");
+		const b = new SourceBuffer(makeKey, this, s.next++, String(type));
+		s.all.items.push(b); refresh(s.all);
+		later(() => emit(s.all, new Event("addsourcebuffer")));
+		return b;
+	}
+	removeSourceBuffer(b) { const s = sourceOf(this), i = s.all.items.indexOf(b); if (i < 0) throw new DOMException("not here", "NotFoundError"); bufferOf(b).gone = true; s.all.items.splice(i, 1); refresh(s.all); later(() => emit(s.all, new Event("removesourcebuffer"))); }
+	endOfStream(error) { const s = sourceOf(this); if (s.state !== "open" || s.all.items.some(b => b.updating)) throw new DOMException("not now", "InvalidStateError"); s.state = "ended"; if (error) failed(s.media, error === "network" ? 2 : 3, "the page reports a " + error + " error"); else { N.video(V.full, s.media.id, 1); const all = bufferedOf(this); if (all.length) s.duration = Math.max(all[all.length - 1][1], isNaN(s.duration) || s.duration === Infinity ? 0 : 0); } later(() => emit(this, new Event("sourceended"))); }
+	setLiveSeekableRange() {} clearLiveSeekableRange() {}
+	static isTypeSupported(type) { return plays(type) !== "" && /^(video|audio)\/mp4/i.test(type); }
+	static canConstructInDedicatedWorker = false;
+}
+const makeKey = {};
+class SourceBuffer extends EventTarget {
+	constructor(key, source, feed, type) {
+		if (key !== makeKey) throw new TypeError("Illegal constructor");
+		super();
+		buffers.set(this, { source, feed, type, updating: false, offset: 0, from: 0, to: Infinity, gone: false, turn: 0 });
+		define(this, { __proto__: null, mode: "segments", onupdatestart: null, onupdate: null, onupdateend: null, onerror: null, onabort: null });
+	}
+	get updating() { return bufferOf(this).updating; } get timestampOffset() { return bufferOf(this).offset; } set timestampOffset(v) { check(this); bufferOf(this).offset = Number(v); }
+	get appendWindowStart() { return bufferOf(this).from; } set appendWindowStart(v) { check(this); bufferOf(this).from = Number(v); } get appendWindowEnd() { return bufferOf(this).to; } set appendWindowEnd(v) { check(this); bufferOf(this).to = Number(v); }
+	get buffered() { const b = bufferOf(this), s = sourceOf(b.source); if (b.gone || !s.media) throw new DOMException("removed", "InvalidStateError"); return ranges(lanesOf(b, s)); }
+	get audioTracks() { return mediaListOf([]); } get videoTracks() { return mediaListOf([]); } get textTracks() { return mediaListOf([]); }
+	appendBuffer(data) {
+		const b = check(this), s = sourceOf(b.source);
+		const bytes = ArrayBuffer.isView(data) ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) : data instanceof ArrayBuffer ? data.slice(0) : null;
+		if (!bytes) throw new TypeError("not a buffer");
+		if (s.state === "ended") { s.state = "open"; N.video(V.full, s.media.id, 0); later(() => emit(b.source, new Event("sourceopen"))); }
+		/* the page is asked to throw something away before it hands over more */
+		const done = N.video(V.append, s.media.id, b.feed, bytes, b.offset * 1e6, b.from * 1e6, b.to === Infinity ? Infinity : b.to * 1e6);
+		if (done === 2) throw new DOMException("the buffer is full", "QuotaExceededError");
+		work(this, b, () => { if (done !== 0) { emit(this, new Event("error")); if (s.media) failed(s.media, 3, "damaged media data"); return false; } });
+	}
+	remove(from, to) {
+		const b = check(this), s = sourceOf(b.source);
+		from = Number(from); to = Number(to);
+		if (!(from >= 0) || !(to > from)) throw new TypeError("not a range");
+		for (const lane of kindsOf(b)) N.video(V.remove, s.media.id, lane, from * 1e6, to === Infinity ? Infinity : to * 1e6);
+		work(this, b, () => {});
+	}
+	abort() { const b = bufferOf(this), s = sourceOf(b.source); if (b.gone || s.state !== "open") throw new DOMException("the source is not open", "InvalidStateError"); if (b.updating) { b.updating = false; b.turn++; emit(this, new Event("abort")); emit(this, new Event("updateend")); } b.from = 0; b.to = Infinity; }
+	changeType(type) { const b = check(this); if (!plays(type)) throw new DOMException("cannot play " + type, "NotSupportedError"); b.type = String(type); }
+}
+const kindsOf = b => { const t = b.type.toLowerCase(), v = /avc/.test(t) || !/codecs/.test(t) && t.startsWith("video"), a = /mp4a/.test(t) || !/codecs/.test(t) && t.startsWith("audio"); return [...(v ? [0] : []), ...(a ? [1] : [])]; };
+const lanesOf = (b, s) => { const l = kindsOf(b).map(k => pairs(s.media.id, k)); return l.length === 2 ? common(l[0], l[1]) : l[0] || []; };
+const bufferedOf = source => { const s = sourceOf(source); if (!s.media) return []; const l = s.all.items.map(b => lanesOf(bufferOf(b), s)); return l.length === 0 ? [] : l.reduce(common); };
+const check = buffer => { const b = bufferOf(buffer); if (b.gone || !sourceOf(b.source).media) throw new DOMException("the buffer was removed", "InvalidStateError"); if (b.updating) throw new DOMException("still busy", "InvalidStateError"); return b; };
+function work(buffer, b, after) {
+	const turn = ++b.turn;
+	b.updating = true;
+	later(() => { if (b.turn === turn) emit(buffer, new Event("updatestart")); });
+	setTimeout(() => { if (b.turn !== turn) return; b.updating = false; if (after() !== false) emit(buffer, new Event("update")); emit(buffer, new Event("updateend")); }, 0);
+}
+function openSource(source, m) { const s = sourceOf(source); s.media = m; s.state = "open"; emit(source, new Event("sourceopen")); }
+function closeSource(source) { const s = sourceOf(source); s.state = "closed"; s.media = null; for (const b of s.all.items) bufferOf(b).gone = true; s.all.items.length = 0; refresh(s.all); later(() => emit(source, new Event("sourceclose"))); }
+
 const templates = new WeakMap();
 define(P.HTMLTemplateElement, { get content() { let f = templates.get(this); if (!f) { f = document.createDocumentFragment(); while (this.firstChild) native.append.call(f, this.firstChild); templates.set(this, f); } return f; } });
 define(P.HTMLTemplateElement, { get innerHTML() { return inner(this.content); }, set innerHTML(v) { const f = this.content; while (f.firstChild) native.remove.call(f, f.firstChild); native.append.call(f, parseFor(v)); } });
@@ -872,6 +1135,9 @@ for (const name in P) {
 	Object.defineProperty(window, name, { value: constructorOf(name, P[name]), writable: true, configurable: true, enumerable: false });
 }
 define(P.HTMLSlotElement, { assignedNodes() { const root = this.closest("[data-shadow]"), host = root && root.host, name = attr(this, "name") || ""; return host ? Array.from(host.childNodes).filter(n => n !== root && (n.nodeType === 1 ? (attr(n, "slot") || "") === name : n.nodeType === 3 && !name)) : []; }, assignedElements() { return this.assignedNodes().filter(n => n.nodeType === 1); }, get name() { return attr(this, "name") || ""; } });
+for (const n of ["HTMLMediaElement"]) if (!(n in window) || window[n].prototype !== P[n]) Object.defineProperty(window, n, { value: constructorOf(n, P[n]), writable: true, configurable: true, enumerable: false });
+define(window, { __proto__: null, MediaSource, SourceBuffer, TimeRanges, MediaError });
+for (const [i, n] of ["HAVE_NOTHING", "HAVE_METADATA", "HAVE_CURRENT_DATA", "HAVE_FUTURE_DATA", "HAVE_ENOUGH_DATA"].entries()) window.HTMLMediaElement[n] = i;
 /* names that pages mention, mostly behind "instanceof" */
 for (const name of ["SVGAnimatedString", "SVGAnimatedLength", "SVGLength", "Animation", "KeyframeEffect", "AnimationTimeline", "ClipboardItem", "MediaQueryList", "Selection", "StaticRange", "VisualViewport", "ElementInternals",
 	"HTMLMediaElement", "PerformanceEntry", "PerformanceNavigationTiming", "CSSStyleDeclaration", "CSSRuleList", "StyleSheet", "StyleSheetList", "CSSStyleRule", "CSSMediaRule", "DOMStringMap", "DOMPoint", "DOMMatrix", "NodeIterator", "Storage", "Screen", "Crypto", "XMLDocument",
@@ -955,7 +1221,6 @@ class URL {
 	static createObjectURL(blob) { const url = "blob:" + location.origin + "/" + crypto.randomUUID(); blobs.set(url, blob); return url; } static revokeObjectURL(url) { blobs.delete(String(url)); }
 }
 const decode = s => { try { return decodeURI(s); } catch (e) { return s; } };
-const blobs = new Map();
 
 /* the address of the page: pushState() changes it without loading anything */
 let here = N.url();
@@ -1351,7 +1616,7 @@ const blur = e => {
 	fire(e, "blur", FocusEvent); fire(e, "focusout", FocusEvent, { bubbles: true });
 };
 let lastKey = "";
-native.listen.call(document, "keydown", e => { lastKey = e.key; }, true);
+native.listen.call(document, "keydown", e => { lastKey = e.key; if (e.isTrusted !== false) gesture = true; }, true);
 /* events the browser itself makes */
 const trusted = e => define(e, { __proto__: null, isTrusted: true });
 const specials = {
@@ -1375,6 +1640,7 @@ N.ready({
 			fire(document, "readystatechange");
 			const body = document.body, on = body && attr(body, "onload");
 			if (on && typeof window.onload !== "function") guard(() => (0, eval)("(function(event){" + on + "\n})").call(window, new Event("load")));
+			for (const e of document.querySelectorAll("video,audio")) if (!mediaOf(e).src && !mediaOf(e).id) open(e);
 			fire(window, "load");
 			fire(window, "pageshow", PageTransitionEvent);
 			if (here.includes("#")) toHash();
@@ -1391,7 +1657,9 @@ N.ready({
 		if (type === "mousemove" && !moves) return true;
 		const init = { bubbles: true, cancelable: true, composed: true, view: window, clientX, clientY, screenX: clientX, screenY: clientY, pageX, pageY, detail: type === "click" ? 1 : 0, buttons: type === "mousedown" ? 1 : 0, ctrlKey: !!(mods & 4096), shiftKey: !!(mods & 2048), altKey: !!(mods & 8192) };
 		if (type !== "click") node.dispatchEvent(trusted(new PointerEvent(type.replace("mouse", "pointer"), init)));
+		if (type === "mousedown") gesture = true;
 		const r = node.dispatchEvent(trusted(new MouseEvent(type, init)));
+		if (type === "click" && r !== false && /^(VIDEO|AUDIO)$/.test(node.nodeName) && node.hasAttribute("controls")) press(node, clientX, clientY);
 		if (type === "mouseover" || type === "mouseout") /* the ones that do not bubble: every element that was entered or left */
 			for (let n = node; n && n.nodeType === 1; n = n.parentNode) { const enter = type === "mouseover"; if (entered.has(n) === enter && enter) break; if (enter) entered.add(n); else entered.delete(n); if (hovers) { n.dispatchEvent(new MouseEvent(enter ? "mouseenter" : "mouseleave", init)); n.dispatchEvent(new PointerEvent(enter ? "pointerenter" : "pointerleave", init)); } }
 		if (type === "mousedown" && active && !active.contains(node)) { const a = active; if (a !== before) blur(a); }

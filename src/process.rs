@@ -194,6 +194,7 @@ pub fn try_keys(pid: u32, buffer: &mut [u8]) -> Option<i64> {
 pub fn forget(pid: u32) {
     crate::linux::forget(pid);
     crate::audio::forget(pid);
+    crate::media::forget(pid);
     crate::usergfx::forget(pid);
     // โปรแกรมจบ = เลิกทุกงานโหลดของมัน (หยุดงานเบื้องหลังด้วย ไม่ให้โหลดต่อเปล่า ๆ)
     let running: Vec<u32> = {
@@ -979,6 +980,8 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             crate::random::fill(out);
             0
         }
+        // media(งาน | เลขวิดีโอ << 8, ...): วิดีโอในหน้าเว็บ (media.rs)
+        55 => media_call(pid, a & 0xFF, (a >> 8) as u32, b, c, d),
         // clipboard(buffer, bytes, 0 = อ่าน / 1 = เขียน): อ่านคืนความยาวทั้งหมด ก๊อปให้เมื่อ buffer พอ
         52 if c == 1 => {
             let Some(text) = user_slice(a, b.min(1 << 20)) else { return -EINVAL };
@@ -994,6 +997,116 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             text.len() as i64
         }
         _ => -1, // ไม่รู้จักบริการนี้
+    }
+}
+
+// system call 55: งานย่อยเรียงตาม enum ใน user/libc/include/myos.h (MYOS_MEDIA_...)
+fn media_call(pid: u32, what: u64, id: u32, b: u64, c: u64, d: u64) -> i64 {
+    use crate::media::{self, Media};
+    let table = |at: u64, n: u64| user_slice(at, n * 8).map(|raw| raw.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect::<Vec<u64>>());
+    if what <= 1 {
+        let opened = if what == 1 {
+            Media::open_live(pid)
+        } else {
+            let Some(v) = table(b, 4) else { return -EINVAL };
+            let text = |at: u64, n: u64| if n == 0 { Some(String::new()) } else { user_slice(at, n.min(16384)).map(|b| String::from_utf8_lossy(b).into_owned()) };
+            let (Some(url), Some(headers)) = (text(v[0], v[1]), text(v[2], v[3])) else { return -EINVAL };
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return -EINVAL;
+            }
+            Media::open_url(&url, &headers, pid)
+        };
+        return match opened.ok().and_then(media::add) {
+            Some(id) => id as i64,
+            None => -EAGAIN,
+        };
+    }
+    let Some(m) = media::find(id, pid) else { return -EBADF };
+    match what {
+        2 => {
+            media::remove(id, pid);
+            0
+        }
+        3 => {
+            m.play(b != 0);
+            0
+        }
+        4 => {
+            m.go(b as i64);
+            0
+        }
+        5 => {
+            m.set_volume(b.min(100) as u32);
+            0
+        }
+        6 => {
+            let status = m.status();
+            let Some(out) = user_slice(b, 80) else { return -EINVAL };
+            for (o, v) in out.chunks_exact_mut(8).zip(status) {
+                o.copy_from_slice(&v.to_le_bytes());
+            }
+            0
+        }
+        // ภาพล่าสุด 0x00RRGGBB คืน กว้าง << 32 | สูง
+        7 => {
+            let Some(s) = m.shown() else { return 0 };
+            let bytes = s.pixels.len() as u64 * 4;
+            if bytes > c {
+                return -ERANGE;
+            }
+            let Some(out) = user_slice(b, bytes) else { return -EINVAL };
+            for (o, p) in out.chunks_exact_mut(4).zip(&s.pixels) {
+                o.copy_from_slice(&p.to_le_bytes());
+            }
+            (s.w as i64) << 32 | s.h as i64
+        }
+        // ตาราง: สายข้อมูล, ที่อยู่, ยาว, เลื่อนเวลา, ตั้งแต่, ถึง (ไมโครวินาที)
+        8 => {
+            let Some(v) = table(b, 6) else { return -EINVAL };
+            if v[2] > 128 << 20 {
+                return -EINVAL;
+            }
+            let Some(data) = user_slice(v[1], v[2]) else { return -EINVAL };
+            media::append(id, pid, v[0] as usize, data, v[3] as i64, v[4] as i64, v[5] as i64) as i64
+        }
+        9 => {
+            m.remove(b as usize, c as i64, d as i64);
+            0
+        }
+        // ช่วงที่มีของแล้ว คืนจำนวนช่วง
+        10 => {
+            let ranges = m.buffered(b as usize);
+            let n = ranges.len().min(d.min(256) as usize);
+            if n > 0 {
+                let Some(out) = user_slice(c, n as u64 * 16) else { return -EINVAL };
+                for (o, r) in out.chunks_exact_mut(16).zip(&ranges) {
+                    o[..8].copy_from_slice(&r.0.to_le_bytes());
+                    o[8..].copy_from_slice(&r.1.to_le_bytes());
+                }
+            }
+            n as i64
+        }
+        11 => {
+            m.set_box(b as usize, c as usize);
+            0
+        }
+        12 => {
+            m.set_full(b != 0);
+            0
+        }
+        13 => {
+            m.set_length(b as i64);
+            0
+        }
+        // เหตุที่เล่นไม่ได้
+        14 => {
+            let Some(Err(why)) = m.about() else { return 0 };
+            let n = why.len().min(c as usize);
+            let Some(out) = user_slice(b, n as u64) else { return -EINVAL };
+            out.copy_from_slice(&why.as_bytes()[..n]);
+            n as i64
+        }
+        _ => -EINVAL,
     }
 }
 

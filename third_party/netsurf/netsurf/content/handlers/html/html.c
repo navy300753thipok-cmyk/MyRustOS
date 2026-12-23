@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <nsutils/time.h>
 
+#include "myos/video_myos.h"
 #include "utils/utils.h"
 #include "utils/config.h"
 #include "utils/corestrings.h"
@@ -1250,6 +1251,7 @@ static void html_destroy(struct content *c)
 	}
 
 	selection_destroy(html->sel);
+	myos_video_leave(html); /* myos */
 	html_hover(html, NULL);
 	html_focus(html, NULL);
 

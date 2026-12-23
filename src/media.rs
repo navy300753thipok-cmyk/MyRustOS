@@ -9,7 +9,6 @@
 //
 // ลำดับกุญแจ: ถือได้ทีละอันเท่านั้น
 
-#![allow(dead_code)] // TEMP
 use crate::aac;
 use crate::audio;
 use crate::fs::{self, Handle};
@@ -138,6 +137,7 @@ pub struct Media {
     pub serial: AtomicU32, // เปลี่ยนเมื่อมีภาพใหม่
     pub ended: AtomicBool,
     pub waiting: AtomicBool, // รอข้อมูลอยู่
+    enough: AtomicBool, // มีพอจะเริ่มเล่นได้
     pub dropped: AtomicU32,
     pub drawn: AtomicU32,
     held: AtomicU64, // ไบต์ที่เก็บใน RAM
@@ -172,6 +172,7 @@ impl Media {
             serial: AtomicU32::new(0),
             ended: AtomicBool::new(false),
             waiting: AtomicBool::new(true),
+            enough: AtomicBool::new(false),
             dropped: AtomicU32::new(0),
             drawn: AtomicU32::new(0),
             held: AtomicU64::new(0),
@@ -247,9 +248,6 @@ impl Media {
 
     pub fn about(&self) -> Option<Result<About, String>> {
         self.about.lock().clone()
-    }
-    pub fn owned(&self, pid: u32) -> bool {
-        self.pid == pid
     }
 
     // ---------- อ่านกล่องของ MP4 ----------
@@ -570,6 +568,7 @@ impl Media {
         self.clock.lock().set(us, false);
         self.ended.store(false, Release);
         self.waiting.store(true, Release);
+        self.enough.store(false, Release);
         self.seek.fetch_add(1, AcqRel);
     }
     pub fn now(&self) -> i64 {
@@ -829,6 +828,8 @@ impl Media {
                 let q = self.queue.lock();
                 (q.len(), q.iter().map(|r| r.pts + r.len).max().unwrap_or(0))
             };
+            let enough = (done[0] || ready >= 3) && (done[1] || stream == 0 && self.sound_rate.load(Acquire) != 0 || queued >= 200_000);
+            self.enough.store(enough || self.clock.lock().running, Release);
             let mut now;
             {
                 let mut c = self.clock.lock();
@@ -850,7 +851,6 @@ impl Media {
                         now = c.now();
                     }
                 } else if playing && !self.ended.load(Acquire) {
-                    let enough = (done[0] || ready >= 3) && (done[1] || stream == 0 && self.sound_rate.load(Acquire) != 0 || queued >= 200_000);
                     if enough {
                         c.set(now, true);
                     }
@@ -983,5 +983,89 @@ pub fn paint(p: &Picture, w: usize, h: usize, out: &mut Vec<u32>) {
             let b = ((y + bu * u) >> 8).clamp(0, 255) as u32;
             *o = r << 16 | g << 8 | b;
         }
+    }
+}
+
+// ---------- ของโปรแกรม (NetSurf): system call 55 ----------
+
+struct Opened {
+    id: u32,
+    media: Arc<Media>,
+    feeds: Arc<SpinLock<[Feed; 4]>>,
+}
+
+static OPENED: SpinLock<Vec<Opened>> = SpinLock::new(Vec::new());
+static NEXT: AtomicU32 = AtomicU32::new(1);
+const MOST_OPEN: usize = 6; // ต่อโปรแกรม (วิดีโอหนึ่งเรื่องใช้สี่งาน)
+
+pub fn add(media: Arc<Media>) -> Option<u32> {
+    let mut all = OPENED.lock();
+    if all.iter().filter(|o| o.media.pid == media.pid).count() >= MOST_OPEN {
+        drop(all);
+        media.close();
+        return None;
+    }
+    let id = NEXT.fetch_add(1, Relaxed) & 0xFF_FFFF;
+    all.push(Opened { id, media, feeds: Default::default() });
+    Some(id)
+}
+
+pub fn find(id: u32, pid: u32) -> Option<Arc<Media>> {
+    OPENED.lock().iter().find(|o| o.id == id && o.media.pid == pid).map(|o| o.media.clone())
+}
+
+pub fn remove(id: u32, pid: u32) {
+    let gone = {
+        let mut all = OPENED.lock();
+        all.iter().position(|o| o.id == id && o.media.pid == pid).map(|i| all.swap_remove(i))
+    };
+    if let Some(o) = gone {
+        o.media.close();
+    }
+}
+
+// โปรแกรมจบ
+pub fn forget(pid: u32) {
+    let gone: Vec<Opened> = {
+        let mut all = OPENED.lock();
+        let (gone, stay) = core::mem::take(&mut *all).into_iter().partition(|o| o.media.pid == pid);
+        *all = stay;
+        gone
+    };
+    gone.iter().for_each(|o| o.media.close());
+}
+
+// 0 = เรียบร้อย, 1 = ข้อมูลใช้ไม่ได้, 2 = เต็ม (เว็บต้องทิ้งของเก่าก่อน)
+pub fn append(id: u32, pid: u32, feed: usize, data: &[u8], offset: i64, from: i64, to: i64) -> u32 {
+    let Some((media, feeds)) = OPENED.lock().iter().find(|o| o.id == id && o.media.pid == pid).map(|o| (o.media.clone(), o.feeds.clone())) else { return 1 };
+    let limit = (crate::heap::stats().size as u64 / 5).min(300 << 20);
+    if media.held() + data.len() as u64 > limit {
+        return 2;
+    }
+    // ไม่มีใครแย่ง: โปรแกรมเรียกทีละครั้งต่อสาย และงานถอดไม่แตะ feeds
+    let mut own = core::mem::take(&mut feeds.lock()[feed % 4]);
+    let done = media.append(&mut own, data, offset, from, to);
+    feeds.lock()[feed % 4] = own;
+    done.is_err() as u32
+}
+
+impl Media {
+    // ตัวเลขทั้งหมดที่หน้าเว็บอยากรู้ ในครั้งเดียว
+    pub fn status(&self) -> [i64; 10] {
+        let about = self.about();
+        let (mut w, mut h) = (0, 0);
+        let mut flags = match &about {
+            Some(Ok(a)) => {
+                (w, h) = (a.w, a.h);
+                1
+            }
+            Some(Err(_)) => 2,
+            None => 0,
+        };
+        let bits = [self.is_playing(), self.ended.load(Acquire), self.waiting.load(Acquire), self.seeking(), self.full.load(Acquire), self.enough.load(Acquire)];
+        for (i, on) in bits.into_iter().enumerate() {
+            flags |= (on as i64) << (i + 2);
+        }
+        [self.serial.load(Acquire) as i64, w as i64, h as i64, self.now(), self.length(), flags, self.held() as i64, self.drawn.load(Relaxed) as i64, self.dropped.load(Relaxed) as i64, 0]
     }
 }

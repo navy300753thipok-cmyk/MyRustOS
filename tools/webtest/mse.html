@@ -1,0 +1,23 @@
+<!doctype html><meta charset=utf-8><title>mse</title><style>body{font:13px sans-serif;margin:8px}video{width:480px;height:270px}</style>
+<video id=v muted></video><pre id=o></pre>
+<script>
+const v=document.getElementById("v"),o=document.getElementById("o"),t0=performance.now(),say=t=>{o.textContent+=((performance.now()-t0)|0)+" "+t+"\n"};
+for(const e of "loadedmetadata canplay play playing waiting seeking seeked ended error".split(" ")) v.addEventListener(e,()=>say(e+" "+v.currentTime.toFixed(2)+" r"+v.readyState));
+say([MediaSource.isTypeSupported('video/mp4; codecs="avc1.4d401e"'),MediaSource.isTypeSupported('video/webm; codecs="vp9"'),v instanceof HTMLMediaElement,v.canPlayType("video/mp4")]);
+const ms=new MediaSource(); v.src=URL.createObjectURL(ms);
+ms.addEventListener("sourceopen",async()=>{ say("open "+ms.readyState); if(ms.sourceBuffers.length)return;
+ const a=ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"'),b=ms.addSourceBuffer('video/mp4; codecs="avc1.64001e"'); ms.duration=40;
+ const [vd,ad]=await Promise.all(["v.frag","a.frag"].map(u=>fetch(u).then(r=>r.arrayBuffer())));
+ const put=(sb,d)=>new Promise(y=>{sb.addEventListener("updateend",y,{once:true});sb.appendBuffer(d)});
+ // odd sizes: boxes arrive cut in the middle; the middle of the film is missing at first
+ const cut=(d,n)=>{const l=[];for(let i=0;i<d.byteLength;i+=n)l.push(d.slice(i,i+n));return l};
+ const vs=cut(vd,300001),as=cut(ad,70001);
+ for(let i=0;i<3;i++){await put(b,vs[i]);await put(a,as[i]);}
+ say("have v "+b.buffered.end(0).toFixed(1)+" a "+a.buffered.end(0).toFixed(1)+" all "+v.buffered.end(0).toFixed(1)); v.play().then(()=>say("promise"));
+ setTimeout(async()=>{ v.currentTime=20; say("asked for 20: r"+v.readyState+" seeking "+v.seeking);
+  setTimeout(async()=>{ say("still seeking "+v.seeking); for(let i=3;i<vs.length;i++)await put(b,vs[i]); for(let i=3;i<as.length;i++)await put(a,as[i]);
+   b.remove(0,10); b.addEventListener("updateend",()=>{say("ranges "+[...Array(b.buffered.length).keys()].map(i=>b.buffered.start(i).toFixed(1)+"-"+b.buffered.end(i).toFixed(1))); ms.endOfStream(); },{once:true}); },1000);
+  setTimeout(()=>{say("at "+v.currentTime.toFixed(2)+" "+JSON.stringify(v.getVideoPlaybackQuality())); v.currentTime=38;},4500);
+ },3000);
+});
+</script>
