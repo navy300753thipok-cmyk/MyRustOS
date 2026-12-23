@@ -7,10 +7,13 @@
 // - โปรแกรมเดียวดูแลหลายสายด้วย poll/epoll: "fd ไหนมีอะไรให้ทำบ้าง ถ้าไม่มีปลุกฉันตอนมี"
 // - พอร์ตต่ำกว่า 1024 ใช้ได้เฉพาะผู้ดูแล (แบบ Linux) กันโปรแกรมทั่วไปแอบเป็นบริการของระบบ
 //
-// ยังไม่มี: IPv6, unix socket แบบมีชื่อ, raw socket, การส่ง fd ข้ามโปรแกรม
+// - socket แบบ IPv6 (AF_INET6) ที่ผูกกับ :: รับทั้ง IPv6 และ IPv4 (เห็นเป็น ::ffff:1.2.3.4) เว้นแต่ตั้ง IPV6_V6ONLY
+//
+// ยังไม่มี: เข้ากลุ่ม multicast, unix socket แบบมีชื่อ, raw socket, การส่ง fd ข้ามโปรแกรม
 
 use super::*;
-use crate::net::{self, Ip, Listener, TcpStream, UdpSocket};
+use core::sync::atomic::{AtomicBool, Ordering};
+use crate::net::{self, Audience, Ip, Listener, TcpStream, UdpSocket};
 
 const EACCES: i64 = 13;
 const EDESTADDRREQ: i64 = 89;
@@ -38,6 +41,8 @@ enum Link {
 
 pub struct Socket {
     datagram: bool,
+    six: bool,         // AF_INET6
+    only_six: AtomicBool, // IPV6_V6ONLY
     link: SpinLock<Link>,
     local: SpinLock<Option<(Ip, u16)>>, // จาก bind
     peer: SpinLock<Option<(Ip, u16)>>,  // UDP ที่ connect ไว้
@@ -93,48 +98,67 @@ fn until_ready(wait_ok: bool, limit: u64, mut attempt: impl FnMut() -> Option<i6
     }
 }
 
-// ---------- ที่อยู่ (struct sockaddr_in): ชนิด 2, พอร์ต (big endian), IP ----------
+// ---------- ที่อยู่ (struct sockaddr_in: ชนิด 2, พอร์ต (big endian), IP) ----------
 
-fn read_address(address: u64, length: u64) -> Result<(Ip, u16), i64> {
+// sockaddr_in6: ชนิด 10, พอร์ต, flow (4), IP (16), เลขการ์ด (4)
+fn read_address(socket: &Socket, address: u64, length: u64) -> Result<(Ip, u16), i64> {
     if length < 2 {
         return Err(-EINVAL);
     }
-    let b = user_slice(address, length.min(16)).ok_or(-EFAULT)?;
+    let b = user_slice(address, length.min(28)).ok_or(-EFAULT)?;
     match u16_at(b, 0) {
-        Some(2) if b.len() >= 8 => Ok((Ip([b[4], b[5], b[6], b[7]]), u16::from_be_bytes([b[2], b[3]]))),
+        Some(10) if socket.six && b.len() >= 24 => Ok((Ip::from_v6(b[8..24].try_into().unwrap()), u16::from_be_bytes([b[2], b[3]]))),
+        Some(10) if socket.six => Err(-EINVAL),
+        Some(2) if socket.six => Err(-EINVAL),
+        Some(2) if b.len() >= 8 => Ok((Ip::V4([b[4], b[5], b[6], b[7]]), u16::from_be_bytes([b[2], b[3]]))),
         Some(2) => Err(-EINVAL),
         _ => Err(-EAFNOSUPPORT),
     }
 }
 
-fn address_bytes((ip, port): (Ip, u16)) -> [u8; 16] {
-    let mut b = [0u8; 16];
-    b[0] = 2;
+fn address_bytes(six: bool, (ip, port): (Ip, u16)) -> Vec<u8> {
+    let mut b = alloc::vec![0u8; if six { 28 } else { 16 }];
+    b[0] = if six { 10 } else { 2 };
     b[2..4].copy_from_slice(&port.to_be_bytes());
-    b[4..8].copy_from_slice(&ip.0);
+    match ip {
+        _ if six => {
+            // 0.0.0.0 ของ socket แบบนี้ = ::
+            let bytes = if ip.is_zero() { [0; 16] } else { ip.as_v6() };
+            b[8..24].copy_from_slice(&bytes);
+            b[24] = if bytes[0] == 0xFE && bytes[1] & 0xC0 == 0x80 { 2 } else { 0 }; // fe80::: อยู่ที่การ์ดหมายเลข 2 (eth0)
+        }
+        Ip::V4(v4) => b[4..8].copy_from_slice(&v4),
+        Ip::V6(_) => {}
+    }
     b
 }
 
 // ตัดตามที่โปรแกรมเตรียมไว้ แล้วบอกความยาวจริงกลับไป
-fn write_address(address: u64, length_at: u64, name: (Ip, u16)) -> i64 {
+fn write_address(six: bool, address: u64, length_at: u64, name: (Ip, u16)) -> i64 {
     if address == 0 {
         return 0;
     }
     let Some(room) = user_slice(length_at, 4).and_then(|b| u32_at(b, 0)) else { return -EFAULT };
-    let b = address_bytes(name);
-    if put(address, &b[..(room as usize).min(16)]) < 0 { -EFAULT } else { put(length_at, &16u32.to_le_bytes()) }
+    let b = address_bytes(six, name);
+    if put(address, &b[..(room as usize).min(b.len())]) < 0 { -EFAULT } else { put(length_at, &(b.len() as u32).to_le_bytes()) }
 }
 
 // 0.0.0.0 ในฐานะปลายทาง = เครื่องนี้
 fn destination(ip: Ip) -> Ip {
-    if ip == Ip::ZERO { Ip::LOCAL } else { ip }
+    match ip {
+        Ip::ZERO => Ip::LOCAL,
+        Ip::ZERO6 => Ip::LOCAL6,
+        ip => ip,
+    }
 }
 
 // ---------- คำสั่งของ socket ----------
 
-fn new_socket(datagram: bool, link: Link) -> Object {
+fn new_socket(datagram: bool, six: bool, link: Link) -> Object {
     Object::Socket(Arc::new(Socket {
         datagram,
+        six,
+        only_six: AtomicBool::new(false),
         link: SpinLock::new(link),
         local: SpinLock::new(None),
         peer: SpinLock::new(None),
@@ -143,7 +167,8 @@ fn new_socket(datagram: bool, link: Link) -> Object {
 }
 
 fn open_socket(family: u64, kind: u64, protocol: u64) -> i64 {
-    if family != 2 {
+    // AF_UNIX แบบ datagram: libc เปิดไว้ถามเรื่องการ์ดแลนเฉย ๆ (ioctl) ส่ง/รับจริงไม่ได้
+    if !matches!(family, 2 | 10) && (family, kind & 0xF) != (1, 2) {
         return -EAFNOSUPPORT;
     }
     let datagram = match (kind & 0xF, protocol) {
@@ -152,16 +177,16 @@ fn open_socket(family: u64, kind: u64, protocol: u64) -> i64 {
         (3, _) => return -EPERM,
         _ => return -EPROTONOSUPPORT,
     };
-    add_fd(new_socket(datagram, Link::New), kind & 0x80800 | 2, 0)
+    add_fd(new_socket(datagram, family == 10, Link::New), kind & 0x80800 | 2, 0)
 }
 
 fn bind(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
     let socket = socket_of(fd)?;
-    let (ip, port) = read_address(address, length)?;
+    let (ip, port) = read_address(&socket, address, length)?;
     if port != 0 && port < 1024 && tasks::cred().uid != 0 {
         return Err(-EACCES);
     }
-    if !ip.is_local() && ip != Ip::ZERO && net::info().is_none_or(|i| i.ip != ip) {
+    if !ip.is_local() && !ip.is_zero() && !net::is_ours(ip) {
         return Err(-EADDRNOTAVAIL);
     }
     let mut local = socket.local.lock();
@@ -170,12 +195,12 @@ fn bind(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
     }
     let mut port = port;
     if socket.datagram {
-        let udp = UdpSocket::open(port, ip.is_local()).map_err(|e| -error_number(e))?;
+        let udp = UdpSocket::open(port, socket.audience(ip)).map_err(|e| -error_number(e))?;
         port = udp.port();
         *socket.link.lock() = Link::Udp(udp);
     } else if port == 0 {
         port = net::free_port();
-    } else if net::port_in_use(port, false) {
+    } else if net::port_in_use(port, socket.audience(ip)) {
         return Err(-EADDRINUSE);
     }
     *local = Some((ip, port));
@@ -194,8 +219,8 @@ fn listen(fd: u64, backlog: u64) -> Result<i64, i64> {
         Link::Listening(_) => return Ok(0),
         _ => return Err(-EINVAL),
     }
-    let (ip, port) = local.unwrap_or((Ip::ZERO, 0));
-    let listener = net::listen(port, ip.is_local(), (backlog as i32).max(1) as usize).map_err(|e| -error_number(e))?;
+    let (ip, port) = local.unwrap_or((if socket.six { Ip::ZERO6 } else { Ip::ZERO }, 0));
+    let listener = net::listen(port, socket.audience(ip), (backlog as i32).max(1) as usize).map_err(|e| -error_number(e))?;
     *local = Some((ip, listener.port()));
     *link = Link::Listening(listener);
     Ok(0)
@@ -214,10 +239,10 @@ fn accept(fd: u64, address: u64, length_at: u64, flags: u64) -> Result<i64, i64>
     });
     let Some(stream) = stream else { return Err(r) };
     let peer = stream.names().map_or((Ip::ZERO, 0), |n| n.1);
-    if write_address(address, length_at, peer) < 0 {
+    if write_address(socket.six, address, length_at, peer) < 0 {
         return Err(-EFAULT);
     }
-    Ok(add_fd(new_socket(false, Link::Tcp(stream)), flags & 0x80800 | 2, 0))
+    Ok(add_fd(new_socket(false, socket.six, Link::Tcp(stream)), flags & 0x80800 | 2, 0))
 }
 
 fn connect(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
@@ -226,11 +251,12 @@ fn connect(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
         *socket.peer.lock() = None; // AF_UNSPEC = เลิกผูกกับปลายทาง
         return Ok(0);
     }
-    let (ip, port) = read_address(address, length)?;
+    let (ip, port) = read_address(&socket, address, length)?;
     let ip = destination(ip);
-    if !ip.is_local() && net::status() != net::Status::Ready {
+    if socket.six && !ip.is_v6() && socket.only_six.load(Ordering::Relaxed) {
         return Err(-ENETUNREACH);
     }
+    net::check_route(ip).map_err(|_| -ENETUNREACH)?;
     if socket.datagram {
         datagram_port(&socket)?;
         *socket.peer.lock() = Some((ip, port));
@@ -279,8 +305,9 @@ fn datagram_port(socket: &Socket) -> Result<(), i64> {
     let mut local = socket.local.lock();
     let mut link = socket.link.lock();
     if let Link::New = &*link {
-        let udp = UdpSocket::open(0, false).map_err(|e| -error_number(e))?;
-        *local = Some((Ip::ZERO, udp.port()));
+        let any = if socket.six { Ip::ZERO6 } else { Ip::ZERO };
+        let udp = UdpSocket::open(0, socket.audience(any)).map_err(|e| -error_number(e))?;
+        *local = Some((any, udp.port()));
         *link = Link::Udp(udp);
     }
     Ok(())
@@ -290,7 +317,7 @@ fn datagram_port(socket: &Socket) -> Result<(), i64> {
 pub fn send_bytes(fd: u64, socket: &Socket, data: &[u8], flags: u64, to: Option<(Ip, u16)>) -> i64 {
     if socket.datagram {
         let Some((ip, port)) = to.or(*socket.peer.lock()) else { return -EDESTADDRREQ };
-        if data.len() > net::MAX_DATAGRAM {
+        if data.len() > net::max_datagram(destination(ip)) {
             return -EMSGSIZE;
         }
         if let Err(e) = datagram_port(socket) {
@@ -393,7 +420,7 @@ fn send(fd: u64, address: u64, length: u64, flags: u64, to: u64, to_length: u64)
     }
     let socket = socket_of(fd)?;
     let data = user_slice(address, length.min(1 << 20)).ok_or(-EFAULT)?.to_vec();
-    let to = if to == 0 { None } else { Some(read_address(to, to_length)?) };
+    let to = if to == 0 { None } else { Some(read_address(&socket, to, to_length)?) };
     Ok(send_bytes(fd, &socket, &data, flags, to))
 }
 
@@ -409,7 +436,7 @@ fn receive(fd: u64, address: u64, length: u64, flags: u64, from: u64, from_lengt
         return Err(-EFAULT);
     }
     if let Some(name) = name {
-        write_address(from, from_length, name);
+        write_address(socket.six, from, from_length, name);
     }
     Ok(n)
 }
@@ -435,7 +462,7 @@ fn message(fd: u64, address: u64, flags: u64, sending: bool) -> Result<i64, i64>
             }
             data.extend_from_slice(if n == 0 { &[] } else { user_slice(at, n).ok_or(-EFAULT)? });
         }
-        let to = if name == 0 || name_length == 0 { None } else { Some(read_address(name, name_length)?) };
+        let to = if name == 0 || name_length == 0 { None } else { Some(read_address(&socket, name, name_length)?) };
         return Ok(send_bytes(fd, &socket, &data, flags, to));
     }
     let total: u64 = parts.iter().fold(0u64, |t, p| t.saturating_add(p.1)).min(1 << 20);
@@ -450,8 +477,9 @@ fn message(fd: u64, address: u64, flags: u64, sending: bool) -> Result<i64, i64>
     }
     let mut length = 0u32;
     if let (Some(from), true) = (from, name != 0) {
-        put(name, &address_bytes(from)[..(name_length as usize).min(16)]);
-        length = 16;
+        let b = address_bytes(socket.six, from);
+        put(name, &b[..(name_length as usize).min(b.len())]);
+        length = b.len() as u32;
     }
     put(address + 8, &length.to_le_bytes());
     put(address + 40, &0u64.to_le_bytes()); // ไม่มีข้อมูลพิเศษ
@@ -508,10 +536,17 @@ fn name_of(fd: u64, address: u64, length_at: u64, peer: bool) -> Result<i64, i64
     let name = match (names, peer) {
         (Some(n), false) => n.0,
         (Some(n), true) => n.1,
-        (None, false) => socket.local.lock().unwrap_or((Ip::ZERO, 0)),
+        (None, false) => {
+            let (ip, port) = socket.local.lock().unwrap_or((Ip::ZERO, 0));
+            // UDP ที่ผูกปลายทางไว้: บอกที่อยู่ที่จะใช้จริง (libc เปรียบเทียบแล้วเลือกว่าจะใช้ IPv4 หรือ IPv6)
+            match *socket.peer.lock() {
+                Some((peer, _)) if ip.is_zero() => (net::source_for(peer), port),
+                _ => (ip, port),
+            }
+        }
         (None, true) => socket.peer.lock().ok_or(-ENOTCONN)?,
     };
-    Ok(write_address(address, length_at, name))
+    Ok(write_address(socket.six, address, length_at, name))
 }
 
 fn set_option(fd: u64, level: u64, option: u64, value: u64, length: u64) -> Result<i64, i64> {
@@ -526,6 +561,14 @@ fn set_option(fd: u64, level: u64, option: u64, value: u64, length: u64) -> Resu
         let t = s.saturating_mul(TIMER_HZ).saturating_add(us.saturating_mul(TIMER_HZ).div_ceil(1_000_000));
         socket.timeouts.lock()[(option - 20) as usize] = t;
     }
+    if (level, option) == (41, 26) && socket.six {
+        // IPV6_V6ONLY: ต้องตั้งก่อน bind
+        if !matches!(&*socket.link.lock(), Link::New) || socket.local.lock().is_some() {
+            return Err(-EINVAL);
+        }
+        let on = user_slice(value, length.min(4)).and_then(|b| u32_at(b, 0)).ok_or(-EINVAL)? != 0;
+        socket.only_six.store(on, Ordering::Relaxed);
+    }
     Ok(0) // ที่เหลือเป็นการปรับจูน (REUSEADDR, NODELAY, KEEPALIVE...): ของเราเป็นแบบนั้นอยู่แล้ว หรือไม่มีผล
 }
 
@@ -533,7 +576,8 @@ fn get_option(fd: u64, level: u64, option: u64, value: u64, length_at: u64) -> R
     let pair = matches!(object(fd), Some(Object::Pair { .. }));
     let socket = if pair { None } else { Some(socket_of(fd)?) };
     let answer: u32 = match (level, option) {
-        (1, 39) => if pair { 1 } else { 2 }, // SO_DOMAIN: AF_UNIX หรือ AF_INET
+        (1, 39) => socket.as_ref().map_or(1, |s| if s.six { 10 } else { 2 }), // SO_DOMAIN: AF_UNIX, AF_INET หรือ AF_INET6
+        (41, 26) => socket.as_ref().is_some_and(|s| s.only_six.load(Ordering::Relaxed)) as u32,
         (1, 38) => socket.as_ref().map_or(0, |s| if s.datagram { 17 } else { 6 }), // SO_PROTOCOL
         (1, 3) => 1 + socket.as_ref().is_some_and(|s| s.datagram) as u32,
         (1, 4) => socket.as_ref().map_or(0, |s| s.error() as u32),
@@ -566,6 +610,12 @@ fn make_pair(family: u64, kind: u64, address: u64) -> i64 {
 }
 
 impl Socket {
+    // ผูกกับที่อยู่ ip แล้วรับจากใครได้บ้าง
+    fn audience(&self, ip: Ip) -> Audience {
+        let both = ip == Ip::ZERO6 && !self.only_six.load(Ordering::Relaxed);
+        Audience { v4: !ip.is_v6() || both, v6: ip.is_v6(), local_only: ip.is_local() }
+    }
+
     // เหตุที่ต่อไม่ติด/สายหลุด (0 = ปกติ)
     fn error(&self) -> i64 {
         match &*self.link.lock() {

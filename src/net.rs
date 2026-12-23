@@ -28,22 +28,65 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 // ---------- ที่อยู่ IP ----------
 
-// struct ห่อ array 4 ไบต์ (เรียกว่า "newtype") เพื่อให้มี Display ของตัวเอง พิมพ์เป็น 10.0.2.15 ได้
+#[path = "net6.rs"]
+mod v6;
+use v6::{ETHERTYPE_IPV6, V6};
+
+// enum ที่แต่ละแบบพกข้อมูลขนาดต่างกัน: ที่อยู่เป็น IPv4 (4 ไบต์) หรือ IPv6 (16 ไบต์) อย่างใดอย่างหนึ่ง
+// ส่วนที่ไม่สนว่าเป็นแบบไหน (TCP, UDP, DNS) ส่งต่อค่านี้ไปได้เลย
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Ip(pub [u8; 4]);
+pub enum Ip {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
 
 impl Ip {
-    pub const ZERO: Ip = Ip([0, 0, 0, 0]);
-    pub const BROADCAST: Ip = Ip([255, 255, 255, 255]);
-    pub const LOCAL: Ip = Ip([127, 0, 0, 1]);
+    pub const ZERO: Ip = Ip::V4([0, 0, 0, 0]);
+    pub const ZERO6: Ip = Ip::V6([0; 16]);
+    pub const BROADCAST: Ip = Ip::V4([255, 255, 255, 255]);
+    pub const LOCAL: Ip = Ip::V4([127, 0, 0, 1]);
+    pub const LOCAL6: Ip = Ip::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+
+    pub fn is_v6(self) -> bool {
+        matches!(self, Ip::V6(_))
+    }
+
+    pub fn is_zero(self) -> bool {
+        self == Ip::ZERO || self == Ip::ZERO6
+    }
+
+    // ::ffff:1.2.3.4 = ที่อยู่ IPv4 ที่เขียนในรูป IPv6 (โปรแกรมที่ใช้ socket แบบ IPv6 อย่างเดียวคุยกับ IPv4 ด้วยวิธีนี้)
+    pub fn from_v6(b: [u8; 16]) -> Ip {
+        if b[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF] { Ip::V4([b[12], b[13], b[14], b[15]]) } else { Ip::V6(b) }
+    }
+
+    pub fn as_v6(self) -> [u8; 16] {
+        match self {
+            Ip::V6(b) => b,
+            Ip::V4(b) => core::net::Ipv4Addr::from(b).to_ipv6_mapped().octets(),
+        }
+    }
+
+    // 4 ไบต์สำหรับส่วนที่เป็นเรื่องของ IPv4 ล้วน ๆ (ARP, DHCP)
+    fn four(self) -> [u8; 4] {
+        if let Ip::V4(b) = self { b } else { [0; 4] }
+    }
 
     // 127.x.x.x = "เครื่องนี้เอง" (loopback) ข้อมูลไม่ออกไปที่สาย
     pub fn is_local(self) -> bool {
-        self.0[0] == 127
+        match self {
+            Ip::V4(b) => b[0] == 127,
+            Ip::V6(_) => self == Ip::LOCAL6, // ::1
+        }
     }
 
-    // แปลงข้อความ "1.2.3.4" เป็น Ip (ไม่ใช่รูปแบบนี้ → None)
+    // แปลงข้อความ "1.2.3.4", "2001:db8::1" หรือ "[2001:db8::1]" (แบบใน URL) เป็น Ip (ไม่ใช่รูปแบบนี้ → None)
     pub fn parse(text: &str) -> Option<Ip> {
+        if text.contains(':') {
+            let text = text.strip_prefix('[').and_then(|t| t.strip_suffix(']')).unwrap_or(text);
+            let text = text.split('%').next().unwrap_or(text); // fe80::1%eth0: มีการ์ดเดียว ไม่ต้องดูชื่อ
+            return text.parse::<core::net::Ipv6Addr>().ok().map(|a| Ip::from_v6(a.octets()));
+        }
         let mut bytes = [0u8; 4];
         let mut parts = text.split('.');
         for byte in bytes.iter_mut() {
@@ -52,17 +95,21 @@ impl Ip {
         if parts.next().is_some() {
             return None;
         }
-        Some(Ip(bytes))
+        Some(Ip::V4(bytes))
     }
 
     fn same_subnet(self, other: Ip, mask: Ip) -> bool {
-        (0..4).all(|i| self.0[i] & mask.0[i] == other.0[i] & mask.0[i])
+        let (a, b, m) = (self.four(), other.four(), mask.four());
+        (0..4).all(|i| a[i] & m[i] == b[i] & m[i])
     }
 }
 
 impl fmt::Display for Ip {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}.{}.{}.{}", self.0[0], self.0[1], self.0[2], self.0[3])
+        match *self {
+            Ip::V4(b) => write!(f, "{}.{}.{}.{}", b[0], b[1], b[2], b[3]),
+            Ip::V6(b) => write!(f, "{}", core::net::Ipv6Addr::from(b)),
+        }
     }
 }
 
@@ -83,6 +130,12 @@ const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
 
 const MSS: usize = 1460; // ข้อมูล TCP สูงสุดต่อก้อน (1500 - หัว IP 20 - หัว TCP 20)
+
+// หัวของ IPv6 ยาว 40 ไบต์ ข้อมูลต่อก้อนจึงน้อยลง 20
+fn mss_for(ip: Ip) -> usize {
+    if ip.is_v6() { MSS - 20 } else { MSS }
+}
+
 const RX_WINDOW: usize = 32 * 1024; // รับข้อมูลค้างไว้ได้เท่านี้ (บอกฝั่งโน้นว่าส่งมาได้อีกเท่าไร)
 const MAX_SEND_BUFFER: usize = 64 * 1024;
 
@@ -145,6 +198,7 @@ const FLAG_ACK: u8 = 0x10;
 
 struct Tcp {
     id: u32,
+    local_ip: Ip,
     local_port: u16,
     remote_ip: Ip,
     remote_port: u16,
@@ -174,10 +228,11 @@ struct Tcp {
 }
 
 impl Tcp {
-    fn new(id: u32, local_port: u16, remote_ip: Ip, remote_port: u16, state: TcpState) -> Tcp {
+    fn new(id: u32, (local_ip, local_port): (Ip, u16), (remote_ip, remote_port): (Ip, u16), state: TcpState) -> Tcp {
         let iss = crate::random::u32(); // เลขลำดับเริ่มต้นแบบสุ่ม (กันคนอื่นเดาแล้วแทรกข้อมูล)
         Tcp {
             id,
+            local_ip,
             local_port,
             remote_ip,
             remote_port,
@@ -204,11 +259,30 @@ impl Tcp {
     }
 }
 
+// พอร์ตที่เปิดไว้รับจากใครบ้าง
+#[derive(Clone, Copy)]
+pub struct Audience {
+    pub v4: bool,
+    pub v6: bool,
+    pub local_only: bool, // ฟังที่ 127.0.0.1 หรือ ::1 = รับเฉพาะโปรแกรมในเครื่องนี้
+}
+
+impl Audience {
+    fn accepts(self, ip: Ip) -> bool {
+        (if ip.is_v6() { self.v6 } else { self.v4 }) && (!self.local_only || ip.is_local())
+    }
+
+    // สองโปรแกรมใช้พอร์ตเดียวกันได้ ถ้าอันหนึ่งรับแต่ IPv4 อีกอันรับแต่ IPv6
+    fn overlaps(self, other: Audience) -> bool {
+        self.v4 && other.v4 || self.v6 && other.v6
+    }
+}
+
 // พอร์ตที่มีโปรแกรมรอรับสาย (server) สายที่ต่อติดแล้วรออยู่ใน sockets โดยมี listener = id นี้
 struct Listening {
     id: u32,
     port: u16,
-    local_only: bool, // ฟังที่ 127.0.0.1 = รับเฉพาะโปรแกรมในเครื่องนี้
+    from: Audience,
     backlog: usize,   // สายที่ค้างรอได้
 }
 
@@ -216,13 +290,14 @@ struct Listening {
 struct UdpPort {
     id: u32,
     port: u16,
-    local_only: bool,
+    from: Audience,
     inbox: VecDeque<(Ip, u16, Vec<u8>)>,
 }
 
 // ---------- ตัว stack ----------
 
 pub struct UdpPacket {
+    pub src: Ip,
     pub dst_port: u16,
     pub data: Vec<u8>,
 }
@@ -241,11 +316,12 @@ pub struct Stack {
     listening: Vec<Listening>,
     udp_ports: Vec<UdpPort>,
     loopback: VecDeque<Vec<u8>>,       // ก้อน IP ที่ส่งหาตัวเอง รอวนกลับเข้าทางรับ
-    unrouted: Vec<(u64, Ip, Vec<u8>)>, // ก้อน UDP ที่รอรู้ MAC ก่อน (หมดอายุเมื่อไร, ถึงใคร, เนื้อหา)
+    unrouted: Vec<(u64, Ip, Ip, Vec<u8>)>, // ก้อน UDP ที่รอรู้ MAC ก่อน (หมดอายุเมื่อไร, จาก, ถึง, เนื้อหา)
     next_socket: u32,
     next_port: u16,
     ip_id: u16,
-    dns_cache: Vec<(String, Ip)>,
+    dns_cache: Vec<(String, Vec<Ip>)>,
+    v6: V6,
     dns_override: Option<Ip>,
     card: &'static str,
     link: bool,
@@ -376,7 +452,11 @@ impl Stack {
     }
 
     // ส่งไปทางไหน: ปลายทางอยู่วงเดียวกับเรา → ส่งตรง, ไม่ใช่ → ส่งให้ gateway ส่งต่อ
+    // ไม่มีทางไป (IPv6 ที่ยังไม่มีเราเตอร์) = ::
     fn next_hop(&self, dst: Ip) -> Ip {
+        if let Ip::V6(b) = dst {
+            return self.next_hop6(&b).map_or(Ip::ZERO6, Ip::V6);
+        }
         if dst == Ip::BROADCAST || self.netmask == Ip::ZERO || dst.same_subnet(self.ip, self.netmask) {
             dst
         } else {
@@ -392,6 +472,9 @@ impl Stack {
     }
 
     fn send_arp_request(&mut self, target: Ip) {
+        if let Ip::V6(target) = target {
+            return self.ask_neighbour(target);
+        }
         let mut arp = [0u8; 28];
         arp[0..2].copy_from_slice(&1u16.to_be_bytes()); // ฮาร์ดแวร์ = Ethernet
         arp[2..4].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes()); // ถามเรื่อง IPv4
@@ -399,13 +482,16 @@ impl Stack {
         arp[5] = 4; // ความยาว IP
         arp[6..8].copy_from_slice(&1u16.to_be_bytes()); // 1 = คำถาม
         arp[8..14].copy_from_slice(&self.mac);
-        arp[14..18].copy_from_slice(&self.ip.0);
-        arp[24..28].copy_from_slice(&target.0); // MAC ปลายทางเว้น 0 ไว้ (ไม่รู้ จึงถาม)
+        arp[14..18].copy_from_slice(&self.ip.four());
+        arp[24..28].copy_from_slice(&target.four()); // MAC ปลายทางเว้น 0 ไว้ (ไม่รู้ จึงถาม)
         self.send_frame(BROADCAST_MAC, ETHERTYPE_ARP, &arp);
     }
 
     // ห่อหัว IPv4 แล้วส่ง คืน false ถ้ายังไม่รู้ MAC ของทางผ่าน (ส่งคำถาม ARP ไปแล้ว ให้ลองใหม่ทีหลัง)
-    fn send_ip(&mut self, dst: Ip, protocol: u8, payload: &[u8]) -> bool {
+    fn send_ip(&mut self, src: Ip, dst: Ip, protocol: u8, payload: &[u8]) -> bool {
+        if let (Ip::V6(src), Ip::V6(dst)) = (src, dst) {
+            return self.send_ip6(src, dst, protocol, 64, payload);
+        }
         let to_self = self.is_self(dst);
         let hop = self.next_hop(dst);
         let mac = match self.lookup_mac(hop) {
@@ -416,7 +502,6 @@ impl Stack {
                 return false;
             }
         };
-        let src = self.source_for(dst);
         let total = 20 + payload.len();
         let mut packet = Vec::with_capacity(total);
         packet.push(0x45); // เวอร์ชัน 4, หัวยาว 5 x 4 = 20 ไบต์
@@ -428,8 +513,8 @@ impl Stack {
         packet.push(64); // TTL: ผ่านเราเตอร์ได้ 64 ตัวก่อนถูกทิ้ง (กันวนไม่รู้จบ)
         packet.push(protocol);
         packet.extend_from_slice(&[0, 0]); // ช่อง checksum ใส่ทีหลัง
-        packet.extend_from_slice(&src.0);
-        packet.extend_from_slice(&dst.0);
+        packet.extend_from_slice(&src.four());
+        packet.extend_from_slice(&dst.four());
         let sum = checksum(&[&packet[..20]]);
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
         packet.extend_from_slice(payload);
@@ -445,25 +530,50 @@ impl Stack {
     }
 
     fn is_self(&self, ip: Ip) -> bool {
-        ip.is_local() || (ip == self.ip && ip != Ip::ZERO)
+        ip.is_local() || (ip == self.ip && ip != Ip::ZERO) || matches!(ip, Ip::V6(b) if self.is_self6(&b))
     }
 
     // ส่งหา dst เราใช้ชื่อ (IP) อะไร
     fn source_for(&self, dst: Ip) -> Ip {
-        if dst.is_local() { dst } else { self.ip }
+        match dst {
+            _ if self.is_self(dst) => dst,
+            Ip::V4(_) => self.ip,
+            Ip::V6(b) => self.source6(&b).map_or(Ip::ZERO6, Ip::V6),
+        }
+    }
+
+    // มีที่อยู่และทางไปหา dst ไหม
+    fn can_reach(&self, dst: Ip) -> bool {
+        self.is_self(dst) || match dst {
+            Ip::V4(_) => self.ip != Ip::ZERO,
+            Ip::V6(b) => self.can_reach6(&b),
+        }
+    }
+
+    // ก้อน UDP ที่ใส่ checksum แล้ว (IPv4 ใส่ 0 = ไม่ใช้ก็ได้ แต่ IPv6 บังคับ เพราะหัวของมันไม่มี checksum)
+    fn udp_bytes(&self, src: Ip, src_port: u16, dst: Ip, dst_port: u16, data: &[u8]) -> Vec<u8> {
+        let mut udp = Vec::with_capacity(8 + data.len());
+        for v in [src_port, dst_port, 8 + data.len() as u16, 0] {
+            udp.extend_from_slice(&v.to_be_bytes());
+        }
+        udp.extend_from_slice(data);
+        if dst.is_v6() {
+            let sum = checksum(&[pseudo_header(src, dst, PROTO_UDP, udp.len()).bytes(), &udp]);
+            udp[6..8].copy_from_slice(&(if sum == 0 { 0xFFFF } else { sum }).to_be_bytes());
+        }
+        udp
     }
 
     fn send_udp(&mut self, src_port: u16, dst: Ip, dst_port: u16, data: &[u8]) -> bool {
-        let mut udp = Vec::with_capacity(8 + data.len());
-        udp.extend_from_slice(&src_port.to_be_bytes());
-        udp.extend_from_slice(&dst_port.to_be_bytes());
-        udp.extend_from_slice(&((8 + data.len()) as u16).to_be_bytes());
-        udp.extend_from_slice(&[0, 0]); // checksum 0 = ไม่ใช้ (UDP บน IPv4 อนุญาต)
-        udp.extend_from_slice(data);
-        self.send_ip(dst, PROTO_UDP, &udp)
+        let src = self.source_for(dst);
+        let udp = self.udp_bytes(src, src_port, dst, dst_port, data);
+        self.send_ip(src, dst, PROTO_UDP, &udp)
     }
 
     fn send_ping(&mut self, dst: Ip, id: u16, seq: u16) -> bool {
+        if let Ip::V6(dst) = dst {
+            return self.send_ping6(dst, id, seq);
+        }
         let mut icmp = Vec::with_capacity(40);
         icmp.extend_from_slice(&[8, 0, 0, 0]); // type 8 = echo request
         icmp.extend_from_slice(&id.to_be_bytes());
@@ -471,7 +581,7 @@ impl Stack {
         icmp.extend_from_slice(b"MyRustOS ping data 0123456789"); // ข้อมูลอะไรก็ได้ ฝั่งโน้นส่งกลับมาเหมือนเดิม
         let sum = checksum(&[&icmp]);
         icmp[2..4].copy_from_slice(&sum.to_be_bytes());
-        self.send_ip(dst, PROTO_ICMP, &icmp)
+        self.send_ip(self.source_for(dst), dst, PROTO_ICMP, &icmp)
     }
 
     fn ephemeral_port(&mut self) -> u16 {
@@ -491,7 +601,7 @@ impl Stack {
     }
 
     // ปฏิเสธก้อน TCP ที่ไม่มีใครรับ: ฝั่งโน้นรู้ทันทีว่า "connection refused" ไม่ต้องรอจนหมดเวลา
-    fn send_reset(&mut self, dst: Ip, tcp: &[u8], length: usize) {
+    fn send_reset(&mut self, src: Ip, dst: Ip, tcp: &[u8], length: usize) {
         let flags = tcp[13];
         let (seq, ack, kind) = if flags & FLAG_ACK != 0 {
             (be32(tcp, 8), 0, FLAG_RST)
@@ -505,16 +615,17 @@ impl Stack {
         reply[8..12].copy_from_slice(&ack.to_be_bytes());
         reply[12] = 5 << 4;
         reply[13] = kind;
-        let sum = checksum(&[&pseudo_header(self.source_for(dst), dst, PROTO_TCP, 20), &reply]);
+        let sum = checksum(&[pseudo_header(src, dst, PROTO_TCP, 20).bytes(), &reply]);
         reply[16..18].copy_from_slice(&sum.to_be_bytes());
-        self.send_ip(dst, PROTO_TCP, &reply);
+        self.send_ip(src, dst, PROTO_TCP, &reply);
     }
 
     // สร้างก้อน TCP: หัว 20 ไบต์ (+ ตัวเลือก MSS ตอน SYN) + ข้อมูล แล้วส่ง
     fn send_segment(&mut self, index: usize, flags: u8, seq: u32, data: &[u8]) -> bool {
         let s = &self.sockets[index];
         let window = RX_WINDOW.saturating_sub(s.rx.len()).min(65535) as u16;
-        let options: &[u8] = if flags & FLAG_SYN != 0 { &[2, 4, (MSS >> 8) as u8, MSS as u8] } else { &[] };
+        let mss = mss_for(s.remote_ip);
+        let options: &[u8] = if flags & FLAG_SYN != 0 { &[2, 4, (mss >> 8) as u8, mss as u8] } else { &[] };
         let header_len = 20 + options.len();
         let mut tcp = Vec::with_capacity(header_len + data.len());
         tcp.extend_from_slice(&s.local_port.to_be_bytes());
@@ -529,12 +640,11 @@ impl Stack {
         tcp.extend_from_slice(options);
         tcp.extend_from_slice(data);
         // checksum ของ TCP คิดรวม "หัวเทียม" (IP ต้นทาง/ปลายทาง, โปรโตคอล, ความยาว) ด้วย
-        let pseudo = pseudo_header(self.source_for(s.remote_ip), s.remote_ip, PROTO_TCP, tcp.len());
-        let sum = checksum(&[&pseudo, &tcp]);
+        let (local, remote) = (s.local_ip, s.remote_ip);
+        let sum = checksum(&[pseudo_header(local, remote, PROTO_TCP, tcp.len()).bytes(), &tcp]);
         tcp[16..18].copy_from_slice(&sum.to_be_bytes());
-        let remote = s.remote_ip;
         self.sockets[index].advertised = window as usize;
-        self.send_ip(remote, PROTO_TCP, &tcp)
+        self.send_ip(local, remote, PROTO_TCP, &tcp)
     }
 
     fn send_ack(&mut self, index: usize) {
@@ -554,7 +664,8 @@ impl Stack {
         match be16(frame, 12) {
             ETHERTYPE_ARP => self.handle_arp(payload),
             ETHERTYPE_IPV4 => self.handle_ipv4(payload, false),
-            _ => {} // อย่างอื่น (เช่น IPv6) ไม่สนใจ
+            ETHERTYPE_IPV6 => self.handle_ipv6(payload, false),
+            _ => {}
         }
     }
 
@@ -565,23 +676,10 @@ impl Stack {
         let op = be16(arp, 6);
         let mut sender_mac = [0u8; 6];
         sender_mac.copy_from_slice(&arp[8..14]);
-        let sender_ip = Ip([arp[14], arp[15], arp[16], arp[17]]);
-        let target_ip = Ip([arp[24], arp[25], arp[26], arp[27]]);
-        // จำไว้ว่า IP นี้มี MAC นี้ (ARP cache)
-        if let Some(entry) = self.arp.iter_mut().find(|(ip, _)| *ip == sender_ip) {
-            entry.1 = sender_mac;
-        } else if sender_ip != Ip::ZERO {
-            self.arp.push((sender_ip, sender_mac));
-            // ก้อนที่รอรู้ทางอยู่: ส่งได้แล้ว
-            for (until, dst, udp) in core::mem::take(&mut self.unrouted) {
-                if self.lookup_mac(self.next_hop(dst)).is_some() {
-                    self.send_ip(dst, PROTO_UDP, &udp);
-                } else {
-                    self.unrouted.push((until, dst, udp));
-                }
-            }
-            let t = now();
-            self.sockets.iter_mut().filter(|s| s.state == TcpState::SynSent && s.retries == 0).for_each(|s| s.retransmit_at = t);
+        let sender_ip = Ip::V4([arp[14], arp[15], arp[16], arp[17]]);
+        let target_ip = Ip::V4([arp[24], arp[25], arp[26], arp[27]]);
+        if sender_ip != Ip::ZERO {
+            self.learn(sender_ip, sender_mac);
         }
         // มีคนถามหา IP ของเรา → ตอบ
         if op == 1 && target_ip == self.ip && self.ip != Ip::ZERO {
@@ -589,11 +687,36 @@ impl Stack {
             reply[..8].copy_from_slice(&arp[..8]);
             reply[6..8].copy_from_slice(&2u16.to_be_bytes()); // 2 = คำตอบ
             reply[8..14].copy_from_slice(&self.mac);
-            reply[14..18].copy_from_slice(&self.ip.0);
+            reply[14..18].copy_from_slice(&self.ip.four());
             reply[18..24].copy_from_slice(&sender_mac);
-            reply[24..28].copy_from_slice(&sender_ip.0);
+            reply[24..28].copy_from_slice(&sender_ip.four());
             self.send_frame(sender_mac, ETHERTYPE_ARP, &reply);
         }
+    }
+
+    // จำไว้ว่า IP นี้มี MAC นี้ (ARP cache ของ IPv4 และเพื่อนบ้านของ IPv6 อยู่ตารางเดียวกัน)
+    fn learn(&mut self, ip: Ip, mac: [u8; 6]) {
+        if mac[0] & 1 != 0 {
+            return; // MAC ของกลุ่ม ไม่ใช่ของเครื่องใดเครื่องหนึ่ง
+        }
+        if let Some(entry) = self.arp.iter_mut().find(|(i, _)| *i == ip) {
+            entry.1 = mac;
+            return;
+        }
+        if self.arp.len() >= 256 {
+            self.arp.remove(0); // เต็ม (วงใหญ่ หรือมีคนส่งมามั่ว ๆ): ทิ้งตัวเก่าสุด จำเป็นเมื่อไรถามใหม่ได้
+        }
+        self.arp.push((ip, mac));
+        // ก้อนที่รอรู้ทางอยู่: ส่งได้แล้ว
+        for (until, src, dst, udp) in core::mem::take(&mut self.unrouted) {
+            if self.lookup_mac(self.next_hop(dst)).is_some() {
+                self.send_ip(src, dst, PROTO_UDP, &udp);
+            } else {
+                self.unrouted.push((until, src, dst, udp));
+            }
+        }
+        let t = now();
+        self.sockets.iter_mut().filter(|s| s.state == TcpState::SynSent && s.retries == 0).for_each(|s| s.retransmit_at = t);
     }
 
     // local = ก้อนที่เราส่งหาตัวเอง ไม่ได้มาจากสาย
@@ -606,8 +729,8 @@ impl Stack {
         if header_len < 20 || total < header_len {
             return;
         }
-        let dst = Ip([packet[16], packet[17], packet[18], packet[19]]);
-        let src = Ip([packet[12], packet[13], packet[14], packet[15]]);
+        let dst = Ip::V4([packet[16], packet[17], packet[18], packet[19]]);
+        let src = Ip::V4([packet[12], packet[13], packet[14], packet[15]]);
         if !local {
             if dst != self.ip && dst != Ip::BROADCAST && self.ip != Ip::ZERO {
                 return; // ไม่ใช่ของเรา
@@ -618,14 +741,14 @@ impl Stack {
         }
         let body = &packet[header_len..total];
         match packet[9] {
-            PROTO_ICMP => self.handle_icmp(src, body),
+            PROTO_ICMP => self.handle_icmp(src, dst, body),
             PROTO_UDP => self.handle_udp(src, dst, body),
-            PROTO_TCP => self.handle_tcp(src, body),
+            PROTO_TCP => self.handle_tcp(src, dst, body),
             _ => {}
         }
     }
 
-    fn handle_icmp(&mut self, src: Ip, icmp: &[u8]) {
+    fn handle_icmp(&mut self, src: Ip, dst: Ip, icmp: &[u8]) {
         if icmp.len() < 8 {
             return;
         }
@@ -644,7 +767,8 @@ impl Stack {
                 reply[3] = 0;
                 let sum = checksum(&[&reply]);
                 reply[2..4].copy_from_slice(&sum.to_be_bytes());
-                self.send_ip(src, PROTO_ICMP, &reply);
+                let me = if dst == Ip::BROADCAST { self.ip } else { dst };
+                self.send_ip(me, src, PROTO_ICMP, &reply);
             }
             _ => {}
         }
@@ -656,8 +780,8 @@ impl Stack {
         }
         let length = (be16(udp, 4) as usize).clamp(8, udp.len());
         let port = be16(udp, 2);
-        if let Some(open) = self.udp_ports.iter_mut().find(|u| u.port == port) {
-            if (dst.is_local() || !open.local_only) && open.inbox.len() < 64 {
+        if let Some(open) = self.udp_ports.iter_mut().find(|u| u.port == port && if src.is_v6() { u.from.v6 } else { u.from.v4 }) {
+            if (dst.is_local() || !open.from.local_only) && open.inbox.len() < 64 {
                 open.inbox.push_back((src, be16(udp, 0), Vec::from(&udp[8..length])));
             }
             return;
@@ -666,12 +790,13 @@ impl Stack {
             self.udp_inbox.remove(0); // ไม่มีใครมารับนานแล้ว ทิ้งของเก่า
         }
         self.udp_inbox.push(UdpPacket {
+            src,
             dst_port: be16(udp, 2),
             data: Vec::from(&udp[8..length]),
         });
     }
 
-    fn handle_tcp(&mut self, src: Ip, tcp: &[u8]) {
+    fn handle_tcp(&mut self, src: Ip, dst: Ip, tcp: &[u8]) {
         if tcp.len() < 20 {
             return;
         }
@@ -688,17 +813,17 @@ impl Stack {
         let Some(index) = self
             .sockets
             .iter()
-            .position(|s| s.state != TcpState::Closed && s.remote_ip == src && s.remote_port == src_port && s.local_port == dst_port)
+            .position(|s| s.state != TcpState::Closed && s.remote_ip == src && s.local_ip == dst && s.remote_port == src_port && s.local_port == dst_port)
         else {
             if flags & (FLAG_SYN | FLAG_ACK | FLAG_RST) == FLAG_SYN {
-                if let Some((id, backlog)) = self.listening.iter().find(|l| l.port == dst_port && (!l.local_only || src.is_local())).map(|l| (l.id, l.backlog)) {
+                if let Some((id, backlog)) = self.listening.iter().find(|l| l.port == dst_port && l.from.accepts(src)).map(|l| (l.id, l.backlog)) {
                     // มีคนโทรเข้า: ขั้นที่ 2 ของ three-way handshake (คิวเต็ม = เงียบไว้ ฝั่งโน้นจะลองใหม่เอง)
                     if self.sockets.iter().filter(|s| s.listener == id && s.state != TcpState::Closed).count() < backlog {
-                        let mut s = Tcp::new(self.new_id(), dst_port, src, src_port, TcpState::SynReceived);
+                        let mut s = Tcp::new(self.new_id(), (dst, dst_port), (src, src_port), TcpState::SynReceived);
                         s.listener = id;
                         s.rcv_nxt = seq.wrapping_add(1);
                         s.peer_window = window;
-                        s.peer_mss = parse_mss(&tcp[20..header_len]).unwrap_or(536).clamp(64, MSS);
+                        s.peer_mss = parse_mss(&tcp[20..header_len]).unwrap_or(536).clamp(64, mss_for(src));
                         let iss = s.snd_una;
                         self.sockets.push(s);
                         self.send_segment(self.sockets.len() - 1, FLAG_SYN | FLAG_ACK, iss, &[]);
@@ -707,7 +832,7 @@ impl Stack {
                 }
             }
             if flags & FLAG_RST == 0 && (flags & FLAG_SYN != 0 || !data.is_empty()) {
-                self.send_reset(src, tcp, data.len());
+                self.send_reset(dst, src, tcp, data.len());
             }
             return;
         };
@@ -748,7 +873,7 @@ impl Stack {
                 s.snd_una = ack;
                 s.rcv_nxt = seq.wrapping_add(1); // SYN กินเลขลำดับ 1 ตัว
                 s.peer_window = window;
-                s.peer_mss = parse_mss(&tcp[20..header_len]).unwrap_or(536).clamp(64, MSS);
+                s.peer_mss = parse_mss(&tcp[20..header_len]).unwrap_or(536).clamp(64, mss_for(src));
                 s.state = TcpState::Established;
                 s.retries = 0;
                 self.send_ack(index); // ขั้นที่ 3 ของ "three-way handshake"
@@ -867,6 +992,11 @@ impl Stack {
             s.retries += 1;
             s.snd_nxt = s.snd_una;
             s.fin_sent = false;
+            if s.retries == 3 {
+                // เงียบนาน: เราเตอร์อาจเปลี่ยนตัว (MAC ใหม่) ลืมที่จำไว้แล้วถามใหม่
+                let hop = self.next_hop(self.sockets[index].remote_ip);
+                self.arp.retain(|(ip, _)| *ip != hop);
+            }
         }
         loop {
             let s = &self.sockets[index];
@@ -905,6 +1035,11 @@ impl Stack {
         }
     }
 
+    // ตั้งเองก่อน แล้วค่อยที่ DHCP ให้ แล้วค่อยที่เราเตอร์ IPv6 ประกาศ (ตัวไหนก็ตอบได้ทั้งสองแบบ)
+    fn dns_server(&self) -> Ip {
+        self.dns_override.or(Some(self.dns).filter(|d| *d != Ip::ZERO)).or(self.dns6()).unwrap_or(Ip::ZERO)
+    }
+
     fn socket(&self, id: u32) -> Option<usize> {
         self.sockets.iter().position(|s| s.id == id)
     }
@@ -934,13 +1069,29 @@ fn parse_mss(options: &[u8]) -> Option<usize> {
     None
 }
 
-fn pseudo_header(src: Ip, dst: Ip, protocol: u8, length: usize) -> [u8; 12] {
-    let mut p = [0u8; 12];
-    p[0..4].copy_from_slice(&src.0);
-    p[4..8].copy_from_slice(&dst.0);
+// หัวเทียม: IPv4 ยาว 12 ไบต์, IPv6 ยาว 40 ไบต์
+struct Pseudo([u8; 40], usize);
+
+impl Pseudo {
+    fn bytes(&self) -> &[u8] {
+        &self.0[..self.1]
+    }
+}
+
+fn pseudo_header(src: Ip, dst: Ip, protocol: u8, length: usize) -> Pseudo {
+    let mut p = [0u8; 40];
+    if let (Ip::V6(src), Ip::V6(dst)) = (src, dst) {
+        p[..16].copy_from_slice(&src);
+        p[16..32].copy_from_slice(&dst);
+        p[32..36].copy_from_slice(&(length as u32).to_be_bytes());
+        p[39] = protocol;
+        return Pseudo(p, 40);
+    }
+    p[0..4].copy_from_slice(&src.four());
+    p[4..8].copy_from_slice(&dst.four());
     p[9] = protocol;
     p[10..12].copy_from_slice(&(length as u16).to_be_bytes());
-    p
+    Pseudo(p, 12)
 }
 
 // ---------- ใช้จากข้างนอก ----------
@@ -963,11 +1114,12 @@ pub fn poll() {
                 stack.handle_frame(&buffer[..length]);
             }
         }
+        stack.service6();
         stack.service_sockets();
         for _ in 0..512 {
             let Some(packet) = stack.loopback.pop_front() else { break };
             busy = true;
-            stack.handle_ipv4(&packet, true);
+            if packet[0] >> 4 == 6 { stack.handle_ipv6(&packet, true) } else { stack.handle_ipv4(&packet, true) }
         }
         busy
     });
@@ -1020,6 +1172,7 @@ pub fn run() -> String {
         next_port: 49152 + (crate::random::u32() % 10000) as u16,
         ip_id: 1,
         dns_cache: Vec::new(),
+        v6: V6::default(),
         dns_override: load_dns_setting(),
         card,
         link: true,
@@ -1029,6 +1182,7 @@ pub fn run() -> String {
         tx_bytes: 0,
     });
     set_status(Status::NoAddress);
+    let mut next_dhcp = 0; // มีแต่ IPv6: ลองขอ IPv4 ใหม่เมื่อไร
     loop {
         // เช็กสาย + ปุ่ม Connect/Disconnect ทุกรอบ (สถานะเปลี่ยนได้ตลอดเวลา)
         let link = with_stack(|s| {
@@ -1051,6 +1205,7 @@ pub fn run() -> String {
             tasks::sleep(10);
             continue;
         }
+        with_stack(|s| s.start6());
         if RENEW.swap(false, Ordering::Relaxed) && status() == Status::Ready {
             forget_address();
             set_status(Status::NoAddress);
@@ -1061,6 +1216,11 @@ pub fn run() -> String {
                 Ok(ip) => {
                     set_status(Status::Ready);
                     event(alloc::format!("Connected - IP address {}", ip));
+                }
+                Err(_) if with_stack(|s| s.online6()) == Some(true) => {
+                    set_status(Status::Ready); // วงนี้มีแต่ IPv6 ก็ใช้เน็ตได้
+                    next_dhcp = now() + 6000;
+                    event(String::from("Connected - IPv6 only"));
                 }
                 Err(e) => {
                     serial_println!("net: DHCP failed ({}), trying again", e);
@@ -1075,6 +1235,14 @@ pub fn run() -> String {
             }
             continue;
         }
+        if now() >= next_dhcp && with_stack(|s| s.ip == Ip::ZERO) == Some(true) {
+            next_dhcp = now() + 6000;
+            if with_stack(|s| s.online6()) != Some(true) {
+                set_status(Status::NoAddress); // IPv6 ก็หายไปแล้ว
+            } else if let Ok(ip) = dhcp() {
+                event(alloc::format!("Connected - IP address {}", ip));
+            }
+        }
         poll();
         tasks::sleep(1);
     }
@@ -1088,6 +1256,8 @@ fn forget_address() {
         s.netmask = Ip::ZERO;
         s.gateway = Ip::ZERO;
         s.dns = Ip::ZERO;
+        s.stop6();
+        s.unrouted.clear();
         s.arp.clear();
         s.dns_cache.clear();
         for sock in s.sockets.iter_mut() {
@@ -1109,14 +1279,14 @@ fn dhcp() -> Result<Ip, &'static str> {
     let mac = with_stack(|s| s.mac).ok_or("no network card")?;
     let discover = dhcp_message(xid, mac, 1, None);
     let offer = dhcp_exchange(&discover, xid, 2).ok_or("no DHCP server answered")?;
-    let offered = Ip([offer[16], offer[17], offer[18], offer[19]]); // yiaddr = IP ที่เสนอให้
-    let server = dhcp_option(&offer, 54).map(|o| Ip([o[0], o[1], o[2], o[3]]));
+    let offered = Ip::V4([offer[16], offer[17], offer[18], offer[19]]); // yiaddr = IP ที่เสนอให้
+    let server = dhcp_option(&offer, 54).filter(|o| o.len() >= 4).map(|o| Ip::V4([o[0], o[1], o[2], o[3]]));
     let request = dhcp_message(xid, mac, 3, Some((offered, server.unwrap_or(Ip::ZERO))));
     let ack = dhcp_exchange(&request, xid, 5).ok_or("the DHCP server did not confirm")?;
-    let read_ip = |code| dhcp_option(&ack, code).filter(|o| o.len() >= 4).map(|o| Ip([o[0], o[1], o[2], o[3]]));
+    let read_ip = |code| dhcp_option(&ack, code).filter(|o| o.len() >= 4).map(|o| Ip::V4([o[0], o[1], o[2], o[3]]));
     with_stack(|s| {
         s.ip = offered;
-        s.netmask = read_ip(1).unwrap_or(Ip([255, 255, 255, 0]));
+        s.netmask = read_ip(1).unwrap_or(Ip::V4([255, 255, 255, 0]));
         s.gateway = read_ip(3).unwrap_or(Ip::ZERO);
         s.dns = read_ip(6).unwrap_or(s.gateway);
     });
@@ -1135,9 +1305,9 @@ fn dhcp_message(xid: u32, mac: [u8; 6], kind: u8, request: Option<(Ip, Ip)>) -> 
     m.extend_from_slice(&[53, 1, kind]); // ตัวเลือก 53 = ชนิดข้อความ
     if let Some((ip, server)) = request {
         m.extend_from_slice(&[50, 4]);
-        m.extend_from_slice(&ip.0); // 50 = IP ที่ขอ
+        m.extend_from_slice(&ip.four()); // 50 = IP ที่ขอ
         m.extend_from_slice(&[54, 4]);
-        m.extend_from_slice(&server.0); // 54 = ขอจาก server ตัวไหน
+        m.extend_from_slice(&server.four()); // 54 = ขอจาก server ตัวไหน
     }
     m.extend_from_slice(&[55, 3, 1, 3, 6]); // 55 = ขอข้อมูล: netmask(1) gateway(3) DNS(6)
     m.push(255); // จบตัวเลือก
@@ -1159,6 +1329,9 @@ fn dhcp_exchange(message: &[u8], xid: u32, want: u8) -> Option<Vec<u8>> {
         });
         if reply.is_some() {
             return reply;
+        }
+        if message[242] == 1 && with_stack(|s| s.online6()) == Some(true) {
+            break; // ใช้ IPv6 ได้แล้ว ไม่ต้องให้ผู้ใช้รอ IPv4 ครบทุกรอบ
         }
     }
     None
@@ -1188,6 +1361,12 @@ fn dhcp_option(message: &[u8], code: u8) -> Option<&[u8]> {
 
 // รอจนรู้ MAC ของทางผ่านไป ip (ถาม ARP ซ้ำทุก 0.3 วินาที รอไม่เกิน 2 วินาที)
 fn resolve_route(ip: Ip) -> Result<(), &'static str> {
+    if with_stack(|s| s.is_self(ip)) == Some(true) {
+        return Ok(());
+    }
+    if with_stack(|s| s.can_reach(ip)) == Some(false) {
+        return Err(NO_ROUTE);
+    }
     for _ in 0..7 {
         let known = with_stack(|s| {
             let hop = s.next_hop(ip);
@@ -1207,6 +1386,26 @@ fn resolve_route(ip: Ip) -> Result<(), &'static str> {
         }
     }
     Err("no route: the gateway did not answer ARP")
+}
+
+const NO_ROUTE: &str = "no route to that address (this network has no address of that kind)";
+
+// มีทางไปหา ip ไหม (ถามก่อนเปิดสาย จะได้รู้ผลทันทีไม่ต้องรอจนหมดเวลา)
+pub fn check_route(ip: Ip) -> Result<(), &'static str> {
+    if ip.is_local() {
+        return Ok(());
+    }
+    require_ready()?;
+    if with_stack(|s| s.can_reach(ip)) == Some(true) { Ok(()) } else { Err(NO_ROUTE) }
+}
+
+// ที่อยู่ของเราที่จะใช้เมื่อคุยกับ ip
+pub fn source_for(ip: Ip) -> Ip {
+    with_stack(|s| s.source_for(ip)).unwrap_or(ip)
+}
+
+pub fn is_ours(ip: Ip) -> bool {
+    with_stack(|s| s.is_self(ip)).unwrap_or(false)
 }
 
 // ส่ง ping 1 ครั้ง คืนเวลาที่ใช้ (มิลลิวินาที) หรือ None ถ้าไม่มีคำตอบใน 2 วินาที
@@ -1236,52 +1435,94 @@ pub fn require_ready() -> Result<(), &'static str> {
 
 // ---------- DNS ----------
 
-// แปลงชื่อเป็น IP: เป็นตัวเลขอยู่แล้วก็ใช้เลย, เคยถามแล้วก็ใช้คำตอบเดิม, ไม่งั้นถาม DNS server
+// แปลงชื่อเป็น IP (ตัวที่ควรใช้ที่สุด)
 pub fn resolve(name: &str) -> Result<Ip, &'static str> {
+    resolve_all(name).map(|all| all[0])
+}
+
+// ทุกที่อยู่ของชื่อนี้ เรียงตัวที่ควรลองก่อนไว้หน้า (มีอย่างน้อยหนึ่งเสมอ)
+// เป็นตัวเลขอยู่แล้วก็ใช้เลย, เคยถามแล้วก็ใช้คำตอบเดิม, ไม่งั้นถาม DNS server
+pub fn resolve_all(name: &str) -> Result<Vec<Ip>, &'static str> {
     if let Some(ip) = Ip::parse(name) {
-        return Ok(ip);
+        return Ok(alloc::vec![ip]);
     }
     if name.eq_ignore_ascii_case("localhost") {
-        return Ok(Ip::LOCAL);
+        return Ok(alloc::vec![Ip::LOCAL, Ip::LOCAL6]);
     }
     require_ready()?;
+    let name = name.to_ascii_lowercase();
+    if let Some(Some(all)) = with_stack(|s| s.dns_cache.iter().find(|(n, _)| *n == name).map(|(_, all)| all.clone())) {
+        return Ok(all);
+    }
+    // ถามเฉพาะแบบที่เราใช้ได้
+    let (four, six) = with_stack(|s| (s.ip != Ip::ZERO, s.online6())).ok_or("no network card")?;
+    let mut all = ask_dns(&name, four, six)?;
+    with_stack(|s| {
+        // ที่อยู่ชนิดเดียวกับของเราก่อน แล้วสลับ IPv6/IPv4: แบบหนึ่งใช้ไม่ได้ อันถัดไปเป็นอีกแบบทันที
+        let (mut six, mut four): (Vec<Ip>, Vec<Ip>) = all.iter().partition(|ip| ip.is_v6());
+        let first_six = six.first().is_some_and(|ip| matches!(ip, Ip::V6(b) if s.rank6(b) == 0));
+        all.clear();
+        if !first_six {
+            core::mem::swap(&mut six, &mut four);
+        }
+        for i in 0..six.len().max(four.len()) {
+            all.extend(six.get(i).into_iter().chain(four.get(i)));
+        }
+        all.truncate(8);
+        if s.dns_cache.len() > 64 {
+            s.dns_cache.remove(0);
+        }
+        s.dns_cache.push((name, all.clone()));
+    });
+    Ok(all)
+}
+
+// ถาม DNS: A (IPv4) และ/หรือ AAAA (IPv6) พร้อมกัน
+pub fn ask_dns(name: &str, four: bool, six: bool) -> Result<Vec<Ip>, &'static str> {
     if name.is_empty() || name.len() > 253 {
         return Err("bad host name");
     }
-    let name = name.to_ascii_lowercase();
-    if let Some(Some(ip)) = with_stack(|s| s.dns_cache.iter().find(|(n, _)| *n == name).map(|(_, ip)| *ip)) {
-        return Ok(ip);
-    }
-    let server = with_stack(|s| s.dns_override.unwrap_or(s.dns)).ok_or("no network card")?;
+    let server = with_stack(|s| s.dns_server()).ok_or("no network card")?;
     resolve_route(server)?;
-    let id = crate::random::u32() as u16;
-    let query = dns_query(id, &name).ok_or("bad host name")?;
     let port = with_stack(|s| s.ephemeral_port()).ok_or("no network card")?;
+    let mut waiting: Vec<(u16, Vec<u8>)> = Vec::new();
+    for kind in [(four, 1), (six, 28)].into_iter().filter(|k| k.0).map(|k| k.1) {
+        let id = crate::random::u32() as u16;
+        waiting.push((id, dns_query(id, name, kind).ok_or("bad host name")?));
+    }
+    let mut found = Vec::new();
+    let mut problem = "the DNS server did not answer";
     for _ in 0..3 {
-        with_stack(|s| s.send_udp(port, server, 53, &query));
-        let reply = wait_for(200, |s| {
-            let i = s.udp_inbox.iter().position(|p| p.dst_port == port && p.data.len() >= 12 && be16(&p.data, 0) == id)?;
-            Some(s.udp_inbox.remove(i).data)
-        });
-        if let Some(reply) = reply {
-            let ip = dns_answer(&reply)?;
-            with_stack(|s| {
-                if s.dns_cache.len() > 64 {
-                    s.dns_cache.remove(0);
-                }
-                s.dns_cache.push((name.clone(), ip));
-            });
-            return Ok(ip);
+        for (_, query) in &waiting {
+            with_stack(|s| s.send_udp(port, server, 53, query));
         }
-        if tasks::should_stop() {
+        while !waiting.is_empty() {
+            // ได้คำตอบแบบหนึ่งแล้ว: รออีกแบบไม่เกิน 0.3 วินาที (server บางตัวไม่ตอบเรื่อง IPv6)
+            let patience = if found.is_empty() { 200 } else { 30 };
+            let reply = wait_for(patience, |s| {
+                let fits = |p: &UdpPacket| p.dst_port == port && p.src == server && p.data.len() >= 12 && waiting.iter().any(|w| w.0 == be16(&p.data, 0));
+                let i = s.udp_inbox.iter().position(fits)?;
+                Some(s.udp_inbox.remove(i).data)
+            });
+            let Some(reply) = reply else { break };
+            waiting.retain(|w| w.0 != be16(&reply, 0));
+            match dns_answer(&reply) {
+                Ok(more) => found.extend(more),
+                Err(e) => problem = e,
+            }
+        }
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        if waiting.is_empty() || tasks::should_stop() {
             break;
         }
     }
-    Err("the DNS server did not answer")
+    Err(problem)
 }
 
-// คำถาม DNS: หัว 12 ไบต์ + ชื่อแบบ [ความยาว]ตัวอักษร... เช่น 7example3com0 + ชนิด A (IPv4) + คลาส IN
-fn dns_query(id: u16, name: &str) -> Option<Vec<u8>> {
+// คำถาม DNS: หัว 12 ไบต์ + ชื่อแบบ [ความยาว]ตัวอักษร... เช่น 7example3com0 + ชนิด (1 = A = IPv4, 28 = AAAA = IPv6) + คลาส IN
+fn dns_query(id: u16, name: &str, kind: u8) -> Option<Vec<u8>> {
     let mut q = Vec::new();
     q.extend_from_slice(&id.to_be_bytes());
     q.extend_from_slice(&0x0100u16.to_be_bytes()); // ขอให้ server ไปถามต่อให้จนได้คำตอบ (recursion)
@@ -1294,7 +1535,7 @@ fn dns_query(id: u16, name: &str) -> Option<Vec<u8>> {
         q.extend_from_slice(label.as_bytes());
     }
     q.push(0);
-    q.extend_from_slice(&[0, 1, 0, 1]); // type A, class IN
+    q.extend_from_slice(&[0, kind, 0, 1]);
     Some(q)
 }
 
@@ -1312,7 +1553,8 @@ fn skip_name(m: &[u8], mut i: usize) -> Option<usize> {
     }
 }
 
-fn dns_answer(m: &[u8]) -> Result<Ip, &'static str> {
+fn dns_answer(m: &[u8]) -> Result<Vec<Ip>, &'static str> {
+    let mut found = Vec::new();
     let flags = be16(m, 2);
     match flags & 0x000F {
         0 => {}
@@ -1325,7 +1567,7 @@ fn dns_answer(m: &[u8]) -> Result<Ip, &'static str> {
     for _ in 0..questions {
         i = skip_name(m, i).ok_or("bad DNS reply")? + 4;
     }
-    // คำตอบอาจมีหลายข้อ เช่น CNAME (ชื่อเล่น) ก่อน แล้วค่อยเป็น A จึงหาข้อแรกที่เป็น A
+    // คำตอบอาจมีหลายข้อ เช่น CNAME (ชื่อเล่น) ก่อน แล้วค่อยเป็น A จึงเก็บเฉพาะข้อที่เป็นที่อยู่
     for _ in 0..answers {
         i = skip_name(m, i).ok_or("bad DNS reply")?;
         if i + 10 > m.len() {
@@ -1335,11 +1577,14 @@ fn dns_answer(m: &[u8]) -> Result<Ip, &'static str> {
         let length = be16(m, i + 8) as usize;
         let data = m.get(i + 10..i + 10 + length).ok_or("bad DNS reply")?;
         if kind == 1 && length == 4 {
-            return Ok(Ip([data[0], data[1], data[2], data[3]]));
+            found.push(Ip::V4([data[0], data[1], data[2], data[3]]));
+        }
+        if let (28, Ok(b)) = (kind, data.try_into()) {
+            found.push(Ip::V6(b));
         }
         i += 10 + length;
     }
-    Err("the name has no IPv4 address")
+    if found.is_empty() { Err("the name has no address of the kind this network uses") } else { Ok(found) }
 }
 
 // ---------- TCP แบบที่โปรแกรมใช้ ----------
@@ -1351,13 +1596,11 @@ pub struct TcpStream {
 
 // เริ่มเชื่อมต่อ ไม่รอผล (ดูผลด้วย state())
 pub fn connect_start(ip: Ip, port: u16, local_port: Option<u16>) -> Result<TcpStream, &'static str> {
-    if !ip.is_local() {
-        require_ready()?;
-    }
+    check_route(ip)?;
     with_stack(|s| {
         let id = s.new_id();
         let local_port = local_port.unwrap_or_else(|| s.ephemeral_port());
-        let sock = Tcp::new(id, local_port, ip, port, TcpState::SynSent);
+        let sock = Tcp::new(id, (s.source_for(ip), local_port), (ip, port), TcpState::SynSent);
         let iss = sock.snd_una;
         s.sockets.push(sock);
         s.send_segment(s.sockets.len() - 1, FLAG_SYN, iss, &[]); // ขั้นที่ 1 ของ three-way handshake
@@ -1366,27 +1609,54 @@ pub fn connect_start(ip: Ip, port: u16, local_port: Option<u16>) -> Result<TcpSt
     .ok_or("no network card")
 }
 
-pub fn connect(ip: Ip, port: u16) -> Result<TcpStream, &'static str> {
-    if !ip.is_local() {
-        require_ready()?;
-        resolve_route(ip)?;
-    }
-    let stream = connect_start(ip, port, None)?;
-    let id = stream.id;
-    // รอขั้นที่ 2 (SYN+ACK) ไม่เกิน 10 วินาที
-    let result = wait_for(1000, |s| {
-        let s = &s.sockets[s.socket(id)?];
-        match s.state {
-            TcpState::Established => Some(Ok(())),
-            TcpState::Closed => Some(Err(s.error.unwrap_or("connection closed"))),
-            TcpState::SynSent | TcpState::SynReceived => None,
+// ต่อไปที่ชื่อ: ลองที่อยู่แรก ถ้า 0.25 วินาทียังไม่ติดก็เริ่มอันถัดไปคู่กันไป ใครติดก่อนใช้อันนั้น ("Happy Eyeballs")
+// เครือข่ายที่ IPv6 เสียจึงไม่ทำให้ผู้ใช้ต้องนั่งรอ
+pub fn connect_name(name: &str, port: u16) -> Result<(TcpStream, Ip), String> {
+    let all = resolve_all(name).map_err(|e| alloc::format!("{}: {}", name, e))?;
+    let mut rest = all.iter().copied();
+    let mut trying: Vec<(TcpStream, Ip)> = Vec::new();
+    let mut problem = String::new();
+    let end = now() + 1000;
+    let mut next_at = 0;
+    loop {
+        if now() >= next_at || trying.is_empty() {
+            match rest.next() {
+                Some(ip) => match connect_start(ip, port, None) {
+                    Ok(stream) => {
+                        trying.push((stream, ip));
+                        next_at = now() + 25;
+                    }
+                    Err(e) => {
+                        problem = alloc::format!("{} ({}): {}", name, ip, e);
+                        continue;
+                    }
+                },
+                None if trying.is_empty() => return Err(problem),
+                None => next_at = u64::MAX,
+            }
         }
-    });
-    match result {
-        Some(Ok(())) => Ok(stream),
-        Some(Err(e)) => Err(e),
-        None if tasks::should_stop() => Err("stopped"),
-        None => Err("connection timed out"),
+        poll();
+        let mut i = 0;
+        while i < trying.len() {
+            let r = trying[i].0.ready();
+            if r.closed {
+                let (_, ip) = trying.remove(i);
+                problem = alloc::format!("{} ({} port {}): {}", name, ip, port, r.error.unwrap_or("connection closed"));
+            } else if !r.connecting {
+                return Ok(trying.swap_remove(i)); // ที่เหลือหมดอายุตรงนี้ = ยกเลิก
+            } else {
+                i += 1;
+            }
+        }
+        if tasks::should_stop() {
+            return Err(String::from("stopped"));
+        }
+        if now() >= end || !enabled() {
+            return Err(alloc::format!("{} ({}:{}): connection timed out", name, all[0], port));
+        }
+        if !trying.is_empty() {
+            tasks::sleep(1);
+        }
     }
 }
 
@@ -1423,7 +1693,7 @@ impl TcpStream {
     pub fn names(&self) -> Option<((Ip, u16), (Ip, u16))> {
         with_stack(|s| {
             let k = &s.sockets[s.socket(self.id)?];
-            Some(((s.source_for(k.remote_ip), k.local_port), (k.remote_ip, k.remote_port)))
+            Some(((k.local_ip, k.local_port), (k.remote_ip, k.remote_port)))
         })
         .flatten()
     }
@@ -1584,14 +1854,14 @@ pub struct Listener {
 }
 
 // เริ่มฟังที่ port (0 = เลือกให้) Err = พอร์ตนี้มีคนใช้แล้ว หรือไม่มีการ์ดแลน
-pub fn listen(port: u16, local_only: bool, backlog: usize) -> Result<Listener, &'static str> {
+pub fn listen(port: u16, from: Audience, backlog: usize) -> Result<Listener, &'static str> {
     with_stack(|s| {
         let port = if port == 0 { s.ephemeral_port() } else { port };
-        if s.listening.iter().any(|l| l.port == port) {
+        if s.listening.iter().any(|l| l.port == port && l.from.overlaps(from)) {
             return Err(IN_USE);
         }
         let id = s.new_id();
-        s.listening.push(Listening { id, port, local_only, backlog: backlog.clamp(1, 128) });
+        s.listening.push(Listening { id, port, from, backlog: backlog.clamp(1, 128) });
         Ok(Listener { id })
     })
     .unwrap_or(Err("no network card"))
@@ -1599,8 +1869,8 @@ pub fn listen(port: u16, local_only: bool, backlog: usize) -> Result<Listener, &
 
 pub const IN_USE: &str = "the port is already in use";
 
-pub fn port_in_use(port: u16, udp: bool) -> bool {
-    with_stack(|s| if udp { s.udp_ports.iter().any(|u| u.port == port) } else { s.listening.iter().any(|l| l.port == port) }).unwrap_or(false)
+pub fn port_in_use(port: u16, from: Audience) -> bool {
+    with_stack(|s| s.listening.iter().any(|l| l.port == port && l.from.overlaps(from))).unwrap_or(false)
 }
 
 pub fn free_port() -> u16 {
@@ -1649,18 +1919,21 @@ pub struct UdpSocket {
     id: u32,
 }
 
-pub const MAX_DATAGRAM: usize = 1472; // เราไม่แบ่งก้อน IP: 1500 - หัว IP 20 - หัว UDP 8
+// เราไม่แบ่งก้อน IP: 1500 - หัว IP 20 (IPv6 = 40) - หัว UDP 8
+pub fn max_datagram(ip: Ip) -> usize {
+    if ip.is_v6() { 1452 } else { 1472 }
+}
 
 impl UdpSocket {
-    pub fn open(port: u16, local_only: bool) -> Result<UdpSocket, &'static str> {
+    pub fn open(port: u16, from: Audience) -> Result<UdpSocket, &'static str> {
         with_stack(|s| {
             let port = if port == 0 { s.ephemeral_port() } else { port };
             // 68 = DHCP ของระบบเอง
-            if port == 68 || s.udp_ports.iter().any(|u| u.port == port) {
+            if port == 68 || s.udp_ports.iter().any(|u| u.port == port && u.from.overlaps(from)) {
                 return Err(IN_USE);
             }
             let id = s.new_id();
-            s.udp_ports.push(UdpPort { id, port, local_only, inbox: VecDeque::new() });
+            s.udp_ports.push(UdpPort { id, port, from, inbox: VecDeque::new() });
             Ok(UdpSocket { id })
         })
         .unwrap_or(Err("no network card"))
@@ -1675,19 +1948,14 @@ impl UdpSocket {
     }
 
     pub fn send(&self, to: Ip, port: u16, data: &[u8]) -> Result<(), &'static str> {
-        if !to.is_local() {
-            require_ready()?;
-        }
+        check_route(to)?;
         let from = self.port();
         with_stack(|s| {
             if !s.send_udp(from, to, port, data) && !s.is_self(to) && s.unrouted.len() < 32 {
                 // ยังไม่รู้ MAC (ถาม ARP ไปแล้ว): เก็บไว้ส่งตอนได้คำตอบ
-                let mut udp = Vec::with_capacity(8 + data.len());
-                for v in [from, port, 8 + data.len() as u16, 0] {
-                    udp.extend_from_slice(&v.to_be_bytes());
-                }
-                udp.extend_from_slice(data);
-                s.unrouted.push((now() + 200, to, udp));
+                let src = s.source_for(to);
+                let udp = s.udp_bytes(src, from, to, port, data);
+                s.unrouted.push((now() + 200, src, to, udp));
             }
         });
         Ok(())
@@ -1710,7 +1978,7 @@ impl Drop for UdpSocket {
 
 // DNS ที่ใช้อยู่ (โปรแกรม Linux อ่านจาก /etc/resolv.conf)
 pub fn dns_server() -> Option<Ip> {
-    with_stack(|s| s.dns_override.unwrap_or(s.dns)).filter(|ip| *ip != Ip::ZERO)
+    with_stack(|s| s.dns_server()).filter(|ip| !ip.is_zero())
 }
 
 // ข้อมูลสำหรับคำสั่ง ifconfig
@@ -1723,11 +1991,20 @@ pub struct Info {
     pub netmask: Ip,
     pub gateway: Ip,
     pub dns: Ip,
+    pub v6: Vec<Ip>, // ที่อยู่ที่ใช้จริงก่อน แล้วค่อย fe80::
+    pub gateway6: Option<Ip>,
     pub rx_packets: u64,
     pub tx_packets: u64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub sockets: usize,
+}
+
+impl Info {
+    // ที่อยู่ที่ควรแสดงเมื่อมีที่ให้แค่ตัวเดียว
+    pub fn main_address(&self) -> Ip {
+        if self.ip == Ip::ZERO { self.v6.first().copied().unwrap_or(self.ip) } else { self.ip }
+    }
 }
 
 pub fn info() -> Option<Info> {
@@ -1739,7 +2016,9 @@ pub fn info() -> Option<Info> {
         ip: s.ip,
         netmask: s.netmask,
         gateway: s.gateway,
-        dns: s.dns_override.unwrap_or(s.dns),
+        dns: s.dns_server(),
+        v6: s.addresses6(),
+        gateway6: s.router6(),
         rx_packets: s.rx_packets,
         tx_packets: s.tx_packets,
         rx_bytes: s.rx_bytes,

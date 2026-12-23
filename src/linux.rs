@@ -1540,8 +1540,13 @@ fn proc_file(path: &str) -> Option<String> {
         "proc/loadavg" => String::from("0.00 0.00 0.00 1/1 1\n"),
         "proc/mounts" | "proc/self/mounts" => String::from("/dev/root / ext4 rw,relatime 0 0\n"),
         // การตั้งค่าเน็ตที่ไลบรารี C อ่านเอง (มีไฟล์จริงบนดิสก์ = ใช้ไฟล์นั้น)
-        "etc/resolv.conf" if !FS.lock().exists(path) => format!("nameserver {}\n", crate::net::dns_server()?),
-        "etc/hosts" if !FS.lock().exists(path) => String::from("127.0.0.1\tlocalhost myos\n"),
+        "etc/resolv.conf" if !FS.lock().exists(path) => {
+            let ip = crate::net::dns_server()?;
+            // fe80::... ใช้ได้เฉพาะเมื่อบอกว่าการ์ดไหน
+            let text = format!("nameserver {}", ip);
+            text.clone() + if text.contains(" fe80:") { "%eth0\n" } else { "\n" }
+        }
+        "etc/hosts" if !FS.lock().exists(path) => String::from("127.0.0.1\tlocalhost myos\n::1\tlocalhost\n"),
         "proc/self/cmdline" => state(|s| format!("{}\0", s.exe)),
         _ => return None,
     })
@@ -2060,6 +2065,19 @@ fn control(fd: u64, request: u64, argument: u64) -> i64 {
             }
             None => -EFAULT,
         },
+        // SIOCGIFINDEX / SIOCGIFNAME: ชื่อการ์ดแลน ↔ หมายเลข (lo = 1, eth0 = 2)
+        (Some(Object::Socket(_)), 0x8933 | 0x8910) => {
+            let Some(b) = user_slice(argument, 20) else { return -EFAULT };
+            let name = b[..16].split(|c| *c == 0).next().unwrap_or(&[]);
+            let index = u32_at(b, 16).unwrap_or(0);
+            match (request, name, index) {
+                (0x8933, b"lo", _) => put(argument + 16, &1u32.to_le_bytes()),
+                (0x8933, b"eth0", _) => put(argument + 16, &2u32.to_le_bytes()),
+                (0x8910, _, 1) => put(argument, b"lo\0"),
+                (0x8910, _, 2) => put(argument, b"eth0\0"),
+                _ => -19, // ENODEV
+            }
+        }
         // FIONREAD: มีรออ่านกี่ไบต์
         (Some(Object::Socket(s)), 0x541B) => put(argument, &(s.waiting_bytes() as u32).to_le_bytes()),
         (Some(Object::PipeRead(p) | Object::Pair { input: p, .. }), 0x541B) => {

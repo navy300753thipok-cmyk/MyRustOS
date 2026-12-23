@@ -50,8 +50,8 @@ const BUTTONS: [(Button, Rect); 6] = [
     (Button::Dns8, Rect::new(286, 354, 90, 24)),
 ];
 
-const CLOUDFLARE: Ip = Ip([1, 1, 1, 1]);
-const GOOGLE: Ip = Ip([8, 8, 8, 8]);
+const CLOUDFLARE: Ip = Ip::V4([1, 1, 1, 1]);
+const GOOGLE: Ip = Ip::V4([8, 8, 8, 8]);
 
 pub struct NetSettings {
     status: Status,
@@ -187,12 +187,13 @@ impl NetSettings {
                 c.draw_text(x + 12, y + 100, "(Wi-Fi is not supported - use a network cable)", DIM.now());
             }
             Some(i) => {
-                row(c, 0, "Card", i.card);
+                row(c, 0, "Card", &format!("{} ({})", i.card, if i.link { "cable connected" } else { "cable unplugged" }));
                 row(c, 1, "MAC address", &format!("{}", i.mac));
-                row(c, 2, "Cable", if i.link { "connected" } else { "unplugged" });
                 let ready = self.status == Status::Ready;
                 let or_dash = |ip: Ip| if ready { format!("{}", ip) } else { String::from("-") };
-                row(c, 3, "IP address", &or_dash(i.ip));
+                row(c, 2, "IP address", &or_dash(i.ip));
+                let six = i.v6.first().filter(|_| ready).map_or(String::from("-"), |ip| format!("{}{}", ip, if i.gateway6.is_none() { "  (this network only)" } else { "" }));
+                row(c, 3, "IPv6 address", &six);
                 row(c, 4, "Gateway", &or_dash(i.gateway));
                 let dns_source = if i.custom_dns { "  (custom)" } else { "  (from DHCP)" };
                 let dns = if ready || i.custom_dns { format!("{}{}", i.dns, dns_source) } else { String::from("-") };

@@ -103,7 +103,7 @@ enum Goal<'a> {
 impl TlsStream {
     // ทำ handshake บน TCP ที่ต่อแล้ว host = ชื่อเว็บ (ใช้เทียบกับชื่อในใบรับรอง)
     pub fn connect(tcp: TcpStream, host: &str) -> Result<TlsStream, String> {
-        let name = ServerName::try_from(String::from(host)).map_err(|_| format!("bad host name for TLS: {}", host))?;
+        let name = ServerName::try_from(String::from(host.trim_matches(['[', ']']))).map_err(|_| format!("bad host name for TLS: {}", host))?;
         let conn = UnbufferedClientConnection::new(config()?, name).map_err(|e| format!("TLS: {}", e))?;
         let mut stream = TlsStream {
             tcp,

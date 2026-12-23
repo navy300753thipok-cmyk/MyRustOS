@@ -1786,7 +1786,7 @@ impl Terminal {
                 let command = alloc::format!("ping {}", host);
                 self.start_job(&command, move || net_jobs::ping(&host));
             }
-            "ping" => self.error("usage: ping HOST   (e.g. ping 10.0.2.2 or ping example.com)"),
+            "ping" => self.error("usage: ping [-4 | -6] HOST   (e.g. ping 10.0.2.2 or ping example.com)"),
             "nslookup" if !args.is_empty() => {
                 let host = String::from(args);
                 let command = alloc::format!("nslookup {}", host);
@@ -1943,9 +1943,20 @@ impl Terminal {
             (status, Some(i)) => {
                 let _ = writeln!(self, "eth0  {}  MAC {}  ({})", i.card, i.mac, status.text());
                 if status == net::Status::Ready {
-                    let _ = writeln!(self, "      inet {}  netmask {}", i.ip, i.netmask);
+                    for ip in &i.v6 {
+                        let _ = writeln!(self, "      inet6 {}", ip);
+                    }
+                    if let Some(router) = i.gateway6 {
+                        let _ = writeln!(self, "      gateway {}", router);
+                    }
+                    if i.ip != net::Ip::ZERO {
+                        let _ = writeln!(self, "      inet {}  netmask {}", i.ip, i.netmask);
+                    }
                     let dns_note = if i.custom_dns { " (custom)" } else { "" };
-                    let _ = writeln!(self, "      gateway {}  dns {}{}", i.gateway, i.dns, dns_note);
+                    if i.gateway != net::Ip::ZERO {
+                        let _ = writeln!(self, "      gateway {}", i.gateway);
+                    }
+                    let _ = writeln!(self, "      dns {}{}", i.dns, dns_note);
                 }
                 let _ = writeln!(self, "      RX {} packets ({} bytes)  TX {} packets ({} bytes)", i.rx_packets, i.rx_bytes, i.tx_packets, i.tx_bytes);
                 let _ = writeln!(self, "      open TCP connections: {}", i.sockets);

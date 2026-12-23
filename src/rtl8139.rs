@@ -89,6 +89,9 @@ impl Rtl8139 {
             let tx = unsafe { core::ptr::addr_of_mut!(BUFFERS.tx[i]) } as u32;
             outl(io + REG_TX_ADDR + 4 * i as u16, tx);
         }
+        // ตัวกรอง multicast 64 บิต: เปิดหมด (IPv6 ใช้หลายกลุ่ม net.rs คัดเองอีกชั้น)
+        outl(io + 0x08, u32::MAX);
+        outl(io + 0x0C, u32::MAX);
         // รับเฟรม: ส่งถึงเรา (บิต 1) + multicast (บิต 2) + broadcast (บิต 3)
         // บิต 11-12 = 11 → บัฟเฟอร์ 64 KiB (ขนาดนี้การ์ดวนกลับต้นบัฟเฟอร์เสมอ), บิต 8-10 = 111 → DMA ไม่จำกัด
         outl(io + REG_RX_CONFIG, 0b1110 | (0b11 << 11) | (0b111 << 8));

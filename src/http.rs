@@ -51,7 +51,8 @@ impl Url {
         // host จบที่ / หรือ ? ตัวแรก
         let split = rest.find(|c| c == '/' || c == '?').unwrap_or(rest.len());
         let (authority, path) = rest.split_at(split);
-        let (host, port) = match authority.rsplit_once(':') {
+        // [2001:db8::1]:8080 = ที่อยู่ IPv6 ครอบด้วยวงเล็บ เพราะในตัวมันมี : อยู่แล้ว
+        let (host, port) = match authority.rsplit_once(':').filter(|(_, p)| !p.ends_with(']')) {
             Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("bad port in {}", text))?),
             None => (authority, if https { 443 } else { 80 }),
         };
@@ -164,8 +165,7 @@ enum Connection {
 
 impl Connection {
     fn open(url: &Url) -> Result<Connection, String> {
-        let ip = net::resolve(&url.host).map_err(|e| format!("{}: {}", url.host, e))?;
-        let tcp = net::connect(ip, url.port).map_err(|e| format!("{} ({}:{}): {}", url.host, ip, url.port, e))?;
+        let (tcp, _) = net::connect_name(&url.host, url.port)?;
         if url.https {
             Ok(Connection::Secure(TlsStream::connect(tcp, &url.host)?))
         } else {

@@ -3597,7 +3597,7 @@ impl Desktop {
         c.fill_circle(menu.x + 18, menu.y + 17, 5, net_color(status));
         c.draw_text(menu.x + 30, menu.y + 9, status.text(), TASKBAR_TEXT.now());
         let detail = match net::info() {
-            Some(i) if status == net::Status::Ready => alloc::format!("{}  {}", i.card, i.ip),
+            Some(i) if status == net::Status::Ready => alloc::format!("{}  {}", i.card, i.main_address()),
             Some(i) => String::from(i.card),
             None => String::from("Wi-Fi is not supported"),
         };

@@ -13,7 +13,16 @@ use core::fmt::Write;
 
 // ping = ส่ง ICMP echo 4 ครั้ง วัดเวลาไป-กลับ
 pub fn ping(host: &str) -> String {
-    let ip = match net::resolve(host) {
+    // ping -6 ชื่อ / ping -4 ชื่อ = บังคับแบบ
+    let (kind, host) = match host.split_once(' ') {
+        Some((k @ ("-4" | "-6"), rest)) => (Some(k == "-6"), rest.trim()),
+        _ => (None, host),
+    };
+    let found = match kind {
+        Some(six) if Ip::parse(host).is_none() => net::ask_dns(host, !six, six).map(|all| all[0]),
+        _ => net::resolve(host),
+    };
+    let ip = match found {
         Ok(ip) => ip,
         Err(e) => return format!("{}: {}", host, e),
     };
@@ -40,7 +49,7 @@ pub fn ping(host: &str) -> String {
         tasks::sleep(50);
     }
     let _ = write!(out, "4 sent, {} received", received);
-    if received == 0 && ip != Ip([10, 0, 2, 2]) {
+    if received == 0 && ip != Ip::V4([10, 0, 2, 2]) {
         out.push_str("\n(QEMU on Windows usually cannot ping the internet; try ping 10.0.2.2)");
     }
     out
@@ -49,8 +58,17 @@ pub fn ping(host: &str) -> String {
 // nslookup = ถาม DNS ว่าชื่อนี้คือ IP อะไร
 pub fn nslookup(name: &str) -> String {
     let server = net::info().map(|i| i.dns).unwrap_or(Ip::ZERO);
-    match net::resolve(name) {
-        Ok(ip) => format!("server {}\n  {} has address {}", server, name, ip),
+    if let Err(e) = net::require_ready() {
+        return format!("{}: {}", name, e);
+    }
+    match net::ask_dns(&name.to_ascii_lowercase(), true, true) {
+        Ok(all) => {
+            let mut out = format!("server {}", server);
+            for ip in all {
+                let _ = write!(out, "\n  {} has {} {}", name, if ip.is_v6() { "IPv6 address" } else { "address" }, ip);
+            }
+            out
+        }
         Err(e) => format!("{}: {}", name, e),
     }
 }

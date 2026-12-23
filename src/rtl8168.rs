@@ -131,6 +131,9 @@ impl Rtl8168 {
         outl(io + REG_RX_DESC, rx_ring as u32);
         outl(io + REG_RX_DESC + 4, (rx_ring >> 32) as u32);
         outb(io + REG_COMMAND, 0x0C); // เปิดรับ + ส่ง
+        // ตัวกรอง multicast 64 บิต: เปิดหมด (IPv6 ใช้หลายกลุ่ม net.rs คัดเองอีกชั้น)
+        outl(io + 0x08, u32::MAX);
+        outl(io + 0x0C, u32::MAX);
         // รับ: ส่งถึงเรา/multicast/broadcast (บิต 1-3), DMA ไม่จำกัด (บิต 8-10), ไม่มี threshold (บิต 13-15)
         // ชิปบางรุ่นต้องเขียนหลังเปิดรับส่งแล้ว จึงเขียนตรงนี้
         outl(io + REG_RX_CONFIG, 0b1110 | (0b111 << 8) | (0b111 << 13));
