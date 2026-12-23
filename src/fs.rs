@@ -845,7 +845,7 @@ impl RamFs {
         // ว่างรวมพอยังไม่พอ ต้องมีก้อนที่ติดกันด้วย ไม่งั้นเนื้อไฟล์จะไปกินก้อนสำรองของเคอร์เนล (heap.rs)
         let enough = |goal: usize| {
             let (free, largest) = crate::heap::room();
-            free > goal && largest >= need.min(1 << 20)
+            free > goal && largest >= need.saturating_sub(CHUNK).clamp(need.min(CHUNK), 1 << 20) // ผู้เรียกขอเผื่อไว้หนึ่งชิ้นเสมอ
         };
         if !enough(goal) {
             self.forget(|_| enough(goal + 4 * RESERVE));
@@ -2458,9 +2458,10 @@ impl Handle {
 
 // อ่านชิ้นที่ i จากดิสก์เข้า RAM โดยไม่ถือกุญแจ FS ระหว่างรอดิสก์ อ่านไล่กันมา = เผื่อชิ้นถัดไปด้วย (read-ahead)
 fn page_in(id: Id, i: u32) -> Result<Data, FsError> {
-    for _ in 0..10 {
+    for n in 1..10 {
         match page_in_once(id, i) {
-            Err(FsError::TooBig) if !crate::tasks::should_stop() => drop(crate::vm::reclaim(8 << 20)), // RAM ใกล้เต็ม: เก็บคืนแล้วลองใหม่
+            // RAM ใกล้เต็ม: เก็บคืนแล้วลองใหม่ ขอมากขึ้นทุกครั้ง (ที่ว่างอาจเป็นเศษ ยิ่งคืนเยอะยิ่งต่อกันเป็นก้อน)
+            Err(FsError::TooBig) if !crate::tasks::should_stop() => drop(crate::vm::reclaim(n * (8 << 20))),
             done => return done,
         }
     }

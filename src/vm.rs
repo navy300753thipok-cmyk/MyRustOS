@@ -183,6 +183,91 @@ fn swap_out_shared(goal: usize) {
     }
 }
 
+// ---------- หน้าที่หลายโปรแกรมใช้ร่วมกันหลัง fork และมีสำเนาใน swap แล้ว (swap cache ของ Linux) ----------
+// โปรแกรมหนึ่งยกหน้านี้ลง swap แล้ว แต่อีกโปรแกรมยังใช้หน้าเดิมใน RAM: จำคู่ (หน้า, ช่อง) ไว้
+// - ตัวถัดไปที่ยกลง ใช้ช่องเดิม ไม่ต้องเขียนซ้ำ คนสุดท้ายยกลง = RAM คืนจริง
+// - ตัวแรกแตะอีก ได้หน้าเดิมใน RAM กลับไป ไม่ต้องอ่านดิสก์และไม่กลายเป็นสองสำเนา
+// ใช้ได้ตราบที่เนื้อไม่เปลี่ยน (ทุกคนวางไว้แบบห้ามเขียน) ใครจะเขียนต้องผ่าน is_only_ours ซึ่งเลิกจำให้ก่อน
+// รายการนี้ถือช่อง swap ไว้หนึ่งสิทธิ์ ช่องจึงไม่ถูกเอาไปใช้ใหม่ทั้งที่ยังจำอยู่
+struct Twins {
+    slots: BTreeMap<u64, u64>,  // หน้า → ช่อง
+    frames: BTreeMap<u64, u64>, // ช่อง → หน้า
+}
+
+static TWINS: SpinLock<Twins> = SpinLock::new(Twins { slots: BTreeMap::new(), frames: BTreeMap::new() });
+static TWIN_COUNT: AtomicUsize = AtomicUsize::new(0); // 0 = ไม่ต้องหยิบกุญแจ (เกือบตลอดเวลา)
+
+impl Twins {
+    fn remember(&mut self, frame: u64, slot: u64) {
+        if self.frames.contains_key(&slot) || self.slots.contains_key(&frame) {
+            return; // สองโปรแกรมอ่านช่องเดียวกันพร้อมกัน: คนหลังได้สำเนาของตัวเอง
+        }
+        crate::swap::share(slot);
+        self.slots.insert(frame, slot);
+        self.frames.insert(slot, frame);
+        TWIN_COUNT.store(self.slots.len(), Ordering::SeqCst);
+    }
+
+    fn forget(&mut self, frame: u64) {
+        if let Some(slot) = self.slots.remove(&frame) {
+            self.frames.remove(&slot);
+            crate::swap::release(slot);
+            TWIN_COUNT.store(self.slots.len(), Ordering::SeqCst);
+        }
+    }
+}
+
+fn has_twin(slot: u64) -> bool {
+    TWIN_COUNT.load(Ordering::SeqCst) > 0 && TWINS.lock().frames.contains_key(&slot)
+}
+
+// swap ใกล้เต็ม: คืนช่องที่ไม่มีโปรแกรมไหนชี้แล้ว (เนื้ออยู่ใน RAM ครบ) ยกลงครั้งหน้าค่อยเขียนใหม่
+fn trim_twins() {
+    if TWIN_COUNT.load(Ordering::SeqCst) == 0 || crate::swap::free() > 2048 {
+        return;
+    }
+    let mut twins = TWINS.lock();
+    let idle: Vec<u64> = twins.slots.iter().filter(|(_, &slot)| crate::swap::is_ours(slot)).map(|(&frame, _)| frame).take(8192).collect();
+    idle.into_iter().for_each(|frame| twins.forget(frame));
+}
+
+// มีเราใช้หน้านี้คนเดียว จึงเขียนในที่เดิมได้
+fn is_only_ours(frame: u64) -> bool {
+    if TWIN_COUNT.load(Ordering::SeqCst) == 0 {
+        return crate::heap::frame_users(frame) == 1;
+    }
+    let mut twins = TWINS.lock(); // ถือไว้ระหว่างนับ: ไม่มีใครได้หน้านี้จาก twin_of แทรกเข้ามา
+    let ours = crate::heap::frame_users(frame) == 1;
+    if ours {
+        twins.forget(frame);
+    }
+    ours
+}
+
+// เลิกใช้หน้านี้ (คนสุดท้าย = เลิกจำคู่ด้วย)
+fn drop_page(frame: u64) {
+    // ทางลัดเฉพาะเมื่อเราเป็นคนเดียว: ถ้ามีคนอื่นถืออยู่ เขาอาจกำลังจดคู่ของหน้านี้พอดี ต้องเข้าคิวกุญแจ
+    if crate::heap::frame_users(frame) == 1 && TWIN_COUNT.load(Ordering::SeqCst) == 0 {
+        return crate::heap::drop_frame(frame);
+    }
+    let mut twins = TWINS.lock();
+    if crate::heap::frame_users(frame) == 1 {
+        twins.forget(frame);
+    }
+    crate::heap::drop_frame(frame);
+}
+
+// เนื้อของช่องนี้ยังอยู่ใน RAM ที่หน้าไหน (นับเราเป็นผู้ใช้ให้แล้ว)
+fn twin_of(slot: u64) -> Option<u64> {
+    if TWIN_COUNT.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
+    let twins = TWINS.lock();
+    let frame = twins.frames.get(&slot).copied()?;
+    crate::heap::share_frame(frame);
+    Some(frame)
+}
+
 impl Region {
     pub fn memory(end: u64, allowed: u8) -> Region {
         Region { end, allowed, kind: Kind::Memory, shared: false, stack: false }
@@ -295,9 +380,15 @@ impl Space {
                     // อ่านไฟล์โดยไม่ถือกุญแจ แล้ววนกลับไปวาง (ระหว่างนั้น thread อื่นอาจเปลี่ยนทุกอย่างไปแล้ว)
                     match handle.pin(index, write) {
                         Ok((pin, length)) => offer = Some(Offer { handle, index, pin, length: length as u64, write }),
-                        Err(FsError::TooBig) if hungry < 10 => {
+                        Err(FsError::TooBig) => {
+                            if tasks::should_stop() {
+                                return Err(Fault::Stopped);
+                            }
                             hungry += 1;
-                            reclaim(8 << 20);
+                            reclaim(hungry.min(8) * (8 << 20));
+                            if hungry % 8 == 0 && !end_biggest() {
+                                return Err(Fault::Memory);
+                            }
                         }
                         // ที่บนดิสก์ไม่พอ: ที่ของไฟล์ที่เพิ่งลบ/เขียนทับจะคืนมาหลังบันทึก ลองอีกครั้ง ยังไม่พอจริง = SIGBUS
                         Err(FsError::DiskFull) if hungry < 2 => {
@@ -455,7 +546,7 @@ impl AddressSpace {
         }
         self.resident -= 1;
         if value & CACHED == 0 {
-            crate::heap::drop_frame(frame);
+            drop_page(frame);
             return;
         }
         if let Some((at, pin)) = self.pin_at(frame) {
@@ -637,13 +728,19 @@ impl AddressSpace {
             return self.first_touch(page, start, &region, slot, bits, may_write, write, offer);
         }
         if value & PRESENT == 0 && value & SWAPPED != 0 {
-            // เคยถูกย้ายลงดิสก์: อ่านกลับมา
+            // เคยถูกย้ายลงดิสก์: อ่านกลับมา (หรือยังอยู่ใน RAM เพราะแม่/ลูกใช้อยู่: ใช้ร่วมต่อ ห้ามเขียน)
+            if let Some(frame) = twin_of((value & ADDRESS) >> 12) {
+                unsafe { slot.write_volatile(frame | bits | ACCESSED) };
+                self.swapped -= 1;
+                self.resident += 1;
+                crate::swap::release((value & ADDRESS) >> 12);
+                return if write { self.touch(page, write, exec, force, offer) } else { Ok(Step::Done) };
+            }
             let Some(frame) = crate::heap::take_frame(RESERVE) else { return Ok(Step::Hungry) };
             let number = (value & ADDRESS) >> 12;
             let end = region.end;
             let next = |i: u64| self.entry(page + i * PAGE).filter(|_| page + i * PAGE < end);
-            // ช่องที่ใช้ร่วมกับลูก/แม่ (หลัง fork): อ่านแล้วกลายเป็นสำเนาของเรา จึงเอาเฉพาะหน้าที่ต้องใช้จริง ไม่เผื่อ
-            let frames = with_more(frame, |i| crate::swap::is_ours(number + i) && next(i).is_some_and(|e| unsafe { e.read_volatile() } & (PRESENT | SWAPPED | ADDRESS) == (number + i) << 12 | SWAPPED));
+            let frames = with_more(frame, |i| !has_twin(number + i) && next(i).is_some_and(|e| unsafe { e.read_volatile() } & (PRESENT | SWAPPED | ADDRESS) == (number + i) << 12 | SWAPPED));
             let n = crate::swap::read(number, &frames);
             frames[n..].iter().for_each(|&f| crate::heap::drop_frame(f));
             if n == 0 {
@@ -652,13 +749,21 @@ impl AddressSpace {
             for (i, &f) in frames[..n].iter().enumerate() {
                 let i = i as u64;
                 // หน้าที่เอามาเผื่อไม่ติด ACCESSED: ถ้าไม่มีใครแตะ รอบหน้าถูกเอาออกก่อน
+                // ช่องที่แม่/ลูกยังชี้อยู่ด้วย: จดคู่ไว้ให้เขาใช้หน้านี้ร่วม และยังห้ามเขียน
+                let shared = !crate::swap::is_ours(number + i);
                 if let Some(slot) = next(i) {
-                    unsafe { slot.write_volatile(f | bits | may_write | if i == 0 { ACCESSED } else { 0 }) };
+                    unsafe { slot.write_volatile(f | bits | if shared { 0 } else { may_write } | if i == 0 { ACCESSED } else { 0 }) };
+                }
+                if shared {
+                    TWINS.lock().remember(f, number + i);
                 }
                 crate::swap::release(number + i);
             }
             self.swapped -= n;
             self.resident += n;
+            if write {
+                return self.touch(page, write, exec, force, offer); // ถ้ายังห้ามเขียน: ก๊อปหรือเปิดให้เขียน
+            }
             return Ok(Step::Done);
         }
         if value & PARKED != 0 {
@@ -689,7 +794,7 @@ impl AddressSpace {
                 return Ok(Step::Done);
             }
         }
-        if region.shared || !cached && frame != zero_page() && frame != sink_page() && crate::heap::frame_users(frame) == 1 {
+        if region.shared || !cached && frame != zero_page() && frame != sink_page() && is_only_ours(frame) {
             // เป็นของเราคนเดียวแล้ว (หรือตั้งใจใช้ร่วม): เปิดให้เขียนได้เลย
             unsafe { slot.write_volatile(value | WRITABLE) };
             return Ok(Step::Done);
@@ -824,7 +929,7 @@ impl AddressSpace {
         let from = self.hand.max(USER_BASE); // ต่ำกว่านี้เป็นตารางของเคอร์เนล ห้ามแตะ
         let (mut files, mut memory) = (Vec::new(), Vec::new());
         let mut left = look;
-        let swap = crate::swap::free();
+        let swap = crate::swap::usage().1 > 0;
         self.hand = self.visit(from, USER_END, |at, slot| {
             left -= 1;
             let value = unsafe { slot.read_volatile() };
@@ -834,8 +939,8 @@ impl AddressSpace {
                     atomic(slot).fetch_and(!ACCESSED, Ordering::SeqCst); // ให้โอกาสอีกรอบ
                 } else if value & CACHED != 0 || self.region_at(at).is_some_and(|(_, r)| r.shared) {
                     files.push(slot); // หน้าร่วม: ถอดออกจากโปรแกรมนี้ก่อน ตัวเนื้อ swap_out_shared จัดการต่อ
-                } else if memory.len() < swap.min(64) && crate::heap::frame_users(frame) == 1 {
-                    memory.push(slot);
+                } else if swap && memory.len() < 64 {
+                    memory.push((slot, frame));
                 }
             }
             left > 0 && files.len() + memory.len() < most
@@ -847,24 +952,43 @@ impl AddressSpace {
         // หน้าของไฟล์: แค่ถอดออก เนื้ออยู่ใน page cache (fs.rs ทิ้งต่อได้) หรือบนดิสก์
         let values: Vec<u64> = files.into_iter().map(|slot| swap_entry(slot, 0)).collect();
         // หน่วยความจำ: ชี้ไปช่องใน swap ก่อน ให้ทุกคอร์ลืม แล้วค่อยเขียนลงดิสก์ (ตอนนี้ไม่มีใครแก้เนื้อได้แล้ว)
+        let mut moved = Vec::new(); // (ช่องในตาราง, ช่อง swap, ค่าเดิม)
+        let mut again = Vec::new(); // มีสำเนาใน swap อยู่แล้ว ไม่ต้องเขียน
+        if TWIN_COUNT.load(Ordering::SeqCst) > 0 {
+            let twins = TWINS.lock();
+            memory.retain(|&(slot, frame)| {
+                let Some(&place) = twins.slots.get(&frame) else { return true };
+                crate::swap::share(place);
+                again.push(swap_entry(slot, place << 12 | SWAPPED));
+                false
+            });
+        }
+        memory.truncate(crate::swap::free());
         let places = if memory.is_empty() { None } else { crate::swap::take(memory.len()) };
-        let mut moved = Vec::new();
         if let Some(places) = places {
-            for (slot, place) in memory.into_iter().zip(places) {
+            for ((slot, _), place) in memory.into_iter().zip(places) {
                 moved.push((slot, place, swap_entry(slot, place << 12 | SWAPPED)));
             }
         }
-        if values.is_empty() && moved.is_empty() {
+        if values.is_empty() && moved.is_empty() && again.is_empty() {
             return 0;
         }
         tasks::flush_everywhere(self.cr3());
         values.into_iter().for_each(|v| self.release(v));
+        done += again.len();
+        self.resident -= again.len();
+        self.swapped += again.len();
+        again.into_iter().for_each(|old| drop_page(old & ADDRESS));
         if !moved.is_empty() {
             let pages: Vec<(u64, u64)> = moved.iter().map(|(_, place, old)| (*place, old & ADDRESS)).collect();
             if crate::swap::write(&pages) {
                 done += moved.len();
-                for (_, _, old) in moved {
-                    crate::heap::drop_frame(old & ADDRESS);
+                for (_, place, old) in moved {
+                    let frame = old & ADDRESS;
+                    if crate::heap::frame_users(frame) > 1 {
+                        TWINS.lock().remember(frame, place);
+                    }
+                    drop_page(frame); // หลังจำเสมอ: ถ้าคนอื่นเลิกใช้ไปพอดี เราเป็นคนสุดท้ายที่เลิกจำให้
                     self.resident -= 1;
                     self.swapped += 1;
                 }
@@ -1105,6 +1229,7 @@ pub fn reclaim(want: usize) -> bool {
         return true;
     }
     // 2) หน้าในโปรแกรม ไล่จากโปรแกรมใหญ่ก่อน รอบแรก ๆ ส่วนใหญ่เป็นการล้างบิต ACCESSED
+    trim_twins();
     let mut list = spaces();
     list.sort_by_cached_key(|s| core::cmp::Reverse(s.pages.load(Ordering::Relaxed))); // จำค่าไว้: ตัวเลขเปลี่ยนระหว่างเรียงได้
     for _ in 0..4 {
@@ -1158,7 +1283,7 @@ pub fn keeper() -> ! {
 
 // เอาทุกหน้าใน swap กลับเข้า RAM (ก่อนเลิกใช้ swap)
 pub fn bring_back() -> bool {
-    spaces().iter().all(|space| {
+    let done = spaces().iter().all(|space| {
         let list = space.with(|m| {
             let mut list = Vec::new();
             m.visit(USER_BASE, USER_END, |at, slot| {
@@ -1171,7 +1296,12 @@ pub fn bring_back() -> bool {
             list
         });
         list.into_iter().all(|at| crate::heap::free_bytes() > 4 * RESERVE && space.resolve(at, false, false, true).is_ok())
-    })
+    });
+    let mut twins = TWINS.lock();
+    while let Some(&frame) = twins.slots.keys().next() {
+        twins.forget(frame);
+    }
+    done
 }
 
 pub static NOTICE: SpinLock<Option<String>> = SpinLock::new(None); // ข้อความให้ desktop แสดง
