@@ -18,7 +18,7 @@ use crate::pic::ticks;
 use crate::yuv::paint;
 use crate::spin::SpinLock;
 use crate::tasks;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -128,6 +128,9 @@ pub struct Media {
     seek: AtomicU32, // เลขครั้งที่เลื่อน: งานถอดเห็นเลขเปลี่ยน = เริ่มใหม่จาก target
     target: AtomicI64,
     queue: SpinLock<Vec<Ready>>,
+    work: SpinLock<VecDeque<h264::Job>>, // ภาพที่รอคนถอด ตามลำดับ
+    work_count: AtomicU32,
+    hands: SpinLock<Vec<u32>>, // งานช่วยถอด (ว่าง = คอร์เดียว ถอดเอง)
     video_done: AtomicU32, // = เลขครั้งที่เลื่อน เมื่อถอดครบ
     sound_done: AtomicU32,
     video_seek: AtomicU32, // งานไหนรับรู้การเลื่อนแล้ว
@@ -163,6 +166,9 @@ impl Media {
             seek: AtomicU32::new(1),
             target: AtomicI64::new(0),
             queue: SpinLock::new(Vec::new()),
+            work: SpinLock::new(VecDeque::new()),
+            work_count: AtomicU32::new(0),
+            hands: SpinLock::new(Vec::new()),
             video_done: AtomicU32::new(0),
             sound_done: AtomicU32::new(0),
             video_seek: AtomicU32::new(0),
@@ -220,26 +226,27 @@ impl Media {
         Ok(m)
     }
 
-    fn task(self: &Arc<Media>, name: &str, job: impl FnOnce(&Media) + Send + 'static) -> Result<(), String> {
+    fn task(self: &Arc<Media>, name: &str, job: impl FnOnce(&Arc<Media>) + Send + 'static) -> Result<u32, String> {
         let m = self.clone();
         let id = tasks::spawn(name, true, move || {
             tasks::set_nice(0, -5); // ภาพและเสียงมีกำหนดเวลา
             job(&m);
             String::new()
         });
-        id.map(tasks::release).ok_or_else(|| String::from("Too many tasks running"))
+        id.inspect(|&id| tasks::release(id)).ok_or_else(|| String::from("Too many tasks running"))
     }
 
     fn start(self: &Arc<Media>) -> Result<(), String> {
-        let started = self.task("video decode", Media::decode_pictures).and_then(|_| self.task("video sound", Media::decode_sound)).and_then(|_| self.task("video clock", Media::run_clock));
+        let started = self.task("video decode", |m| m.decode_pictures()).and_then(|_| self.task("video sound", |m| m.decode_sound())).and_then(|_| self.task("video clock", |m| m.run_clock()));
         if started.is_err() {
             self.close();
         }
-        started
+        started.map(|_| ())
     }
 
     pub fn close(&self) {
         self.closed.store(true, Release);
+        tasks::unpark(&self.hands.lock());
         audio::close(self.stream.load(Acquire));
     }
 
@@ -606,12 +613,73 @@ impl Media {
 
     // ---------- งานถอดภาพ ----------
 
-    fn decode_pictures(&self) {
+    // ถอดหลายภาพพร้อมกัน: งานช่วยหยิบภาพจาก work ตามลำดับ ภาพที่ยืมจากภาพก่อนรอกันเองทีละแถว (h264.rs)
+    fn help(&self) {
+        let mut scratch = h264::Scratch::default();
+        loop {
+            tasks::park(|| self.work_count.load(Acquire) > 0 || self.closed.load(Acquire));
+            if self.stopped() {
+                break;
+            }
+            let job = {
+                let mut work = self.work.lock();
+                let job = work.pop_front();
+                self.work_count.store(work.len() as u32, Release);
+                job
+            };
+            if let Some(job) = job {
+                job.run(&mut scratch, &|turn| self.pause(turn));
+            }
+        }
+        self.drop_work();
+    }
+
+    // รอแถวของภาพก่อนหน้า ปกติสั้นมาก: หมุนรอก่อน นาน ๆ ค่อยยก CPU ให้คนอื่น
+    fn pause(&self, turn: u32) -> bool {
+        for _ in 0..200 {
+            core::hint::spin_loop();
+        }
+        if turn % 8 == 7 {
+            if self.stopped() {
+                return false;
+            }
+            tasks::yield_now();
+        }
+        true
+    }
+
+    // ทิ้งภาพที่ยังไม่เริ่มถอด (ทิ้งนอกกุญแจ: การคืนภาพใช้เวลา)
+    fn drop_work(&self) {
+        let old = {
+            self.work_count.store(0, Release);
+            core::mem::take(&mut *self.work.lock())
+        };
+        drop(old);
+    }
+
+    fn call_helpers(self: &Arc<Media>) {
+        let mut hands = Vec::new();
+        if tasks::cores() > 1 {
+            for _ in 0..tasks::cores().min(4) {
+                hands.extend(self.task("video help", |m| m.help()).ok());
+            }
+        }
+        *self.hands.lock() = hands;
+    }
+
+    fn decode_pictures(self: &Arc<Media>) {
+        let mut pending: VecDeque<Ready> = VecDeque::new(); // ส่งให้ถอดแล้ว รอเสร็จ
+        let mut jobs = Vec::new();
+        let mut scratch = h264::Scratch::default();
         let (mut seek, mut last, mut decoder) = (0, i64::MIN, None::<(u16, h264::Decoder)>);
         let mut from = 0; // ภาพก่อนเวลานี้ถอดแต่ไม่แสดง
         let mut bytes = Vec::new();
         let mut spare = 0; // เลื่อนแล้วยังหา keyframe ไม่เจอ
         while !self.stopped() {
+            // เสร็จแล้วส่งให้คนแสดง ตามลำดับ
+            while pending.front().is_some_and(|r| r.pic.done()) {
+                self.queue.lock().extend(pending.pop_front());
+            }
             let wanted = self.seek.load(Acquire);
             if wanted != seek {
                 let target = self.target.load(Acquire);
@@ -625,6 +693,8 @@ impl Media {
                 let nothing = self.full.load(Acquire) && self.about.lock().is_some() && !self.has_lane(0);
                 match key {
                     Some(dts) => {
+                        self.drop_work();
+                        pending.clear();
                         self.queue.lock().clear();
                         if let Some((_, d)) = &mut decoder {
                             d.reset();
@@ -642,7 +712,8 @@ impl Media {
                 }
                 continue;
             }
-            if self.queue.lock().len() >= AHEAD {
+            let hands = self.hands.lock().len();
+            if self.queue.lock().len() >= AHEAD || pending.len() > hands + 1 {
                 tasks::sleep(1);
                 continue;
             }
@@ -665,7 +736,9 @@ impl Media {
                 (next, next.and_then(|i| lanes[0].configs.get(i.config as usize).cloned()).filter(|_| decoder.as_ref().map(|d| d.0) != next.map(|n| n.config)))
             };
             let Some(item) = next else {
-                if self.full.load(Acquire) {
+                if !pending.is_empty() {
+                    // ยังถอดไม่เสร็จ
+                } else if self.full.load(Acquire) {
                     self.video_done.store(seek, Release);
                 } else {
                     self.video_done.store(0, Release);
@@ -675,6 +748,9 @@ impl Media {
             };
             if let Some(Codec::H264 { config, .. }) = codec {
                 decoder = h264::Decoder::new(&config).map(|d| (item.config, d));
+                if hands == 0 {
+                    self.call_helpers();
+                }
             }
             if !self.read(item.at, item.size as usize, &mut bytes) {
                 if self.full.load(Acquire) {
@@ -688,10 +764,22 @@ impl Media {
             let Some((_, d)) = &mut decoder else { continue };
             // ตามไม่ทัน: ภาพที่ไม่มีใครอ้างถึงไม่ต้องถอด
             d.skip_unused = item.pts + item.len < now && item.pts > from;
-            match d.decode(&bytes) {
+            let pic = d.decode(&bytes, &mut jobs);
+            if self.hands.lock().is_empty() {
+                for job in jobs.drain(..) {
+                    job.run(&mut scratch, &|turn| self.pause(turn));
+                }
+            } else {
+                let mut work = self.work.lock();
+                work.extend(jobs.drain(..));
+                self.work_count.store(work.len() as u32, Release);
+                drop(work);
+                tasks::unpark(&self.hands.lock());
+            }
+            match pic {
                 Some(pic) if item.pts + item.len > from => {
                     if self.seek.load(Acquire) == seek {
-                        self.queue.lock().push(Ready { pts: item.pts, len: item.len, pic });
+                        pending.push_back(Ready { pts: item.pts, len: item.len, pic });
                     }
                 }
                 Some(_) => {}

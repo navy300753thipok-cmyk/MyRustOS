@@ -45,7 +45,33 @@ fn sound(data: &[u8], m: &mp4::Movie) -> Option<(aac::Config, Vec<i16>, usize)> 
     Some((c, out, bad))
 }
 
+// THREADS=n: ถอดหลายภาพพร้อมกันแบบในเคอร์เนล (ไม่ใส่ = ทำทันทีในงานเดียว)
+struct Team { send: Option<std::sync::mpsc::SyncSender<h264::Job>>, hands: Vec<std::thread::JoinHandle<()>>, scratch: h264::Scratch }
+impl Team {
+    fn new() -> Team {
+        let n: usize = std::env::var("THREADS").map_or(0, |v| v.parse().unwrap());
+        let (send, take) = std::sync::mpsc::sync_channel::<h264::Job>(1);
+        let take = std::sync::Arc::new(std::sync::Mutex::new(take));
+        let hands = (0..n).map(|_| { let take = take.clone(); std::thread::spawn(move || {
+            let mut scratch = h264::Scratch::default();
+            loop {
+                let Ok(job) = take.lock().unwrap().recv() else { break };
+                job.run(&mut scratch, &|n| { if n < 100 { std::hint::spin_loop() } else { std::thread::yield_now() } assert!(n < 1 << 28, "waits forever"); true });
+            }
+        }) }).collect();
+        Team { send: (n > 0).then_some(send), hands, scratch: Default::default() }
+    }
+    fn decode(&mut self, d: &mut h264::Decoder, b: &[u8]) -> Option<std::sync::Arc<h264::Picture>> {
+        let mut jobs = vec![];
+        let pic = d.decode(b, &mut jobs);
+        for j in jobs { match &self.send { Some(s) => s.send(j).unwrap(), None => j.run(&mut self.scratch, &|_| panic!("nobody to wait for")) } }
+        pic
+    }
+    fn end(&mut self) { self.send = None; for h in self.hands.drain(..) { h.join().unwrap(); } }
+}
+
 fn main() {
+    let mut team = Team::new();
     let a: Vec<String> = std::env::args().collect();
     let data = std::fs::read(&a[2]).unwrap();
     // SLOW=1 = ตัวธรรมดา ไม่ใช้ AVX2
@@ -95,11 +121,12 @@ fn main() {
             let mut pics = vec![];
             let mut took = 0.0;
             let quick = a.len() < 4;
-            for s in &t.samples {
+            for some in t.samples.chunks(60) {
                 let start = std::time::Instant::now();
-                let p = d.decode(&data[s.at as usize..][..s.size as usize]);
+                let got: Vec<_> = some.iter().filter_map(|s| team.decode(&mut d, &data[s.at as usize..][..s.size as usize]).map(|p| (s, p))).collect();
+                while got.iter().any(|(_, p)| !p.done()) { std::thread::yield_now(); }
                 took += start.elapsed().as_secs_f64();
-                if let Some(p) = p {
+                for (s, p) in got {
                     if quick { continue; }
                     let mut out = Vec::with_capacity(w * h * 3 / 2);
                     let (cx, cy) = (p.crop[0], p.crop[2]);
@@ -118,7 +145,7 @@ fn main() {
                     first.get_or_insert_with(|| { let k = p.1.iter().zip(r).position(|(a, b)| a != b).unwrap(); (i, k % w, k / w, p.1[k], r[k], p.1.iter().zip(r).filter(|(a, b)| a != b).count()) });
                 }
             }
-            println!("{}: {}x{}, {} pictures ({} in the other file), {} differ, {} broken, {:.0} pictures/s {:?}", a[2].rsplit('/').next().unwrap(), w, h, pics.len(), r.len() / size, wrong, d.broken, t.samples.len() as f64 / took, first);
+            println!("{}: {}x{}, {} pictures ({} in the other file), {} differ, {} broken, {:.0} pictures/s {:?}", a[2].rsplit('/').next().unwrap(), w, h, pics.len(), r.len() / size, wrong, d.broken(), t.samples.len() as f64 / took, first);
             if std::env::var("DUMP").is_ok() { if let Some((i, ..)) = first { std::fs::write("bad.yuv", &pics[i].1).unwrap(); } }
         }
         // แปลงสี: AVX2 กับตัวธรรมดาต้องตรงกัน และจับเวลา
@@ -128,7 +155,8 @@ fn main() {
             let mp4::Codec::H264 { config, .. } = &t.codec else { panic!() };
             let mut d = h264::Decoder::new(config).unwrap();
             let on = |v: bool| h264_simd::ON.store(v, std::sync::atomic::Ordering::Relaxed);
-            let pics: Vec<_> = t.samples.iter().take(40).filter_map(|s| d.decode(&data[s.at as usize..][..s.size as usize])).collect();
+            let pics: Vec<_> = t.samples.iter().take(40).filter_map(|s| team.decode(&mut d, &data[s.at as usize..][..s.size as usize])).collect();
+            while pics.iter().any(|p| !p.done()) { std::thread::yield_now(); }
             for (w, h) in [d.size().unwrap(), (640, 360), (1901, 1069), (333, 77), (17, 9)] {
                 let (mut a, mut b, mut wrong, mut time) = (vec![], vec![], 0, [0.0; 2]);
                 for p in &pics {
@@ -156,17 +184,22 @@ fn main() {
                 if r() % 3 == 0 { let i = r() % c.len(); c[i] ^= 1 << (r() % 8); }
                 let Some(mut d) = h264::Decoder::new(&c) else { continue };
                 let from = r() % t.samples.len();
+                let mut got = vec![];
                 for s in t.samples.iter().skip(from).take(12) {
                     let mut b = data[s.at as usize..][..s.size as usize].to_vec();
                     for _ in 0..r() % 6 { let i = if r() % 2 == 0 { 4 + r() % 40 } else { r() } % b.len(); b[i] = r() as u8; }
                     if r() % 9 == 0 { b.truncate(r() % b.len()); }
-                    if let Some(p) = d.decode(&b) {
+                    got.extend(team.decode(&mut d, &b));
+                }
+                while got.iter().any(|p| !p.done()) { std::thread::yield_now(); }
+                {
+                    for p in &got {
                         pics += 1;
-                        // ผลรวมของทุกจุด: SLOW=1 ต้องได้เลขเดียวกัน
+                        // ผลรวมของทุกจุด: SLOW=1 และ THREADS=n ต้องได้เลขเดียวกัน
                         for c in p.y.chunks_exact(8).chain(p.u.chunks_exact(8)).chain(p.v.chunks_exact(8)) { sum = (sum ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(1099511628211); }
                     }
                 }
-                broken += d.broken;
+                broken += d.broken();
             }
             println!("fuzz: {} pictures, {} broken parts, no panic, sum {:016x}", pics, broken, sum);
         }
@@ -188,4 +221,5 @@ fn main() {
         }
         _ => {}
     }
+    team.end();
 }

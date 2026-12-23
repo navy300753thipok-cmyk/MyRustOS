@@ -6,6 +6,9 @@
 // - ตัวเลขทั้งหมดบีบด้วย CAVLC (ตาราง) หรือ CABAC (เลขฐานเศษส่วนที่ปรับความน่าจะเป็นตามของที่เพิ่งเห็น)
 // - วาดครบทั้งภาพแล้วลบรอยต่อระหว่างบล็อก (deblocking) ภาพนั้นถึงจะใช้เป็นต้นแบบของภาพถัดไปได้
 // - ผลลัพธ์ต้องตรงกับมาตรฐานทุกบิต ไม่งั้นความผิดสะสมไปเรื่อย ๆ จนถึง keyframe ถัดไป
+// - หลายคอร์: Decoder อ่านแค่หัวของภาพ (เร็วมาก) แล้วคืน Job ให้คนเรียกเอาไปทำที่ไหนก็ได้ หลายภาพทำพร้อมกันได้
+//   ภาพที่ยืมจากภาพก่อนหน้ารอแค่ "แถวที่จะใช้" ไม่ต้องรอทั้งภาพ (Picture.rows บอกว่าเสร็จถึงแถวไหน)
+//   ต้องเริ่ม Job ตามลำดับที่ได้มา: ภาพที่เก่าสุดไม่รอใคร จึงเดินหน้าเสมอ ไม่มีทางรอกันเป็นวง
 // - ไฟล์มาจากที่ไหนก็ได้: ค่าผิดกติกา = ทิ้งส่วนนั้นของภาพ ที่ว่างใช้ภาพก่อนแทน
 //
 // ทำได้: Constrained Baseline, Main, High แบบ 8 บิต 4:2:0 ภาพเต็มเฟรม | ไม่ทำ: interlaced, 10 บิต, 4:4:4, FMO/ASO
@@ -14,7 +17,7 @@ use crate::h264_simd as simd;
 use crate::h264_tables::*;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -428,6 +431,7 @@ pub struct Picture {
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
+    rows: AtomicUsize, // แถวของ y ที่เสร็จแล้ว ไม่มีใครแก้อีก (DONE = ทั้งภาพ)
     id: i32,
     poc: i32,
     mv: [Vec<Mv>; 2],  // ต่อบล็อก 4x4
@@ -435,10 +439,30 @@ pub struct Picture {
     refp: [Vec<i32>; 2], // ต่อบล็อก 8x8: id ของภาพ
 }
 
+const DONE: usize = usize::MAX;
+
 impl Picture {
+    // ถอดเสร็จทั้งภาพแล้ว เอาไปแสดงได้
+    pub fn done(&self) -> bool {
+        self.rows.load(Ordering::Acquire) == DONE
+    }
+
+    // รอจนแถวที่ต่ำกว่า need เสร็จ false = คนเรียกให้เลิกรอ
+    #[inline]
+    fn wait(&self, need: usize, pause: Pause) -> bool {
+        let mut turn = 0;
+        while self.rows.load(Ordering::Acquire) < need {
+            if !pause(turn) {
+                return false;
+            }
+            turn += 1;
+        }
+        true
+    }
+
     fn new(w: usize, h: usize) -> Picture {
         Picture {
-            w: w * 16, h: h * 16, crop: [0; 4], y: vec![0; w * h * 256], u: vec![128; w * h * 64], v: vec![128; w * h * 64], id: 0, poc: 0,
+            w: w * 16, h: h * 16, crop: [0; 4], y: vec![0; w * h * 256], u: vec![128; w * h * 64], v: vec![128; w * h * 64], rows: AtomicUsize::new(DONE), id: 0, poc: 0,
             mv: [vec![[0; 2]; w * h * 16], vec![[0; 2]; w * h * 16]], refi: [vec![-1; w * h * 4], vec![-1; w * h * 4]], refp: [vec![-1; w * h * 4], vec![-1; w * h * 4]],
         }
     }
@@ -520,10 +544,38 @@ struct Head {
     pps: usize,
 }
 
+// ระหว่างรอแถวของภาพอื่น: ทำอะไรดี (รอมากี่รอบแล้ว) คืน false = ไม่ต้องรอแล้ว เลิกถอด
+pub type Pause<'a> = &'a dyn Fn(u32) -> bool;
+
+// หนึ่ง slice ที่อ่านหัวแล้ว เหลือถอดเนื้อ
+struct Part {
+    data: Vec<u8>,
+    at: usize, // บิตแรกของเนื้อ
+    first: usize,
+    init: usize,
+    qp: i32,
+    count: [u32; 2],
+    implicit: Vec<i32>,
+    scale: Vec<Option<i32>>,
+    slice: Slice,
+    sps: Arc<Sps>,
+    pps: Arc<Pps>,
+}
+
+// เนื้อของหนึ่งภาพที่รอถอด
+pub struct Job {
+    pic: Arc<Picture>,
+    parts: Vec<Part>,
+    from: Option<Arc<Picture>>, // ใช้อุดส่วนที่หาย
+    tables: Arc<Tables>,
+    broken: Arc<AtomicU32>,
+    w: usize,
+    h: usize,
+}
+
 struct Current {
     pic: Picture,
-    mbs: Vec<Mb>,
-    slices: Vec<Slice>,
+    slices: Vec<Part>,
     head: Head,
     w: usize,
     h: usize,
@@ -533,13 +585,13 @@ struct Current {
 }
 
 pub struct Decoder {
-    tables: Box<Tables>,
+    tables: Arc<Tables>,
     sps: Vec<Option<Arc<Sps>>>,
     pps: Vec<Option<Arc<Pps>>>,
     length_size: usize,
     kept: Vec<Kept>,
     pool: Vec<Arc<Picture>>,
-    mbs: Vec<Mb>,
+    jobs: Vec<Job>,
     now: Option<Current>,
     next_id: i32,
     // ความจำของ POC
@@ -549,7 +601,7 @@ pub struct Decoder {
     before_ref_num: i32,
     reset5: bool,
     pub skip_unused: bool, // เครื่องตามไม่ทัน: ทิ้งภาพที่ไม่มีใครอ้างถึง
-    pub broken: u32,       // ส่วนของภาพที่ถอดไม่ได้
+    broken: Arc<AtomicU32>, // ส่วนของภาพที่ถอดไม่ได้
 }
 
 fn unescape(nal: &[u8]) -> Vec<u8> {
@@ -570,7 +622,7 @@ impl Decoder {
     // config = เนื้อในกล่อง avcC
     pub fn new(config: &[u8]) -> Option<Decoder> {
         let mut d = Decoder {
-            tables: Box::new(Tables {
+            tables: Arc::new(Tables {
                 token: core::array::from_fn(|i| Vlc::new(TOKENS[i])),
                 zeros: core::array::from_fn(|i| Vlc::new(ZEROS[i])),
                 zeros_dc: core::array::from_fn(|i| Vlc::new(ZEROS_DC[i])),
@@ -581,7 +633,7 @@ impl Decoder {
             length_size: (*config.get(4)? & 3) as usize + 1,
             kept: Vec::new(),
             pool: Vec::new(),
-            mbs: Vec::new(),
+            jobs: Vec::new(),
             now: None,
             next_id: 1,
             before_poc: (0, 0),
@@ -590,7 +642,7 @@ impl Decoder {
             before_ref_num: 0,
             reset5: false,
             skip_unused: false,
-            broken: 0,
+            broken: Arc::new(AtomicU32::new(0)),
         };
         let mut at = 5;
         for mask in [31, 255] {
@@ -616,8 +668,13 @@ impl Decoder {
         self.kept.clear();
     }
 
-    // หนึ่ง sample ของ MP4 = หนึ่งภาพ
-    pub fn decode(&mut self, sample: &[u8]) -> Option<Arc<Picture>> {
+    #[allow(dead_code)] // tools/mediatest
+    pub fn broken(&self) -> u32 {
+        self.broken.load(Ordering::Relaxed)
+    }
+
+    // หนึ่ง sample ของ MP4 = หนึ่งภาพ ภาพที่ได้ยังไม่มีเนื้อจนกว่างานใน jobs จะเสร็จ (Picture::done)
+    pub fn decode(&mut self, sample: &[u8], jobs: &mut Vec<Job>) -> Option<Arc<Picture>> {
         let mut at = 0;
         while let Some(head) = sample.get(at..at + self.length_size) {
             let n = head.iter().fold(0usize, |v, &b| v << 8 | b as usize);
@@ -626,7 +683,9 @@ impl Decoder {
             self.nal(&sample[at..end]);
             at = end;
         }
-        self.finish()
+        let pic = self.finish();
+        jobs.append(&mut self.jobs);
+        pic
     }
 
     fn nal(&mut self, nal: &[u8]) {
@@ -637,8 +696,8 @@ impl Decoder {
                 if ref_idc == 0 && self.skip_unused {
                     return;
                 }
-                if self.slice(&unescape(&nal[1..]), ref_idc, kind == 5).is_none() {
-                    self.broken += 1;
+                if self.slice(unescape(&nal[1..]), ref_idc, kind == 5).is_none() {
+                    self.broken.fetch_add(1, Ordering::Relaxed);
                 }
             }
             7 => {
@@ -669,11 +728,12 @@ impl Decoder {
         }
         let mut p = p.unwrap_or_else(|| Picture::new(w, h));
         p.id = self.next_id;
+        p.rows = AtomicUsize::new(0);
         p
     }
 
-    fn slice(&mut self, data: &[u8], ref_idc: u32, idr: bool) -> Option<()> {
-        let mut b = Bits { data, at: 0 };
+    fn slice(&mut self, data: Vec<u8>, ref_idc: u32, idr: bool) -> Option<()> {
+        let mut b = Bits { data: &data, at: 0 };
         let first = b.ue() as usize;
         let kind = b.ue() % 5;
         let pps_id = b.ue() as usize;
@@ -827,31 +887,11 @@ impl Decoder {
                 scale.push(if r0.long { None } else { distance_scale(poc, &r0.pic, &refs[1][0].pic) });
             }
         }
-        now.slices.push(Slice { number, b: is_b, intra: kind == 2, refs, weights, spatial, filter, alpha, beta });
-        let mut w = Worker {
-            t: &self.tables,
-            sps: &sps,
-            pps: &pps,
-            mw: now.w,
-            pic: &mut now.pic,
-            mbs: &mut now.mbs,
-            s: &now.slices[number as usize - 1],
-            bits: b,
-            cabac: Cabac { data, next: 0, range: 510, value: 0, spare: 0, state: [(0, 0); 460] },
-            x: 0,
-            y: 0,
-            at: 0,
-            near: [false; 4],
-            m: Mb::default(),
-            qp,
-            last_delta: false,
-            count,
-            coef: [0; 384],
-            implicit: if pps.bi_mode == 2 { implicit } else { Vec::new() },
-            scale,
-            fast: simd::ON.load(Ordering::Relaxed),
-        };
-        w.run(first, now.w * now.h, init)
+        let slice = Slice { number, b: is_b, intra: kind == 2, refs, weights, spatial, filter, alpha, beta };
+        let implicit = if pps.bi_mode == 2 { implicit } else { Vec::new() };
+        let at = b.at;
+        now.slices.push(Part { data, at, first, init, qp, count, implicit, scale, slice, sps, pps });
+        Some(())
     }
 
     fn begin(&mut self, head: Head, sps: &Arc<Sps>) -> Option<()> {
@@ -935,10 +975,7 @@ impl Decoder {
         let mut pic = self.fresh(sps.w, sps.h);
         pic.poc = top.min(bottom);
         pic.crop = sps.crop;
-        let mut mbs = core::mem::take(&mut self.mbs);
-        mbs.clear();
-        mbs.resize(sps.w * sps.h, Mb::default());
-        self.now = Some(Current { pic, mbs, slices: Vec::new(), head, w: sps.w, h: sps.h, marks: Vec::new(), long_idr: false, tops: [top, bottom] });
+        self.now = Some(Current { pic, slices: Vec::new(), head, w: sps.w, h: sps.h, marks: Vec::new(), long_idr: false, tops: [top, bottom] });
         Some(())
     }
 
@@ -1006,35 +1043,11 @@ impl Decoder {
         }
     }
 
-    // ภาพครบแล้ว: อุดที่หาย ลบรอยต่อ เก็บเป็นต้นแบบ
+    // หัวของภาพครบแล้ว: เก็บเป็นต้นแบบ และส่งเนื้อไปให้ถอด (ภาพถัดไปอ้างถึงได้เลย เดี๋ยวคนถอดรอกันเอง)
     fn finish(&mut self) -> Option<Arc<Picture>> {
-        let mut now = self.now.take()?;
+        let now = self.now.take()?;
         let sps = self.pps[now.head.pps].as_ref().and_then(|p| self.sps[p.sps].clone())?;
-        if now.mbs.iter().any(|m| m.slice == 0) {
-            let from = self.kept.iter().max_by_key(|k| (k.pic.poc <= now.pic.poc, k.pic.poc)).map(|k| k.pic.clone());
-            for i in (0..now.mbs.len()).filter(|&i| now.mbs[i].slice == 0) {
-                let (x, y) = (i % now.w, i / now.w);
-                for (size, plane) in [(16, 0), (8, 1), (8, 2)] {
-                    let stride = now.w * size;
-                    for row in 0..size {
-                        let p = (y * size + row) * stride + x * size;
-                        let to = match plane { 0 => &mut now.pic.y, 1 => &mut now.pic.u, _ => &mut now.pic.v };
-                        match &from {
-                            Some(f) => to[p..p + size].copy_from_slice(&match plane { 0 => &f.y, 1 => &f.u, _ => &f.v }[p..p + size]),
-                            None => to[p..p + size].fill(128),
-                        }
-                    }
-                }
-                for l in 0..2 {
-                    for k in 0..4 {
-                        now.pic.refi[l][(y * 2 + k / 2) * now.w * 2 + x * 2 + k % 2] = -1;
-                        now.pic.refp[l][(y * 2 + k / 2) * now.w * 2 + x * 2 + k % 2] = -1;
-                    }
-                }
-            }
-        }
-        deblock(&mut now);
-        self.mbs = now.mbs;
+        let from = self.kept.iter().max_by_key(|k| (k.pic.poc <= now.pic.poc, k.pic.poc)).map(|k| k.pic.clone());
         let max_num = 1 << sps.frame_num_bits;
         let (num, head) = (now.head.frame_num, &now.head);
         let mut long = None;
@@ -1082,6 +1095,7 @@ impl Decoder {
         let keep = head.ref_idc != 0;
         let num = if self.reset5 { 0 } else { num };
         let pic = Arc::new(pic);
+        self.jobs.push(Job { pic: pic.clone(), parts: now.slices, from, tables: self.tables.clone(), broken: self.broken.clone(), w: now.w, h: now.h });
         if keep {
             while self.kept.len() >= sps.refs.max(1) {
                 self.slide(sps.refs, num, max_num); // ตัวเข้ารหัสไม่ยอมลบเอง
@@ -1092,6 +1106,105 @@ impl Decoder {
             self.pool.push(pic.clone());
         }
         Some(pic)
+    }
+}
+
+// ---------- ถอดเนื้อของหนึ่งภาพ ----------
+
+// ความจำชั่วคราว ใช้ซ้ำระหว่างภาพได้
+#[derive(Default)]
+pub struct Scratch(Vec<Mb>);
+
+impl Job {
+    pub fn run(self, scratch: &mut Scratch, pause: Pause) {
+        let (mw, total) = (self.w, self.w * self.h);
+        let mbs = &mut scratch.0;
+        mbs.clear();
+        mbs.resize(total, Mb::default());
+        // SAFETY: Job ของภาพหนึ่งมีอันเดียว จึงมีคนเขียนคนเดียว คนอื่นที่ถือภาพนี้อ่านเฉพาะแถวที่ประกาศใน rows แล้ว
+        // ซึ่งตั้งแต่นั้นเราไม่เขียนอีก (ตัว struct เองไม่มีใครแก้ แก้แค่เนื้อใน Vec)
+        let pic = unsafe { &mut *(Arc::as_ptr(&self.pic) as *mut Picture) };
+        // slice เรียงจากบนลงล่างตามปกติ: ลบรอยต่อและประกาศแถวที่เสร็จไปพร้อมกันได้ ไม่เรียง: ทำตอนจบทีเดียว
+        let ordered = self.parts.windows(2).all(|p| p[0].first < p[1].first);
+        let (mut pos, mut ready) = (0, 0);
+        for (i, part) in self.parts.iter().enumerate() {
+            let mut end = total;
+            if ordered {
+                self.conceal(pic, mbs, pos..part.first, pause);
+                pos = part.first;
+                end = self.parts.get(i + 1).map_or(total, |p| p.first);
+            }
+            let mut w = Worker {
+                t: &self.tables,
+                sps: &part.sps,
+                pps: &part.pps,
+                mw,
+                pic: &mut *pic,
+                mbs: &mut mbs[..],
+                s: &part.slice,
+                parts: if ordered { &self.parts } else { &[] },
+                pos,
+                ready,
+                pause,
+                lost: false,
+                bits: Bits { data: &part.data, at: part.at },
+                cabac: Cabac { data: &part.data, next: 0, range: 510, value: 0, spare: 0, state: [(0, 0); 460] },
+                x: 0,
+                y: 0,
+                at: 0,
+                near: [false; 4],
+                m: Mb::default(),
+                qp: part.qp,
+                last_delta: false,
+                count: part.count,
+                coef: [0; 384],
+                implicit: &part.implicit,
+                scale: &part.scale,
+                fast: simd::ON.load(Ordering::Relaxed),
+            };
+            let done = w.run(part.first, end, part.init);
+            (pos, ready) = (w.pos, w.ready);
+            if done.is_none() {
+                self.broken.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.conceal(pic, mbs, if ordered { pos } else { 0 }..total, pause);
+        for y in ready..self.h {
+            deblock(pic, mbs, &self.parts, mw, y);
+        }
+        // drop(self) ประกาศว่าเสร็จ
+    }
+
+    // ช่องที่ไม่มีข้อมูล: ใช้ภาพก่อนหน้าแทน
+    fn conceal(&self, pic: &mut Picture, mbs: &[Mb], range: core::ops::Range<usize>, pause: Pause) {
+        for i in range.filter(|&i| mbs[i].slice == 0) {
+            let (x, y) = (i % self.w, i / self.w);
+            let from = self.from.as_ref().filter(|f| f.wait(if y + 1 == self.h { DONE } else { y * 16 + 16 }, pause));
+            for (size, plane) in [(16, 0), (8, 1), (8, 2)] {
+                let stride = self.w * size;
+                for row in 0..size {
+                    let p = (y * size + row) * stride + x * size;
+                    let to = match plane { 0 => &mut pic.y, 1 => &mut pic.u, _ => &mut pic.v };
+                    match from {
+                        Some(f) => to[p..p + size].copy_from_slice(&match plane { 0 => &f.y, 1 => &f.u, _ => &f.v }[p..p + size]),
+                        None => to[p..p + size].fill(128),
+                    }
+                }
+            }
+            for l in 0..2 {
+                for k in 0..4 {
+                    let p = (y * 2 + k / 2) * self.w * 2 + x * 2 + k % 2;
+                    (pic.refi[l][p], pic.refp[l][p]) = (-1, -1);
+                }
+            }
+        }
+    }
+}
+
+// ถอดเสร็จ หรือถูกทิ้งโดยไม่ได้ถอด (ปิดวิดีโอ): ต้องไม่มีใครรอภาพนี้ค้างตลอดไป
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.pic.rows.store(DONE, Ordering::Release);
     }
 }
 
@@ -1126,6 +1239,11 @@ struct Worker<'a> {
     pic: &'a mut Picture,
     mbs: &'a mut [Mb],
     s: &'a Slice,
+    parts: &'a [Part], // ว่าง = ยังลบรอยต่อระหว่างถอดไม่ได้
+    pos: usize,   // ถอดแล้วทุกช่องก่อนถึงช่องนี้
+    ready: usize, // ลบรอยต่อแล้วกี่แถว (แถวละ 16)
+    pause: Pause<'a>,
+    lost: bool,   // เลิกรอภาพต้นแบบ
     bits: Bits<'a>,
     cabac: Cabac<'a>,
     x: usize,
@@ -1137,8 +1255,8 @@ struct Worker<'a> {
     last_delta: bool,
     count: [u32; 2],
     coef: [i32; 384],
-    implicit: Vec<i32>,
-    scale: Vec<Option<i32>>,
+    implicit: &'a [i32],
+    scale: &'a [Option<i32>],
     fast: bool, // ใช้ AVX2
 }
 
@@ -1190,8 +1308,15 @@ impl Worker<'_> {
             } else {
                 self.macroblock()?;
             }
+            if self.lost {
+                return None;
+            }
             self.mbs[at] = self.m;
             at += 1;
+            self.pos = at;
+            if at % self.mw == 0 && !self.parts.is_empty() {
+                self.settle();
+            }
             let done = if self.pps.cabac {
                 if self.cabac.over() {
                     return None;
@@ -1206,6 +1331,16 @@ impl Worker<'_> {
             if done {
                 return Some(());
             }
+        }
+    }
+
+    // ลบรอยต่อของแถวที่ไม่มีใครต้องใช้แบบเดิมแล้ว: ช่องในแถวถัดไปเดาจากจุดที่ยังไม่ลบ จึงตามหลังหนึ่งแถว
+    // แถวถัดไปยังแก้ 3 จุดล่างของแถวนี้ได้อีก จึงประกาศน้อยกว่าที่ลบไป 4 จุด
+    fn settle(&mut self) {
+        while (self.ready + 2) * self.mw <= self.pos {
+            deblock(self.pic, self.mbs, self.parts, self.mw, self.ready);
+            self.ready += 1;
+            self.pic.rows.store(self.ready * 16 - 4, Ordering::Release);
         }
     }
 
@@ -1652,7 +1787,13 @@ impl Worker<'_> {
 
     // B direct: ไม่มี motion vector ในไฟล์ คิดเอาจากช่องข้าง ๆ (spatial) หรือจากภาพที่จะแสดงถัดไป (temporal)
     fn direct(&mut self, mask: u8) {
-        let col_pic = self.s.refs[1][0].pic.clone();
+        let s = self.s;
+        let col_pic = &s.refs[1][0].pic;
+        // ใช้การเลื่อนของช่องเดียวกันในภาพนั้น: แถวนั้นต้องถอดแล้ว
+        if !col_pic.wait(if (self.y + 2) * 16 >= self.pic.h { DONE } else { self.y * 16 + 12 }, self.pause) {
+            self.lost = true;
+            return;
+        }
         let col_long = self.s.refs[1][0].long;
         let whole = self.sps.direct8;
         // ช่องเดียวกันในภาพนั้น: (ลำดับภาพที่มันอ้าง, id, mv)
@@ -1760,6 +1901,14 @@ impl Worker<'_> {
         let s = self.s;
         let pic = |l: usize| &*s.refs[l][r[l] as usize].pic;
         let mut two = [0u8; 256];
+        for l in (0..2).filter(|&l| r[l] >= 0) {
+            // แถวล่างสุดที่ตัวกรอง 6 จุดอ่าน (เกินขอบล่าง = ใช้แถวสุดท้าย)
+            let need = (py as i32 + (mv[l][1] as i32 >> 2) + n as i32 + 3).clamp(1, self.pic.h as i32) as usize;
+            if !pic(l).wait(need, self.pause) {
+                self.lost = true;
+                return;
+            }
+        }
         let fast = self.fast;
         for plane in 0..3 {
             let (n, px, py) = if plane == 0 { (n, px, py) } else { (n / 2, px / 2, py / 2) };
@@ -2714,29 +2863,28 @@ fn mix(one: &mut [u8], stride: usize, two: &[u8; 256], n: usize, w0: i32, w1: i3
 
 // ---------- ลบรอยต่อ ----------
 
-fn deblock(now: &mut Current) {
+// หนึ่งแถวของ macroblock (แก้ได้ถึง 3 จุดล่างของแถวบน)
+fn deblock(pic: &mut Picture, mbs: &[Mb], parts: &[Part], mw: usize, y: usize) {
     let fast = simd::ON.load(Ordering::Relaxed);
-    let mw = now.w;
-    let pic = &mut now.pic;
-    for at in 0..now.mbs.len() {
-        let m = &now.mbs[at];
+    for at in y * mw..(y + 1) * mw {
+        let m = &mbs[at];
         if m.slice == 0 {
             continue;
         }
-        let s = &now.slices[m.slice as usize - 1];
+        let s = &parts[m.slice as usize - 1].slice;
         if s.filter == 1 {
             continue;
         }
         let (x, y) = (at % mw, at / mw);
         for vertical in [true, false] {
             let (edge, other) = if vertical { (x > 0, at.wrapping_sub(1)) } else { (y > 0, at.wrapping_sub(mw)) };
-            let outer = edge && now.mbs[other].slice != 0 && (s.filter == 0 || now.mbs[other].slice == m.slice);
+            let outer = edge && mbs[other].slice != 0 && (s.filter == 0 || mbs[other].slice == m.slice);
             for e in 0..4 {
                 // ทั้งช่องเลื่อนเท่ากันและไม่มีส่วนต่าง: ข้างในไม่มีรอยต่อ
                 if (e == 0 && !outer) || (e % 2 == 1 && m.t8) || (e > 0 && m.whole && m.cbp & 15 == 0) {
                     continue;
                 }
-                let o = if e == 0 { &now.mbs[other] } else { m };
+                let o = if e == 0 { &mbs[other] } else { m };
                 let mut strength = [0u8; 4];
                 if m.kind != Kind::Inter || o.kind != Kind::Inter {
                     strength = [if e == 0 { 4 } else { 3 }; 4];
