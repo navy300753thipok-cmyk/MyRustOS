@@ -39,6 +39,7 @@
 #include "image/svg.h"
 #include "image/webp.h"
 #include "image/image.h"
+#include "myos/svg_myos.h"
 
 /**
  * Initialise image content handlers
@@ -80,6 +81,10 @@ nserror image_init(void)
 #endif
 
 #ifdef WITH_PNG
+	error = myos_svg_init(); /* myos */
+	if (error != NSERROR_OK)
+		return error;
+
 	error = nspng_init();
 	if (error != NSERROR_OK)
 		return error;

@@ -50,6 +50,7 @@
 #include "html/box_manipulate.h"
 #include "html/box_construct.h"
 #include "html/box_special.h"
+#include "myos/svg_myos.h"
 #include "html/box_textarea.h"
 #include "html/form_internal.h"
 
@@ -1146,6 +1147,73 @@ box_iframe(dom_node *n,
 
 
 /**
+ * myos: many pages put a tiny stand-in (or nothing) in src and the real address somewhere else,
+ * for a script that loads the picture when it scrolls into view.
+ */
+static dom_string *myos_image_source(dom_node *n, dom_string *src)
+{
+	static const char *names[] = { "data-src", "data-lazy-src", "data-original", "srcset", "data-srcset" };
+
+	if (src != NULL && dom_string_byte_length(src) > 0 &&
+	    strncmp(dom_string_data(src), "data:", 5) != 0)
+		return src;
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		dom_string *key = NULL, *value = NULL;
+
+		if (dom_string_create((const uint8_t *)names[i], strlen(names[i]), &key) != DOM_NO_ERR)
+			continue;
+		dom_element_get_attribute(n, key, &value);
+		dom_string_unref(key);
+		if (value != NULL && dom_string_byte_length(value) > 0) {
+			/* srcset: "a.jpg 1x, b.jpg 2x" - the first one */
+			const char *p = dom_string_data(value);
+			size_t skip = strspn(p, " \t\r\n"), len = strcspn(p + skip, " \t\r\n");
+			dom_string *first = NULL;
+
+			if (len > 0 && p[skip + len - 1] == ',')
+				len--;
+			if (dom_string_create((const uint8_t *)p + skip, len, &first) == DOM_NO_ERR && first != NULL) {
+				dom_string_unref(value);
+				if (src != NULL)
+					dom_string_unref(src);
+				return first;
+			}
+		}
+		if (value != NULL)
+			dom_string_unref(value);
+	}
+	return src;
+}
+
+/**
+ * myos: <svg> in the page, shown like a picture (myos/svg_myos.c)
+ */
+static bool box_svg(dom_node *n, html_content *content, struct box *box, bool *convert_children)
+{
+	enum css_width_e wtype;
+	enum css_height_e htype;
+	css_fixed value = 0;
+	css_unit wunit = CSS_UNIT_PX, hunit = CSS_UNIT_PX;
+	nsurl *url;
+	bool ok = true;
+
+	*convert_children = false;
+	if (box->style == NULL || ns_computed_display(box->style, box_is_root(n)) == CSS_DISPLAY_NONE)
+		return true;
+	url = myos_svg_url(n, box);
+	if (url == NULL)
+		return true;
+	box->flags |= IS_REPLACED;
+	ok = html_fetch_object(content, url, box, image_types, false);
+	nsurl_unref(url);
+	wtype = css_computed_width(box->style, &value, &wunit);
+	htype = css_computed_height(box->style, &value, &hunit);
+	if (wtype == CSS_WIDTH_SET && wunit != CSS_UNIT_PCT && htype == CSS_HEIGHT_SET && hunit != CSS_UNIT_PCT)
+		box->flags |= REPLACE_DIM;
+	return ok;
+}
+
+/**
  * Embedded image [13.2].
  */
 static bool
@@ -1194,6 +1262,8 @@ box_image(dom_node *n,
 
 	/* get image URL */
 	err = dom_element_get_attribute(n, corestring_dom_src, &s);
+	if (err == DOM_NO_ERR)
+		s = myos_image_source(n, s); /* myos: pictures loaded late by a script */
 	if (err != DOM_NO_ERR || s == NULL)
 		return true;
 
@@ -1866,6 +1936,9 @@ convert_special_elements(dom_node *node,
 	if (exc != DOM_NO_ERR) {
 		tag_type = DOM_HTML_ELEMENT_TYPE__UNKNOWN;
 	}
+
+	if (myos_svg_is(node)) /* myos */
+		return box_svg(node, content, box, convert_children);
 
 	switch (tag_type) {
 	case DOM_HTML_ELEMENT_TYPE_A:

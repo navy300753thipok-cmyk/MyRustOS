@@ -33,4 +33,7 @@ char *myos_css_inline(const char *text, size_t length, const struct myos_vars *v
 /* the rewritten text of a sheet needs the viewport for calc(100vw - ...) */
 void myos_css_viewport(int width, int height);
 
+/* any CSS colour -> 0xAARRGGBB */
+bool myos_css_color(const char *text, size_t length, unsigned *argb);
+
 #endif
