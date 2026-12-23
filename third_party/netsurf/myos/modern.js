@@ -40,7 +40,8 @@ for (const [name, ...list] of [["HTMLTemplateElement", "template"], ["HTMLDialog
 	["HTMLSlotElement", "slot"],
 	["SVGElement", "svg", "path", "g", "circle", "rect", "use", "line", "polygon"]])
 	{ if (!P[name]) P[name] = Object.create(name === "SVGElement" ? P.Element : P.HTMLElement); if (!P.EventTarget.isPrototypeOf(P[name])) Object.setPrototypeOf(P[name], P.Element); for (const t of list) tags[t] = P[name]; }
-for (const name of ["CharacterData", "DocumentFragment", "Text"]) if (!P[name]) P[name] = Object.create(P.Node);
+for (const name of ["CharacterData", "DocumentFragment", "Text"]) { if (!P[name]) P[name] = Object.create(P.Node); if (!P.Node.isPrototypeOf(P[name])) Object.setPrototypeOf(P[name], P.Node); }
+tags["#document-fragment"] = P.DocumentFragment;
 const NodeP = P.Node, ElementP = P.Element, DocumentP = P.Document, HTMLElementP = P.HTMLElement, EventP = P.Event;
 const native = { append: NodeP.appendChild, insert: NodeP.insertBefore, remove: NodeP.removeChild, replace: NodeP.replaceChild, clone: NodeP.cloneNode,
 	setAttribute: ElementP.setAttribute, getAttribute: ElementP.getAttribute, hasAttribute: ElementP.hasAttribute, removeAttribute: ElementP.removeAttribute,
@@ -364,6 +365,16 @@ function parseFor(html) {
 	return out;
 }
 const camel = s => s.replace(/-([a-z])/g, (m, c) => c.toUpperCase()), kebab = s => s.replace(/[A-Z]/g, c => "-" + c.toLowerCase());
+const attrKey = {};
+class Attr {
+	#e; #value = "";
+	constructor(key, name, e) { if (key !== attrKey) throw new TypeError("Illegal constructor"); this.name = this.nodeName = this.localName = name; this.#e = e; }
+	get value() { return this.#e ? attr(this.#e, this.name) ?? "" : this.#value; } set value(v) { if (this.#e) this.#e.setAttribute(this.name, v); else this.#value = String(v); }
+	get nodeValue() { return this.value; } get textContent() { return this.value; } get ownerElement() { return this.#e || null; }
+	get nodeType() { return 2; } get specified() { return true; } get namespaceURI() { return null; } get prefix() { return null; }
+}
+made.add("Attr");
+define(window, { __proto__: null, Attr });
 const shadows = new WeakMap();
 const boxOf = e => N.rect(e) || [0, 0, 0, 0, 0, 0, 0, 0];
 class DOMRectReadOnly {
@@ -399,7 +410,14 @@ define(ElementP, {
 	getAttributeNames() { return N.attributes(this).map(a => a[0]); },
 	hasAttributes() { return N.attributes(this).length > 0; },
 	getAttributeNS(ns, name) { return this.getAttribute(name); }, setAttributeNS(ns, name, value) { this.setAttribute(name, value); }, hasAttributeNS(ns, name) { return this.hasAttribute(name); }, removeAttributeNS(ns, name) { this.removeAttribute(name); },
-	getAttributeNode(name) { const value = attr(this, name); return value === null ? null : { name, value, nodeName: name, nodeValue: value, ownerElement: this, specified: true }; },
+	getAttributeNode(name) { return attr(this, String(name)) === null ? null : new Attr(attrKey, String(name), this); },
+	setAttributeNode(a) { this.setAttribute(a.name, a.value); return a; }, removeAttributeNode(a) { this.removeAttribute(a.name); return a; },
+	get attributes() {
+		const e = this, list = listOf(N.attributes(e).map(a => new Attr(attrKey, a[0], e)));
+		define(list, { __proto__: null, getNamedItem: n => e.getAttributeNode(n), setNamedItem: a => e.setAttributeNode(a), removeNamedItem(n) { e.removeAttribute(n); } });
+		for (const a of list) if (!(a.name in list)) Object.defineProperty(list, a.name, { value: a, configurable: true });
+		return list;
+	},
 	matches(s) { const r = N.matches(this, String(s)); if (r === undefined) throw new DOMException("'" + s + "' is not a selector this browser knows", "SyntaxError"); return r; },
 	closest(s) { for (let e = this; e && e.nodeType === 1; e = e.parentNode) if (e.matches(s)) return e; return null; },
 	getElementsByClassName(names) { const s = String(names).trim().split(/\s+/).filter(Boolean).map(c => "." + CSS.escape(c)).join(""); return listOf(s ? select(this, s, true) : []); },
@@ -713,7 +731,7 @@ define(DocumentP, {
 	},
 	createElementNS(ns, name) { return this.createElement(String(name).replace(/^.*:/, "")); },
 	createComment(s) { return N.comment(String(s)); },
-	createAttribute(name) { return { name, value: "", nodeType: 2 }; },
+	createAttribute(name) { return new Attr(attrKey, String(name).toLowerCase(), null); },
 	createEvent(kind) { const e = native.createEvent.call(document, "Event"), C = window[/^(Custom|Mouse|Keyboard|UI|Focus)Events?$/.test(kind) ? String(kind).replace(/s$/, "") : "Event"]; if (C) Object.setPrototypeOf(e, C.prototype); return e; },
 	createRange() { return new Range(); },
 	createTreeWalker(root, show = 0xFFFFFFFF, filter = null) { return new TreeWalker(root, show, filter); },
@@ -857,7 +875,7 @@ define(P.HTMLSlotElement, { assignedNodes() { const root = this.closest("[data-s
 /* names that pages mention, mostly behind "instanceof" */
 for (const name of ["SVGAnimatedString", "SVGAnimatedLength", "SVGLength", "Animation", "KeyframeEffect", "AnimationTimeline", "ClipboardItem", "MediaQueryList", "Selection", "StaticRange", "VisualViewport", "ElementInternals",
 	"HTMLMediaElement", "PerformanceEntry", "PerformanceNavigationTiming", "CSSStyleDeclaration", "CSSRuleList", "StyleSheet", "StyleSheetList", "CSSStyleRule", "CSSMediaRule", "DOMStringMap", "DOMPoint", "DOMMatrix", "NodeIterator", "Storage", "Screen", "Crypto", "XMLDocument",
-	"DataTransfer", "ServiceWorker", "Notification", "PictureInPictureWindow", "Attr", "ProcessingInstruction", "Navigator", "Location", "History", "PermissionStatus", "FontFace", "HTMLPortalElement", "TrustedHTML", "NamedNodeMap", "DOMImplementation", "MutationRecord", "IntersectionObserverEntry", "ResizeObserverEntry", "DOMRectList", "ValidityState", "Touch", "TouchList", "WebKitCSSMatrix"])
+	"DataTransfer", "ServiceWorker", "Notification", "PictureInPictureWindow", "ProcessingInstruction", "Navigator", "Location", "History", "PermissionStatus", "FontFace", "HTMLPortalElement", "TrustedHTML", "NamedNodeMap", "DOMImplementation", "MutationRecord", "IntersectionObserverEntry", "ResizeObserverEntry", "DOMRectList", "ValidityState", "Touch", "TouchList", "WebKitCSSMatrix"])
 	if (!(name in window)) Object.defineProperty(window, name, { value: constructorOf(name, Object.create(Object.prototype)), writable: true, configurable: true, enumerable: false });
 for (const [name, parent, tag] of [["SVGGraphicsElement", "SVGElement"], ["SVGSVGElement", "SVGElement"], ["SVGPathElement", "SVGElement"], ["HTMLUnknownElement", "HTMLElement"]])
 	if (!(name in window)) Object.defineProperty(window, name, { value: constructorOf(name, Object.create(P[parent])), writable: true, configurable: true, enumerable: false });
@@ -1360,6 +1378,8 @@ N.ready({
 			fire(window, "load");
 			fire(window, "pageshow", PageTransitionEvent);
 			if (here.includes("#")) toHash();
+			const test = N.debug();
+			if (test) setTimeout(() => guard(() => (0, eval)(test)), 10000);
 		}, 0);
 	},
 	error(message, file) { emit(window, new ErrorEvent("error", { message, filename: file, cancelable: true })); },

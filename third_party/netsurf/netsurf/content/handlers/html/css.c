@@ -683,7 +683,9 @@ html_css_new_selection_context(html_content *c, css_select_ctx **ret_select_ctx)
 	myos_page_prepare(c); /* myos: custom properties */
 
 	/* Add sheets to it */
-	for (i = STYLESHEET_BASE; i != c->stylesheet_count; i++) {
+	unsigned int *order = myos_sheet_order(c); /* myos */
+	for (uint32_t k = STYLESHEET_BASE; k != c->stylesheet_count; k++) {
+		i = order != NULL ? order[k] : k;
 		const struct html_stylesheet *hsheet = &c->stylesheets[i];
 		css_stylesheet *sheet = NULL;
 		css_origin origin = CSS_ORIGIN_AUTHOR;
@@ -720,11 +722,13 @@ html_css_new_selection_context(html_content *c, css_select_ctx **ret_select_ctx)
 							      "screen");
 			if (css_ret != CSS_OK) {
 				css_select_ctx_destroy(select_ctx);
+				free(order);
 				return css_error_to_nserror(css_ret);
 			}
 		}
 	}
 
+	free(order);
 	/* return new selection context to caller */
 	*ret_select_ctx = select_ctx;
 	return NSERROR_OK;

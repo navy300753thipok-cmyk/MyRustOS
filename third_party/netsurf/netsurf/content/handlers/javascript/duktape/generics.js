@@ -124,9 +124,9 @@ var NetSurf = (() => {
 		    const v = rest.shift();
 		    return kind === "s" ? show(v) : kind === "d" || kind === "i" ? String(parseInt(v, 10)) : kind === "f" ? String(parseFloat(v)) : kind === "c" ? "" : show(v);
 		});
-		return [text, ...rest.map(show)];
+		return [text, ...rest.map(show)].join(" ");
 	    }
-	    return args.map(show);
+	    return args.map(show).join(" ");
 	}
     };
 })();

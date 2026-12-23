@@ -462,7 +462,11 @@ setter Element::innerHTML()
 		goto out;
 	}
 
-	error = dom_hubbub_parser_parse_chunk(parser, (const uint8_t*)s, size);
+	/* myos: say that the body begins. Else a comment, space, <style> or <link> at the start of the text got lost */
+	static const uint8_t start[] = "<html><head></head><body>";
+	error = dom_hubbub_parser_parse_chunk(parser, start, sizeof(start) - 1);
+	if (error == DOM_HUBBUB_OK)
+		error = dom_hubbub_parser_parse_chunk(parser, (const uint8_t*)s, size);
 	if (error != DOM_HUBBUB_OK) {
 		NSLOG(netsurf, ERROR, "Unable to parse HTML chunk");
 		goto out;

@@ -14,6 +14,7 @@
  * because browser windows point into their box trees.
  */
 #include <nsutils/time.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -185,7 +186,7 @@ static void place_iframes(html_content *c)
 static void relayout(void *p)
 {
 	html_content *c = p;
-	uint64_t start, end;
+	uint64_t start, end, sheets, boxes;
 	dom_node *root = NULL;
 	css_select_ctx *new_ctx = NULL, *old_ctx;
 	int *old_bctx;
@@ -210,12 +211,13 @@ static void relayout(void *p)
 	}
 	if (dom_document_get_document_element(c->document, (void *)&root) != DOM_NO_ERR || root == NULL)
 		return;
+	nsu_getmonotonic_ms(&start);
 	/* style sheets may have changed too */
 	if (html_css_new_selection_context(c, &new_ctx) != NSERROR_OK) {
 		dom_node_unref(root);
 		return;
 	}
-	nsu_getmonotonic_ms(&start);
+	nsu_getmonotonic_ms(&sheets);
 	c->relayout_running = true;
 
 	if (c->base.textsearch.context != NULL) { /* its matches point at boxes */
@@ -263,6 +265,7 @@ static void relayout(void *p)
 	converted_ok = false;
 	if (dom_to_box_now(root, c, converted) != NSERROR_OK)
 		converted_ok = false;
+	nsu_getmonotonic_ms(&boxes);
 	dom_node_unref(root);
 	css_select_ctx_destroy(old_ctx);
 
@@ -342,6 +345,8 @@ static void relayout(void *p)
 	c->relayout_running = false;
 	nsu_getmonotonic_ms(&end);
 	c->relayout_cost = (unsigned int)(end - start);
+	if (c->relayout_cost > 300) /* see main_myos.c */
+		fprintf(stderr, "layout took %u ms (%u for the sheets, %u for the boxes)\n", c->relayout_cost, (unsigned int)(sheets - start), (unsigned int)(boxes - sheets));
 }
 
 void html_relayout_request(html_content *c)

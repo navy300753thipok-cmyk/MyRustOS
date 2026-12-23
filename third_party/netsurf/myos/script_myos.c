@@ -1488,6 +1488,26 @@ static duk_ret_t n_drop(duk_context *ctx) { return event_map(ctx, false); }
 
 static duk_ret_t n_now(duk_context *ctx) { uint64_t t = 0; nsu_getmonotonic_ms(&t); duk_push_number(ctx, (double)t); return 1; }
 
+/* for whoever works on this: with ~/netsurf.log (see main_myos.c), ~/netsurf.js runs in every page 10 seconds after it is loaded */
+static duk_ret_t n_debug(duk_context *ctx)
+{
+	const char *home = getenv("HOME");
+	char path[256], part[4096];
+	struct stat st;
+	struct text t = { 0 };
+	size_t n;
+	snprintf(path, sizeof(path), "%s/netsurf.log", home != NULL ? home : "");
+	if (stat(path, &st) != 0) return 0;
+	snprintf(path, sizeof(path), "%s/netsurf.js", home != NULL ? home : "");
+	FILE *f = fopen(path, "rb");
+	if (f == NULL) return 0;
+	while ((n = fread(part, 1, sizeof(part), f)) > 0) put(&t, part, n);
+	fclose(f);
+	duk_push_lstring(ctx, t.p, t.n);
+	free(t.p);
+	return 1;
+}
+
 static duk_ret_t n_random(duk_context *ctx)
 {
 	unsigned n = duk_to_uint(ctx, 0);
@@ -1632,7 +1652,7 @@ void myos_script_page(duk_context *ctx, void *window, void *document)
 		{ "media", n_media, 1 }, { "supports", n_supports, 1 }, { "viewport", n_viewport, 0 }, { "scrolled", n_scrolled, 0 }, { "scroll", n_scroll, 2 },
 		{ "submit", n_submit, 1 }, { "focus", n_focus, 1 }, { "join", n_join, 2 }, { "base", n_base, 0 }, { "url", n_url, 0 }, { "go", n_go, 2 }, { "post", n_post, 2 },
 		{ "reload", n_reload, 0 }, { "history", n_history, 1 }, { "shown", n_shown, 1 }, { "title", n_title, 1 }, { "currentScript", n_script, 0 }, { "comment", n_comment, 1 },
-		{ "link", n_link, 1 }, { "hold", n_hold, 1 }, { "drop", n_drop, 1 }, { "now", n_now, 0 }, { "random", n_random, 1 }, { "encode", n_encode, 1 }, { "decode", n_decode, 3 }, { "read", n_read, 0 },
+		{ "link", n_link, 1 }, { "hold", n_hold, 1 }, { "drop", n_drop, 1 }, { "debug", n_debug, 0 }, { "now", n_now, 0 }, { "random", n_random, 1 }, { "encode", n_encode, 1 }, { "decode", n_decode, 3 }, { "read", n_read, 0 },
 		{ "write", n_write, 1 }, { "copy", n_copy, 1 }, { "prototypes", n_prototypes, 0 }, { "ready", n_ready, 2 },
 	};
 	struct page *p = calloc(1, sizeof(*p));

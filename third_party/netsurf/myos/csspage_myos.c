@@ -142,6 +142,58 @@ bool myos_sheet_in_page(const struct html_stylesheet *s)
 	return in;
 }
 
+/* The later sheet wins, and "later" means its place in the page, not when it was added: a script may put a <style>
+   in front of the others. out[i] = the number of the i-th sheet; first STYLESHEET_START ones are ours */
+unsigned int *myos_sheet_order(struct html_content *c)
+{
+	unsigned int *out = malloc(sizeof(*out) * (c->stylesheet_count + 1));
+	unsigned int n = 0;
+	bool *done = calloc(c->stylesheet_count + 1, sizeof(*done));
+	dom_node *at = NULL, *next;
+
+	if (out == NULL || done == NULL) {
+		free(out), free(done);
+		return NULL;
+	}
+	for (; n < STYLESHEET_START && n < c->stylesheet_count; n++)
+		out[n] = n, done[n] = true;
+	dom_node_get_first_child((dom_node *)c->document, &at);
+	while (at != NULL && n < c->stylesheet_count) {
+		dom_string *name = NULL;
+		if (dom_node_get_node_name(at, &name) == DOM_NO_ERR && name != NULL) {
+			size_t l = dom_string_byte_length(name);
+			if ((l == 4 && strcasecmp(dom_string_data(name), "link") == 0) || (l == 5 && strcasecmp(dom_string_data(name), "style") == 0))
+				for (unsigned int i = STYLESHEET_START; i < c->stylesheet_count; i++)
+					if (!done[i] && c->stylesheets[i].node == at)
+						out[n++] = i, done[i] = true;
+			dom_string_unref(name);
+		}
+		next = NULL;
+		dom_node_get_first_child(at, &next);
+		while (next == NULL) {
+			dom_node *up = NULL;
+			dom_node_get_next_sibling(at, &next);
+			if (next != NULL)
+				break;
+			dom_node_get_parent_node(at, &up);
+			dom_node_unref(at);
+			at = up;
+			if (at == NULL)
+				break;
+		}
+		if (at != NULL)
+			dom_node_unref(at);
+		at = next;
+	}
+	if (at != NULL)
+		dom_node_unref(at);
+	for (unsigned int i = 0; i < c->stylesheet_count; i++) /* not in the page: nobody will use them */
+		if (!done[i])
+			out[n++] = i;
+	free(done);
+	return out;
+}
+
 static bool usable(const struct html_stylesheet *s)
 {
 	return myos_sheet_in_page(s) && !s->unused && s->sheet != NULL && content_get_status(s->sheet) == CONTENT_STATUS_DONE;
@@ -153,6 +205,7 @@ void myos_page_prepare(struct html_content *c)
 	int width = FIXTOINT(c->media.width), height = FIXTOINT(c->media.height);
 	uint64_t key = 14695981039346656037u;
 	struct myos_page *p;
+	unsigned int *order;
 
 	if (c->myos_page != NULL) { /* the selection context that used it is gone by now */
 		drop(c->myos_page->old);
@@ -184,9 +237,13 @@ void myos_page_prepare(struct html_content *c)
 	c->myos_page = p;
 	if (p->vars == NULL || p->versions == NULL)
 		goto out;
-	for (unsigned int i = STYLESHEET_START; i < c->stylesheet_count; i++)
+	order = myos_sheet_order(c);
+	for (unsigned int k = STYLESHEET_START; k < c->stylesheet_count; k++) {
+		unsigned int i = order != NULL ? order[k] : k;
 		if (usable(&c->stylesheets[i]))
 			nscss_collect_vars(c->stylesheets[i].sheet, p->vars);
+	}
+	free(order);
 	for (unsigned int i = STYLESHEET_START; i < c->stylesheet_count; i++)
 		if (usable(&c->stylesheets[i]) && nscss_uses_vars(c->stylesheets[i].sheet)) {
 			css_stylesheet *mine = nscss_page_sheet(c->stylesheets[i].sheet, p->vars, &p->sheets, &p->sheet_count);
