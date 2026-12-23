@@ -10,7 +10,7 @@
 
 use crate::hda::{Hda, Jack};
 use crate::spin::SpinLock;
-use crate::tasks;
+use crate::{bt_audio, tasks};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -109,7 +109,7 @@ fn make_filter(rate: u32) -> Box<[f32]> {
 // ---------- ฝั่งคนส่งเสียง ----------
 
 pub fn ready() -> bool {
-    READY.load(Ordering::Relaxed) == 1
+    READY.load(Ordering::Relaxed) == 1 || bt_audio::connected()
 }
 
 // เปิดสายใหม่ (None = ไม่มีการ์ดเสียง หรือสายเต็ม)
@@ -307,6 +307,7 @@ pub fn save_settings() {
 #[derive(Clone, PartialEq, Default)]
 pub struct Info {
     pub card: String, // ว่าง = ไม่มีการ์ดเสียง
+    pub wireless: Option<(String, bool)>, // หูฟัง Bluetooth ที่ต่ออยู่ (ชื่อ, เสียงออกทางนี้ไหม)
     pub outputs: Vec<(&'static str, Option<bool>, bool)>, // (ชื่อ, เสียบอยู่ไหม, ใช้อยู่ไหม)
     pub choice: u8,
     pub volume: u8,
@@ -319,6 +320,7 @@ pub fn info() -> Info {
     let m = MIXER.lock();
     Info {
         card: m.card.clone(),
+        wireless: bt_audio::name().map(|n| (n, wireless())),
         outputs: m.jacks.iter().enumerate().map(|(i, (j, plugged))| (j.name(), *plugged, m.on.get(i) == Some(&true))).collect(),
         choice: OUTPUT.load(Ordering::Relaxed),
         volume: volume(),
@@ -435,16 +437,44 @@ fn choose(jacks: &[(Jack, Option<bool>)], choice: u8) -> Vec<bool> {
     jacks.iter().map(|(j, sense)| if plugged { *j == Jack::Headphones && *sense == Some(true) } else { true }).collect()
 }
 
+// เสียงควรไปหูฟังไร้สายไหม: ต่ออยู่ และผู้ใช้ไม่ได้เลือกรูของการ์ดไว้เอง
+fn wireless() -> bool {
+    bt_audio::connected() && (OUTPUT.load(Ordering::Relaxed) == 0 || READY.load(Ordering::Relaxed) != 1)
+}
+
+// มีสายที่กำลังส่งเสียงอยู่ไหม
+pub fn active() -> bool {
+    MIXER.lock().streams.iter().any(|s| !s.paused || s.gain > 0.0)
+}
+
 pub fn run() -> String {
-    let Some(mut card) = Hda::detect() else {
-        READY.store(2, Ordering::Relaxed);
-        serial_println!("audio: no sound card");
-        return String::new();
-    };
-    serial_println!("audio: {}", card.name);
-    tasks::set_realtime();
-    MIXER.lock().card = card.name.clone();
-    READY.store(1, Ordering::Relaxed);
+    tasks::set_realtime(true);
+    let mut card = Hda::detect();
+    match &card {
+        Some(card) => {
+            serial_println!("audio: {}", card.name);
+            MIXER.lock().card = card.name.clone();
+            READY.store(1, Ordering::Relaxed);
+        }
+        None => {
+            READY.store(2, Ordering::Relaxed);
+            serial_println!("audio: no sound card");
+        }
+    }
+    loop {
+        if wireless() {
+            bt_audio::play(wireless);
+        } else if let Some(card) = &mut card {
+            play_card(card);
+        } else {
+            // ไม่มีอะไรเล่นเสียงได้ (หูฟังเพิ่งหลุด): ปิดทุกสาย โปรแกรมจะได้ไม่รอตลอดไป
+            MIXER.lock().streams.clear();
+            tasks::sleep(20);
+        }
+    }
+}
+
+fn play_card(card: &mut Hda) {
     let mut on: Vec<bool> = Vec::new();
     let mut checked = 0;
     let mut written = 0u64;
@@ -453,6 +483,10 @@ pub fn run() -> String {
     let mut quiet_since = 0;
     let mut block = [[0i16; 2]; 960];
     loop {
+        if wireless() {
+            card.stop();
+            return;
+        }
         let now = crate::pic::ticks();
         // ดูว่ามีใครเสียบ/ถอดหูฟังไหม ทุกครึ่งวินาที
         if checked == 0 || now - checked >= 50 {

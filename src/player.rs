@@ -60,6 +60,7 @@ pub struct Player {
     position: u64, // ms
     bars: [u8; BARS],
     due: u64,
+    lost: u64, // หูฟังหลุดครั้งล่าสุดที่จัดการไปแล้ว
     width: i32,
     height: i32,
 }
@@ -77,6 +78,7 @@ impl Player {
             position: 0,
             bars: [0; BARS],
             due: 0,
+            lost: 0,
             width: PIXEL_WIDTH,
             height: PIXEL_HEIGHT,
         };
@@ -135,6 +137,13 @@ impl Player {
     pub fn update(&mut self, now: u64) -> bool {
         if now < self.due {
             return false;
+        }
+        let lost = crate::bt_audio::LOST_AT.load(Ordering::Acquire);
+        if lost > self.lost {
+            self.lost = lost;
+            if !self.paused && !self.ended && now < lost + 100 {
+                self.toggle();
+            }
         }
         self.due = now + 8; // ~12 ครั้งต่อวินาที พอให้แถบเสียงดูเคลื่อนไหว
         let mut changed = false;

@@ -352,12 +352,213 @@ class Peer:
                     signal(11, ident, b + b"\x01\x00")
 
 
+class Headphones(Peer):
+    """Plays (writes down) SBC sound. The first time the computer sets everything up; when it comes back it does so itself."""
+
+    calling = False
+
+    def live_classic(self, link):
+        import threading
+        self.remote, self.mine, self.answers = {}, {}, queue.Queue()
+        self.sound = {"start": None, "packets": [], "seq": None, "lost": 0, "late": 0, "buffer": 0.0, "last": 0.0, "low": 9.0}
+        self.up = {}
+        calls, self.calling = self.calling, False  # only who called sets things up
+        threads = [self.signals, self.media, self.avdtp, self.buttons] + ([self.lead] if calls else [])
+        for work in threads:
+            threading.Thread(target=self.guard(work), args=(link,), daemon=True).start()
+        while link.open:
+            time.sleep(0.1)
+        self.report()
+
+    def guard(self, work):
+        def run(link):
+            try:
+                work(link)
+            except EOFError:
+                pass
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                self.say("BROKEN", repr(e))
+        return run
+
+    def signal(self, link, code, ident, body):
+        link.send(1, struct.pack("<BBH", code, ident, len(body)) + body)
+
+    def open(self, link, psm, mine):
+        self.mine[mine] = psm
+        self.signal(link, 2, mine & 0x7F, struct.pack("<HH", psm, mine))
+        end = time.time() + 20
+        while self.up.get(mine) != 3 and time.time() < end and link.open:
+            time.sleep(0.02)
+        assert self.up.get(mine) == 3, f"channel {psm:#x} did not open"
+
+    def signals(self, link):
+        """our side of L2CAP: 0x80.. are channels we asked for, 0x90.. those the computer opened"""
+        while True:
+            m = link.get(1, 3600)
+            code, ident, size = struct.unpack("<BBH", m[:4])
+            b = m[4:4 + size]
+            if code == 2:
+                psm, cid = struct.unpack("<HH", b)
+                assert link.encrypted, "channel before encryption"
+                mine = 0x90 + sum(c >= 0x90 for c in self.mine)
+                self.mine[mine], self.remote[mine] = psm, cid
+                self.signal(link, 3, ident, struct.pack("<HHHH", mine, cid, 0, 0))
+                self.signal(link, 4, 5, struct.pack("<HHBBH", cid, 0, 1, 2, 895))
+            elif code == 3:
+                cid, mine, result, _ = struct.unpack("<HHHH", b)
+                if result == 0:
+                    assert link.encrypted
+                    self.remote[mine] = cid
+                    self.signal(link, 4, 6, struct.pack("<HHBBH", cid, 0, 1, 2, 895))
+                elif result != 1:
+                    self.say("channel refused", result)
+            elif code == 4:
+                mine = struct.unpack("<H", b[:2])[0]
+                self.signal(link, 5, ident, struct.pack("<HHH", self.remote[mine], 0, 0))
+                self.up[mine] = self.up.get(mine, 0) | 1
+            elif code == 5:
+                self.up[struct.unpack("<H", b[:2])[0]] = self.up.get(struct.unpack("<H", b[:2])[0], 0) | 2
+            elif code == 10:
+                self.signal(link, 11, ident, b + b"\x01\x00")
+
+    def channel(self, psm, n=0):
+        """my number of the n-th channel of this kind"""
+        found = [c for c in self.mine if self.mine[c] == psm]
+        return found[n] if len(found) > n else None
+
+    CAPS = bytes([1, 0, 7, 6, 0, 0, 0xFF, 0xFF, 2, 53, 8, 0])
+
+    def avdtp(self, link):
+        while (c := self.channel(0x19)) is None:
+            time.sleep(0.02)
+        while True:
+            m = link.get(c, 3600)
+            label, kind, sig, b = m[0] & 0xF0, m[0] & 3, m[1], m[2:]
+            if kind:
+                self.answers.put(m)
+                continue
+            reply = b""
+            if sig == 1:
+                reply = bytes([1 << 2 | 2, 8, 5 << 2, 8])  # number 1 is taken, number 5 is free
+            elif sig == 2:
+                assert b == bytes([5 << 2])
+                reply = self.CAPS
+            elif sig == 3:
+                assert b[0] == 5 << 2 and b[2:] == bytes([1, 0, 7, 6, 0, 0, 0x11, 0x15, 2, 53]), b.hex()
+            elif sig == 7:
+                self.say("START")
+            elif sig == 9:
+                self.say("SUSPEND")
+                self.report()
+            else:
+                assert sig == 6, m.hex()
+            link.send(self.remote[c], bytes([label | 2, sig]) + reply)
+
+    def ask(self, link, sig, body=b""):
+        c = self.channel(0x19)
+        link.send(self.remote[c], bytes([0x30, sig]) + body)
+        a = self.answers.get(timeout=10)
+        self.say(f"asked {sig}:", a.hex())
+        assert a[0] == 0x32 and a[1] == sig, "refused"
+        return a[2:]
+
+    def lead(self, link):
+        """switched on again: it asks what the computer is and sets up the sound itself"""
+        link.wait_encrypted()
+        self.open(link, 1, 0x80)
+        text, more = b"", b"\0"
+        while True:
+            q = bytes.fromhex("350319110a") + b"\x00\x30" + bytes.fromhex("35050a0000ffff") + more
+            link.send(self.remote[0x80], b"\x06\x00\x07" + struct.pack(">H", len(q)) + q)
+            a = link.get(0x80, 10)
+            n = struct.unpack(">H", a[5:7])[0]
+            text, more = text + a[7:7 + n], a[7 + n:]
+            if more == b"\0":
+                break
+        assert bytes.fromhex("191 10a".replace(" ", "")) in text and bytes.fromhex("0900 19".replace(" ", "")) in text and text[1] == len(text) - 2, text.hex()
+        self.say("the computer says it can send sound:", len(text), "bytes")
+        self.open(link, 0x19, 0x81)
+        assert self.ask(link, 1) == b"\x04\x00"
+        caps = self.ask(link, 2, b"\x04")
+        assert caps == bytes([1, 0, 7, 6, 0, 0, 0x11, 0x15, 2, 53])
+        link.send(self.remote[0x81], bytes([0x30, 3, 4, 5 << 2, 1, 0, 7, 6, 0, 0, 0x21, 0x15, 2, 53]))  # 44.1 kHz: it must refuse
+        assert self.answers.get(timeout=10)[0] & 3 == 3, "accepted a format it did not offer"
+        self.ask(link, 3, bytes([4, 5 << 2, 1, 0, 7, 6, 0, 0, 0x11, 0x15, 2, 40]))
+        self.ask(link, 6, b"\x04")
+        self.open(link, 0x19, 0x82)
+
+    def media(self, link):
+        while (c := self.channel(0x19, 1)) is None:
+            time.sleep(0.02)
+        s = self.sound
+        self.file = open(f"{self.out}-{self.times}.sbc", "wb")
+        while True:
+            m = link.get(c, 3600)
+            now = time.time()
+            seq, stamp = struct.unpack(">HI", m[2:8])
+            frames = m[12]
+            assert m[:2] == b"\x80\x60" and len(m) - 13 == frames * (len(m) - 13) // frames and m[13] == 0x9C, "bad packet"
+            assert len(m) <= 895
+            if s["seq"] is not None and seq != s["seq"] + 1 & 0xFFFF:
+                s["lost"] += seq - s["seq"] - 1 & 0xFFFF
+            s["seq"] = seq
+            # the buffer of the headphones, in seconds of sound: starts to play at 0.12
+            if s["start"]:
+                s["buffer"] -= now - s["last"]
+                s["low"] = min(s["low"], s["buffer"])
+                if s["buffer"] < 0:
+                    s["late"] += 1
+                    s["buffer"], s["start"] = 0, None
+            s["buffer"] += frames * 128 / 48000
+            s["last"] = now
+            if not s["start"] and s["buffer"] >= 0.12:
+                s["start"] = now
+            s["packets"].append(now)
+            self.file.write(m[13:])
+            self.file.flush()
+
+    def report(self):
+        s = self.sound
+        p = s["packets"]
+        if len(p) > 1:
+            gaps = sorted(b - a for a, b in zip(p, p[1:]))
+            self.say(f"heard {len(p)} packets, lost {s['lost']}, ran dry {s['late']} times, least in the buffer {s['low'] * 1000:.0f} ms, longest gap {gaps[-1] * 1000:.0f} ms")
+            s.update(start=None, packets=[], buffer=0.0, low=9.0)
+
+    def buttons(self, link):
+        while (c := self.channel(0x17)) is None:
+            time.sleep(0.02)
+        while self.up.get(c) != 3:
+            time.sleep(0.02)
+        press = [("--next", 0x4B), ("--pause", 0x46)]
+        for ident, (flag, key) in enumerate(press):
+            if flag in self.flags:
+                time.sleep(6)
+                for k in (key, key | 0x80):
+                    link.send(self.remote[c], bytes([ident << 4, 0x11, 0x0E, 0, 0x48, 0x7C, k, 0]))
+                    a = link.get(c, 5)
+                    assert a == bytes([ident << 4 | 2, 0x11, 0x0E, 9, 0x48, 0x7C, k, 0]), a.hex()
+                self.say("pressed", flag)
+        if "--drop" in self.flags and self.times == 1:
+            while not self.sound["start"]:
+                time.sleep(0.1)
+            time.sleep(6)
+            self.say("goes out of range in the middle of the song")
+            link.adapter.lose(link, 0x08)
+        link.send(self.remote[c], bytes.fromhex("50110e004800001958310000050d00000000"))  # wants news about the song
+        self.say("song news:", link.get(c, 5).hex())
+
+
 def peers(flags):
+    Headphones.out = flags[flags.index("--serial") + 1].rsplit("/", 1)[0] + "/heard" if "--serial" in flags else "heard"
     Peer.flags = flags
     return [
         Peer("C0:11:22:33:44:01", "Test Mouse", -45, True, False),
         Peer("C0:11:22:33:44:02", "คีย์บอร์ด", -62, True, True, irk=bytes(range(1, 17))),
         Peer("C0:11:22:33:44:04", "Old Keyboard", -58, True, True, legacy=True),
         Peer("00:1B:66:00:00:21", "Classic Keyboard", -50, False, True),
+        Headphones("00:1B:66:00:00:11", "Test Headphones", -55, False, False),
         Peer("00:1B:66:00:00:22", "Classic Mouse", -52, False, False, sdp=False),
     ]

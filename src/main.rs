@@ -101,6 +101,8 @@ mod bluetooth;
 mod bt_crypto;
 mod bt_hid;
 mod bt_host;
+mod bt_audio;
+mod sbc;
 mod vm;
 mod swap;
 mod hda;

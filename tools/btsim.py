@@ -8,17 +8,18 @@ it answers USB requests like a Bluetooth dongle and plays a few made-up devices 
 
 Only listens on this computer. Options: --bad (also sends broken packets), --mute (never answers commands),
 --serial FILE (the serial log of the machine: the keyboards read the code to type there), --wrong (types a wrong code),
---drop (every device goes out of range once, a few seconds after it was used)
+--next, --pause (the headphones press that button), --drop (every device goes out of range once, a few seconds after it was used)
 The devices themselves are in btpeers.py.
 """
 import os
+import queue
 import socket
 import struct
 import sys
 import threading
 import time
 
-from btpeers import Link, peers
+from btpeers import Headphones, Link, peers
 
 HELLO, CONNECT, RESET, IFACE, EPS, SET_CONF, GET_CONF, CONF_STATUS = 0, 1, 3, 4, 5, 6, 7, 8
 SET_ALT, GET_ALT, ALT_STATUS, START_INT, STOP_INT, INT_STATUS = 9, 10, 11, 15, 16, 17
@@ -49,7 +50,6 @@ LE = [  # address, rssi, advertising data
     ("5A:00:00:00:00:03", -91, ad(0xFF, b"\x4c\x00\x10\x05")),
 ]
 CLASSIC = [  # address, rssi, class, name, sends its name while searching?
-    ("00:1B:66:00:00:11", -55, 0x240404, b"Test Headphones", True),
     ("00:1B:66:00:00:12", -75, 0x5A020C, b"Test Phone", False),
 ]
 
@@ -68,6 +68,17 @@ class Adapter:
         self.auth = {}
         for p in self.peers:
             p.link = None
+        self.air = queue.Queue()
+        threading.Thread(target=self.guard(self.radio), daemon=True).start()
+
+    def radio(self):
+        """The air is not free: about 1.4 Mbit/s for everybody, and the adapter tells when a piece has left"""
+        free = 0.0
+        while True:
+            came, handle, size = self.air.get()
+            free = max(free, came) + (size + 20) * 8 / 1.4e6
+            time.sleep(max(0.0, free - time.perf_counter()))
+            self.event(0x13, struct.pack("<BHH", 1, handle, 1))
 
     # ---------- links ----------
 
@@ -104,7 +115,7 @@ class Adapter:
         """a Classic device calls the computer"""
         print(f"[{peer.name.decode()}] calls, computer listens: {self.pages}", flush=True)
         if self.pages and not peer.link:
-            self.calling = peer
+            peer.calling = True
             self.event(0x04, peer.address + b"\x40\x05\x00\x01")
 
     def le_connect(self):
@@ -181,7 +192,7 @@ class Adapter:
     def inquiry(self):
         for p in self.peers:
             if not p.le and not p.link:
-                cod = b"\x40\x05\x00" if p.keyboard else b"\x80\x05\x00"
+                cod = b"\x04\x04\x24" if isinstance(p, Headphones) else b"\x40\x05\x00" if p.keyboard else b"\x80\x05\x00"
                 self.event(0x2F, b"\x01" + p.address + b"\x01\x00" + cod + b"\x00\x00" + bytes([p.rssi & 255]) + ad(9, p.name).ljust(240, b"\0"))
         for a, rssi, cod, name, tells in CLASSIC:
             head = address(a) + b"\x01\x00" + cod.to_bytes(3, "little") + b"\x00\x00" + bytes([rssi & 255])
@@ -221,7 +232,7 @@ class Adapter:
             name = next((n for a, _, _, n, _ in CLASSIC if address(a) == params[:6]), b"")
             self.later(0.3, lambda: self.event(0x07, b"\x00" + params[:6] + name.ljust(248, b"\0")))
         elif opcode == 0x1005:
-            self.complete(opcode, b"\0" + struct.pack("<HBHH", 100, 0, 4, 0))
+            self.complete(opcode, b"\0" + struct.pack("<HBHH", 1021, 0, 4, 0))
         elif opcode == 0x2002:
             self.complete(opcode, b"\0" + struct.pack("<HB", 27, 3))
         elif opcode == 0x0C1A:
@@ -365,8 +376,8 @@ class Adapter:
                     self.send(BULK, ident, struct.pack("<BBHIH", ep, 0, length, stream, high))
                     body = data[10:]
                     head, size = struct.unpack("<HH", body[:4])
-                    assert size == len(body) - 4 and size <= (27 if head & 0xFFF in self.links and self.links[head & 0xFFF].peer.le else 100), "bad piece"
-                    self.event(0x13, struct.pack("<BHH", 1, head & 0xFFF, 1))
+                    assert size == len(body) - 4 and size <= (27 if head & 0xFFF in self.links and self.links[head & 0xFFF].peer.le else 1021), "bad piece"
+                    self.air.put((time.perf_counter(), head & 0xFFF, size))
                     if head & 0xFFF in self.links:
                         self.links[head & 0xFFF].took(head >> 12, body[4:])
                 else:

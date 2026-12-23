@@ -591,7 +591,7 @@ impl Desktop {
             net_status: net::Status::Starting,
             downloads: Vec::new(),
             net_menu_open: false,
-            sound: audio::Info { card: String::new(), outputs: Vec::new(), choice: 0, volume: 60, muted: false, streams: Vec::new() },
+            sound: audio::Info { card: String::new(), wireless: None, outputs: Vec::new(), choice: 0, volume: 60, muted: false, streams: Vec::new() },
             sound_menu_open: false,
             toast: None,
             hot: None,
@@ -2611,6 +2611,16 @@ impl Desktop {
             }
             Key::LanguageChanged => {
                 self.mark(self.target_rect(Target::Language)); // วาดป้ายภาษาใหม่ แอปไม่ต้องรู้
+                return;
+            }
+            // ปุ่มเล่น/ข้ามเพลง (คีย์บอร์ดมัลติมีเดีย ปุ่มบนหูฟัง): ไปที่ Music ไม่ว่าหน้าต่างไหนใช้อยู่
+            Key::Media(what) => {
+                let slot = self.windows_of(AppKind::Player).first().copied();
+                if let Some(Some(Window { app: App::Player(p), title, .. })) = slot.and_then(|s| self.windows.get_mut(s)) {
+                    p.key(match what { b'N' => Key::Down, b'B' => Key::Up, _ => Key::Char(' ') });
+                    *title = p.title();
+                    self.mark_all();
+                }
                 return;
             }
             Key::VolumeUp | Key::VolumeDown | Key::VolumeMute => {

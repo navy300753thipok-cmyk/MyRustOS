@@ -509,7 +509,7 @@ impl Settings {
     fn draw_sound(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
         let at = |r: Rect| Rect::new(r.x + x, r.y + y, r.w, r.h);
         let s = &self.sound;
-        let card = if s.card.is_empty() { "No sound card found (beep uses the PC speaker)" } else { &s.card };
+        let card = if let Some((name, true)) = &s.wireless { &format!("{} (Bluetooth)", name) } else if s.card.is_empty() { "No sound card found (beep uses the PC speaker)" } else { &s.card };
         c.draw_text(b.x, b.y + 40, card, DIM.now());
         let v = at(self.volume_rect());
         crate::desktop::draw_slider(c, v, s.volume, s.muted);
@@ -525,8 +525,11 @@ impl Settings {
             c.fill_circle(r.x + 8, r.y + 12, 6, LINE.now());
             c.fill_circle(r.x + 8, r.y + 12, 4, if s.choice as usize == i { ACCENT } else { PAGE.now() });
             let text = match i.checked_sub(1).map(|i| &s.outputs[i]) {
-                None => String::from("Automatic (headphones first)"),
-                Some((name, plugged, on)) => format!("{}{}{}", name, match plugged { Some(true) => " - plugged in", Some(false) => " - nothing plugged in", None => "" }, if *on { "  (in use)" } else { "" }),
+                None => match &s.wireless {
+                    Some((name, on)) => format!("Automatic: {}, Bluetooth{}", name, if *on { "  (in use)" } else { "" }),
+                    None => String::from("Automatic (headphones first)"),
+                },
+                Some((name, plugged, on)) => format!("{}{}{}", name, match plugged { Some(true) => " - plugged in", Some(false) => " - nothing plugged in", None => "" }, if *on && !s.wireless.as_ref().is_some_and(|w| w.1) { "  (in use)" } else { "" }),
             };
             c.draw_text(r.x + 24, r.y + 4, &text, TEXT.now());
         }
@@ -1174,7 +1177,7 @@ fn blue_button(row: Rect, k: usize) -> Rect {
 // Other = อุปกรณ์ที่ไม่บอกชนิด: ให้ลองได้ ถ้าไม่ใช่แป้น/เมาส์จะบอกเอง
 fn can_connect(kind: bluetooth::DeviceKind) -> bool {
     use bluetooth::DeviceKind::*;
-    matches!(kind, Keyboard | Mouse | Other)
+    matches!(kind, Keyboard | Mouse | Audio | Other)
 }
 
 fn button(c: &mut Canvas, r: Rect, label: &str, primary: bool) {

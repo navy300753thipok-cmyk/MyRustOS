@@ -1177,10 +1177,10 @@ pub fn idle_cores() -> usize {
 }
 
 // งานนี้มีเส้นตาย (เหมือน SCHED_FIFO ของ Linux) ใช้กับงานที่ทำนิดเดียวแล้วหลับเท่านั้น ไม่งั้นงานอื่นอด CPU
-pub fn set_realtime() {
+pub fn set_realtime(on: bool) {
     with(|s| {
         let me = s.current();
-        s.slots[me].realtime = true;
+        s.slots[me].realtime = on;
     });
 }
 
@@ -1564,7 +1564,16 @@ pub fn relax() {
     unsafe { asm!("pushfq", "pop {}", out(reg) flags) };
     let running = unsafe { (*(&raw const SCHEDULER)).running };
     if running && flags & (1 << 9) != 0 {
+        // งานด่วนที่รอกุญแจต้องยอมเป็นงานธรรมดาจนกว่าจะได้ ไม่งั้นมันถูกเลือกก่อนทุกครั้ง
+        // แล้วคนที่ถือกุญแจ (งานธรรมดา) ไม่มีวันได้ทำจนปล่อย (priority inversion: เคยค้างทุกงานตอนเปิดเครื่อง)
+        let urgent = with(|s| {
+            let me = s.current();
+            core::mem::replace(&mut s.slots[me].realtime, false)
+        });
         yield_inside();
+        if urgent {
+            set_realtime(true);
+        }
     } else {
         core::hint::spin_loop();
     }

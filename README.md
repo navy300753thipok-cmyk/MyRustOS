@@ -5,7 +5,7 @@ A Unix-like x86_64 operating system written from scratch in Rust, as a learning 
 
 - Kernel: preemptive multitasking, own heap, ring-3 programs with system calls, ATA/AHCI/NVMe/USB (xHCI) drivers with USB hubs, ext4 with a journal and whole-disk encryption (LUKS; Linux can open the disk), FAT32 and exFAT, signed updates of the OS itself
 - Users: login screen, Linux-style accounts, groups and file permissions, sudo
-- Desktop: windows, Dock, Files, Terminal, Text Editor, Task Manager, Settings, App Store (signed apps), Bluetooth keyboards and mice, sound (HD Audio, mixer, WAV/FLAC/MP3 music player), zip files, web downloads, Thai font and keyboard
+- Desktop: windows, Dock, Files, Terminal, Text Editor, Task Manager, Settings, App Store (signed apps), Bluetooth keyboards, mice and headphones, sound (HD Audio, mixer, WAV/FLAC/MP3 music player), zip files, web downloads, Thai font and keyboard
 - Network: own TCP/IP stack, HTTPS (rustls), text browser, NetSurf with basic JavaScript
 - Boots from BIOS (GRUB) and UEFI (own loader)
 

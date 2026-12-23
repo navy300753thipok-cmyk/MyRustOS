@@ -12,12 +12,13 @@ use crate::bluetooth::{DeviceKind, Mine, Power, STATE};
 use crate::bt_crypto::{self as crypto, Key};
 use crate::bt_hid::Reader;
 use crate::mouse::{Buttons, MouseEvent};
-use crate::{fs, tasks, usb};
+use crate::{bt_audio, fs, tasks, usb};
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 const FILE: &str = "etc/bluetooth.cfg"; // กุญแจของเครื่องที่จับคู่แล้ว (อ่านได้เฉพาะ root)
 const ATT: u16 = 4;
@@ -27,6 +28,10 @@ const SIGNAL: u16 = 1;
 const CONTROL: u16 = 0x40; // เลขช่องฝั่งเราของ Classic
 const INTERRUPT: u16 = 0x41;
 const SDP: u16 = 0x42;
+const AV_SIGNAL: u16 = 0x43; // หูฟัง: คุยเรื่องการเล่น / ตัวเสียง / ปุ่มบนหูฟัง
+const AV_MEDIA: u16 = 0x44;
+const REMOTE: u16 = 0x45;
+const SDP_IN: u16 = 0x46; // เครื่องอื่นถามว่าเราทำอะไรได้
 const TYPING: u64 = 4500; // ให้เวลาผู้ใช้พิมพ์เลข 45 วินาที
 
 type Res<T> = Result<T, String>;
@@ -51,6 +56,7 @@ pub struct Bond {
     reports: Vec<(u16, u8)>, // (ช่องของ ATT, เลขรายงาน)
     paused: bool,     // ผู้ใช้กด Disconnect: ไม่ต่อกลับเองจนกว่าจะกด Connect
     retry: u64,       // tick ที่ลองใหม่ได้
+    called: bool,     // หูฟัง: ลองเรียกหาเองแล้วหนึ่งครั้งหลังเปิดเครื่อง
 }
 
 struct Channel {
@@ -59,9 +65,22 @@ struct Channel {
     theirs: u16,
     asked: bool,    // เขารับการตั้งค่าของเราแล้ว
     answered: bool, // เรารับการตั้งค่าของเขาแล้ว
+    most: usize,    // เขารับได้ก้อนละกี่ไบต์
+}
+
+// การเล่นเสียงของสายนี้ (AVDTP)
+#[derive(Default)]
+struct Av {
+    theirs: u8,     // เลขปลายทางเสียงของหูฟัง
+    bitpool: usize, // 0 = ยังไม่ตกลงรูปแบบ
+    opened: bool,
+    started: bool,
+    label: u8,
+    retry: u64,
 }
 
 struct Link {
+    av: Av,
     handle: u16,
     address: [u8; 6],
     le: bool,
@@ -100,6 +119,7 @@ pub struct Host {
     le_piece: usize,
     pub scanning: bool,
     visible: bool,
+    sound: Option<(u16, u16)>, // หูฟังที่กำลังเล่นอยู่ (สาย, ช่องของเขา)
     test: bool, // ตัวจำลอง (tools/btsim.py): บอกเลขจับคู่ทาง serial ให้สคริปต์ทดสอบพิมพ์
 }
 
@@ -107,7 +127,7 @@ impl Host {
     pub fn new() -> Host {
         Host {
             partial: Vec::new(), acl: Vec::new(), waiting: VecDeque::new(), links: Vec::new(), bonds: Vec::new(), loaded: false, pairing: None,
-            address: [0; 6], room: 4, piece: 27, le_room: 0, le_piece: 0, scanning: false, visible: false, test: false,
+            address: [0; 6], room: 4, piece: 27, le_room: 0, le_piece: 0, scanning: false, visible: false, sound: None, test: false,
         }
     }
 
@@ -155,6 +175,15 @@ impl Host {
 
     // รับหนึ่งชิ้นจากอะแดปเตอร์ คืน false = ไม่มีอะไรมา
     fn pump(&mut self) -> bool {
+        // เสียงมาก่อน: ไม่ว่ากำลังรออะไรอยู่ เพลงต้องไม่สะดุด
+        if let Some((handle, channel)) = self.sound {
+            for _ in 0..3 {
+                let Some(packet) = bt_audio::next(self.room, self.piece.max(27)) else { break };
+                if self.write(handle, channel, &packet).is_err() {
+                    break;
+                }
+            }
+        }
         let Some((is_event, data)) = usb::bluetooth_receive() else { return false };
         if is_event {
             self.partial.extend_from_slice(&data);
@@ -400,7 +429,7 @@ impl Host {
     fn add_link(&mut self, handle: u16, address: [u8; 6], le: bool) {
         self.links.retain(|l| l.handle != handle);
         self.links.push(Link {
-            handle, address, le, incoming: true, encrypted: false, refused: 0, live: false, partial: Vec::new(), inbox: VecDeque::new(),
+            av: Av::default(), handle, address, le, incoming: true, encrypted: false, refused: 0, live: false, partial: Vec::new(), inbox: VecDeque::new(),
             channels: Vec::new(), waiting: Vec::new(), reader: Reader::default(), reports: Vec::new(), bond: None,
         });
     }
@@ -408,6 +437,11 @@ impl Host {
     fn drop_link(&mut self, handle: u16) {
         let Some(i) = self.links.iter().position(|l| l.handle == handle) else { return };
         let mut link = self.links.remove(i);
+        if link.live && link.av.bitpool > 0 {
+            self.set_started(handle, false);
+            bt_audio::set_sink(None);
+            bt_audio::LOST_AT.store(crate::pic::ticks(), Ordering::Release);
+        }
         for usage in link.reader.release_all() {
             press(usage, true); // แป้นที่กดค้างตอนสายหลุดต้องถูกปล่อย
         }
@@ -474,6 +508,9 @@ impl Host {
             (true, ATT) if matches!(d.first(), Some(op) if op & 1 == 0 && op & 0x40 == 0 && *op < 0x1E) => {
                 let _ = self.write(handle, ATT, &[1, d[0], d.get(1).copied().unwrap_or(0), d.get(2).copied().unwrap_or(0), 0x0A]);
             }
+            (false, AV_SIGNAL) if d.len() >= 2 && d[0] & 3 == 0 => self.on_av(handle, d),
+            (false, REMOTE) => self.on_remote(handle, d),
+            (false, SDP_IN) => self.on_question(handle, d),
             // Classic: 0xA1 = รายงานขาเข้า
             (false, INTERRUPT) => {
                 if d.first() == Some(&0xA1) && d.len() >= 2 {
@@ -533,6 +570,10 @@ impl Host {
                 4 if b.len() >= 4 => {
                     if let Some(c) = link.channels.iter_mut().find(|c| c.ours == word(b, 0)) {
                         c.answered = true;
+                        // ข้อที่ 1 ยาว 2 = ขนาดก้อนใหญ่สุดที่เขารับ
+                        if b.len() >= 8 && b[4] & 0x7F == 1 && b[5] == 2 {
+                            c.most = word(b, 6) as usize;
+                        }
                         let theirs = b2(c.theirs);
                         let _ = self.write(handle, SIGNAL, &[5, id, 6, 0, theirs[0], theirs[1], 0, 0, 0, 0]);
                     }
@@ -544,7 +585,12 @@ impl Host {
                 }
                 6 if b.len() >= 4 => {
                     link.channels.retain(|c| c.ours != word(b, 0));
-                    let lost = link.live && !link.channels.iter().any(|c| c.ours == INTERRUPT);
+                    let main = if link.av.bitpool > 0 { AV_SIGNAL } else { INTERRUPT };
+                    let lost = link.live && !link.channels.iter().any(|c| c.ours == main);
+                    if word(b, 0) == AV_MEDIA {
+                        link.av.opened = false;
+                        self.set_started(handle, false);
+                    }
                     let _ = self.write(handle, SIGNAL, &[&[7, id, 4, 0], &b[..4]].concat());
                     if lost {
                         self.send(0x0406, &with_handle(handle, &[0x13]));
@@ -570,17 +616,25 @@ impl Host {
         }
     }
 
-    // ตอบคำขอเปิดช่อง: เฉพาะช่องแป้น/เมาส์ของเครื่องที่จับคู่แล้ว และหลังเข้ารหัสแล้วเท่านั้น
+    // ตอบคำขอเปิดช่อง: เฉพาะช่องที่ใช้กับอุปกรณ์ชนิดนั้น ของเครื่องที่จับคู่แล้ว และหลังเข้ารหัสแล้วเท่านั้น
     fn open_waiting(&mut self, handle: u16) {
         let Some(link) = self.link(handle) else { return };
         let encrypted = link.encrypted;
         let address = link.address;
         let all = core::mem::take(&mut link.waiting);
-        let known = self.bonds.iter().any(|b| !b.le && b.address == address);
+        let kind = self.bonds.iter().find(|b| !b.le && b.address == address).map(|b| b.kind);
         for (id, psm, theirs) in all {
-            let ours = if psm == 0x11 { CONTROL } else { INTERRUPT };
+            let talks = self.link(handle).is_some_and(|l| l.channels.iter().any(|c| c.ours == AV_SIGNAL));
+            let ours = match (kind, psm) {
+                (Some(_), 1) => SDP_IN,
+                (Some(DeviceKind::Audio), 0x19) => if talks { AV_MEDIA } else { AV_SIGNAL },
+                (Some(DeviceKind::Audio), 0x17) => REMOTE,
+                (Some(DeviceKind::Keyboard | DeviceKind::Mouse), 0x11) => CONTROL,
+                (Some(DeviceKind::Keyboard | DeviceKind::Mouse), 0x13) => INTERRUPT,
+                _ => 0,
+            };
             let t = theirs.to_le_bytes();
-            if !known || !matches!(psm, 0x11 | 0x13) {
+            if ours == 0 {
                 let _ = self.write(handle, SIGNAL, &[3, id, 8, 0, 0, 0, t[0], t[1], 2, 0, 0, 0]);
             } else if !encrypted {
                 let o = ours.to_le_bytes();
@@ -591,7 +645,7 @@ impl Host {
             } else {
                 if let Some(l) = self.link(handle) {
                     l.channels.retain(|c| c.ours != ours);
-                    l.channels.push(Channel { psm, ours, theirs, asked: false, answered: false });
+                    l.channels.push(Channel { psm, ours, theirs, asked: false, answered: false, most: 672 });
                 }
                 let o = ours.to_le_bytes();
                 let _ = self.write(handle, SIGNAL, &[3, id, 8, 0, o[0], o[1], t[0], t[1], 0, 0, 0, 0]);
@@ -606,13 +660,23 @@ impl Host {
         let _ = self.write(handle, SIGNAL, &[4, 0x10 | (theirs as u8 & 0xF), 8, 0, t[0], t[1], 0, 0, 1, 2, 0xA0, 2]);
     }
 
-    fn open_channel(&mut self, handle: u16, psm: u16, ours: u16) -> Res<()> {
+    // ขอเปิดช่อง (คำตอบมาทีหลังใน on_signal)
+    fn ask_channel(&mut self, handle: u16, psm: u16, ours: u16) -> Res<()> {
         let link = self.link(handle).ok_or("The device disconnected")?;
         if !link.channels.iter().any(|c| c.ours == ours) {
-            link.channels.push(Channel { psm, ours, theirs: 0, asked: false, answered: false });
+            link.channels.push(Channel { psm, ours, theirs: 0, asked: false, answered: false, most: 672 });
             let (p, o) = (psm.to_le_bytes(), ours.to_le_bytes());
             self.write(handle, SIGNAL, &[2, ours as u8, 4, 0, p[0], p[1], o[0], o[1]])?;
         }
+        Ok(())
+    }
+
+    fn theirs(&mut self, handle: u16, ours: u16) -> Option<(u16, usize)> {
+        self.link(handle)?.channels.iter().find(|c| c.ours == ours && c.theirs != 0).map(|c| (c.theirs, c.most))
+    }
+
+    fn open_channel(&mut self, handle: u16, psm: u16, ours: u16) -> Res<()> {
+        self.ask_channel(handle, psm, ours)?;
         self.wait_link(handle, 800, |l| match l.channels.iter().find(|c| c.ours == ours) {
             None => Some(Err(String::from("The device refused the connection"))),
             Some(c) => (c.asked && c.answered && c.psm == psm).then_some(Ok(())),
@@ -1006,7 +1070,7 @@ impl Host {
 
     // เครื่องใหม่ที่ผู้ใช้เลือก
     pub fn pair(&mut self, address: [u8; 6], random: bool, le: bool, name: String, kind: DeviceKind) -> Res<()> {
-        let mut bond = Bond { address, random, le, name, kind, key: [0; 16], ediv: [0; 2], rand: [0; 8], irk: None, descriptor: Vec::new(), reports: Vec::new(), paused: false, retry: 0 };
+        let mut bond = Bond { address, random, le, name, kind, key: [0; 16], ediv: [0; 2], rand: [0; 8], irk: None, descriptor: Vec::new(), reports: Vec::new(), paused: false, retry: 0, called: true };
         let handle = if le { self.open_le(address, random)? } else {
             self.pairing = Some(Pairing { address, keyboard: kind == DeviceKind::Keyboard, key: None });
             self.open_classic(address)?
@@ -1032,6 +1096,9 @@ impl Host {
     fn pair_classic(&mut self, handle: u16, bond: &mut Bond) -> Res<()> {
         self.secure_classic(handle, true)?;
         bond.key = self.pairing.as_ref().and_then(|p| p.key).ok_or("The device did not give a key to remember it by")?;
+        if bond.kind == DeviceKind::Audio {
+            return self.open_audio(handle);
+        }
         // บางเครื่องไม่มีคำอธิบายให้ถาม: ใช้แบบมาตรฐานขั้นต่ำ
         bond.descriptor = self.ask_descriptor(handle).unwrap_or_default();
         self.open_hid(handle, bond)
@@ -1055,6 +1122,9 @@ impl Host {
         self.secure_classic(handle, false)?;
         // อุปกรณ์ที่ติดต่อเข้ามาเองมักเปิดช่องเองด้วย: ให้โอกาสมันก่อน
         self.open_waiting(handle);
+        if bond.kind == DeviceKind::Audio {
+            return self.open_audio(handle);
+        }
         if self.link(handle).is_some_and(|l| l.incoming) {
             let _ = self.wait_link(handle, 300, |l| l.channels.iter().any(|c| c.ours == INTERRUPT && c.asked && c.answered).then_some(()));
         }
@@ -1069,6 +1139,14 @@ impl Host {
         link.live = link.encrypted;
         let live = link.live;
         serial_println!("bluetooth: {} {} connected{}", bond.kind.name(), text(&bond.address), if live { ", encrypted" } else { " WITHOUT encryption, ignored" });
+        if live && bond.kind == DeviceKind::Audio {
+            let most = self.theirs(handle, AV_MEDIA).map_or(672, |c| c.1);
+            let bitpool = self.link(handle).map_or(53, |l| l.av.bitpool);
+            // ก้อนละ 5 เฟรม (13 ms) พอดีกับ packet วิทยุขนาดกลาง ถ้าหูฟังรับก้อนเล็กกว่านั้นก็ลดลง
+            let frames = (most.saturating_sub(13) / crate::sbc::Encoder::size(bitpool)).clamp(1, 5);
+            bt_audio::set_sink(Some(bt_audio::Sink { name: bond.name.clone(), bitpool, frames }));
+            let _ = self.ask_channel(handle, 0x17, REMOTE); // ปุ่มบนหูฟัง (ไม่มีก็ไม่เป็นไร)
+        }
         self.power(&bond.address, Power::On);
         if bond.le {
             let level = self.battery(handle);
@@ -1121,6 +1199,182 @@ impl Host {
         Some(i)
     }
 
+    // ---------- หูฟัง (A2DP) ----------
+    // เราเป็น "แหล่งเสียง" (source) หูฟังเป็น "ปลายทาง" (sink) ตกลงรูปแบบกันก่อนแล้วค่อยเปิดช่องเสียง
+    // ใครเริ่มคุยก่อนก็ได้: ครั้งแรกเราเริ่ม แต่ตอนเปิดหูฟังแล้วมันต่อกลับเอง มันมักเป็นคนเริ่ม
+
+    // รูปแบบเดียวที่เราทำ: 48 kHz + joint stereo, 16 ช่วง + 8 ย่าน + loudness, bitpool 2-53 (มาตรฐานบังคับให้หูฟังทุกตัวรองรับ)
+    const FORMAT: [u8; 10] = [1, 0, 7, 6, 0, 0, 0x11, 0x15, 2, 53];
+
+    fn av(&mut self, handle: u16, signal: u8, body: &[u8]) -> Res<Vec<u8>> {
+        let link = self.link(handle).ok_or("The device disconnected")?;
+        link.av.label = (link.av.label + 1) & 15;
+        let label = link.av.label;
+        let to = self.theirs(handle, AV_SIGNAL).ok_or("The headphones closed the connection")?.0;
+        self.write(handle, to, &[&[label << 4, signal], body].concat())?;
+        self.wait_link(handle, 500, |l| {
+            while let Some(i) = l.inbox.iter().position(|m| m.0 == AV_SIGNAL) {
+                let m = l.inbox.remove(i)?.1;
+                if m.len() >= 2 && m[0] >> 4 == label {
+                    return Some(if m[0] & 3 == 2 { Ok(m[2..].to_vec()) } else { Err(String::from("The headphones refused to play")) });
+                }
+            }
+            None
+        })?
+    }
+
+    fn open_audio(&mut self, handle: u16) -> Res<()> {
+        let theirs_first = self.link(handle).is_some_and(|l| l.incoming);
+        if theirs_first {
+            // รอให้หูฟังตั้งค่าเองจนเสร็จก่อน ไม่ทำก็ทำให้
+            let _ = self.wait_link(handle, 250, |l| (l.av.opened && l.channels.iter().any(|c| c.ours == AV_MEDIA && c.asked && c.answered)).then_some(()));
+        }
+        self.open_channel(handle, 0x19, AV_SIGNAL)?;
+        if self.link(handle).is_some_and(|l| l.av.bitpool == 0) {
+            let list = self.av(handle, 1, &[])?;
+            let mut chosen = None;
+            for e in list.chunks_exact(2).filter(|e| e[0] & 2 == 0 && e[1] >> 3 == 1).take(8) {
+                let seid = e[0] >> 2; // ว่างอยู่ เป็นเสียง เป็นปลายทาง
+                let abilities = self.av(handle, 2, &[seid << 2])?;
+                let mut at = 0;
+                while let Some(head) = abilities.get(at..at + 2) {
+                    let body = abilities.get(at + 2..at + 2 + head[1] as usize).unwrap_or(&[]);
+                    if head[0] == 7 && body.len() >= 6 && body[1] == 0 && body[2] & 0x11 == 0x11 && body[3] & 0x15 == 0x15 && chosen.is_none() {
+                        chosen = Some((seid, body[4].max(2), body[5].min(53)));
+                    }
+                    at += 2 + head[1] as usize;
+                }
+            }
+            let (seid, low, high) = chosen.filter(|c| c.1 <= c.2).ok_or("These headphones need a sound format this OS cannot make")?;
+            let mut setup = vec![seid << 2, 1 << 2];
+            setup.extend_from_slice(&Self::FORMAT);
+            (setup[10], setup[11]) = (low, high);
+            self.av(handle, 3, &setup)?;
+            self.av(handle, 6, &[seid << 2])?;
+            let link = self.link(handle).ok_or("The device disconnected")?;
+            (link.av.theirs, link.av.bitpool, link.av.opened) = (seid, high as usize, true);
+        }
+        self.open_channel(handle, 0x19, AV_MEDIA)
+    }
+
+    // หูฟังสั่งเรา
+    fn on_av(&mut self, handle: u16, d: &[u8]) {
+        let Some(link) = self.link(handle) else { return };
+        let (head, signal, body) = (d[0] & 0xF0, d[1] & 0x3F, &d[2..]);
+        if !link.encrypted {
+            return;
+        }
+        let mut answer: Res<Vec<u8>> = Ok(Vec::new());
+        match signal {
+            1 => answer = Ok(vec![1 << 2 | (link.av.bitpool > 0) as u8 * 2, 0]), // เรามีแหล่งเสียงเดียว เลข 1
+            2 | 0xC => answer = Ok(Self::FORMAT.to_vec()),
+            3 => {
+                // [เลขของเรา, เลขของเขา, ข้อตกลง...] รับเฉพาะรูปแบบที่เราทำได้
+                let codec = body.windows(8).skip(2).find(|w| w[..4] == [7, 6, 0, 0]);
+                match codec.filter(|w| w[4] == 0x11 && w[5] == 0x15 && w[6] <= w[7] && (2..=53).contains(&w[7])) {
+                    Some(w) if !link.av.started => (link.av.theirs, link.av.bitpool) = (body[1] >> 2, w[7] as usize),
+                    _ => answer = Err(String::new()),
+                }
+            }
+            6 if link.av.bitpool > 0 => link.av.opened = true,
+            7 if link.av.opened => self.set_started(handle, true),
+            9 => {
+                link.av.retry = crate::pic::ticks() + 100;
+                self.set_started(handle, false);
+            }
+            8 | 0xA => {
+                (link.av.opened, link.av.bitpool) = (false, 0);
+                self.set_started(handle, false);
+            }
+            0xD => {} // บอกว่าหูฟังหน่วงเสียงเท่าไร
+            _ => answer = Err(String::new()),
+        }
+        let Some((to, _)) = self.theirs(handle, AV_SIGNAL) else { return };
+        let _ = match answer {
+            Ok(data) => self.write(handle, to, &[&[head | 2, signal], &data[..]].concat()),
+            Err(_) if signal == 3 => self.write(handle, to, &[head | 3, 3, 7, 0xC3]),
+            Err(_) => self.write(handle, to, &[head | 3, signal, 0x31]),
+        };
+    }
+
+    fn set_started(&mut self, handle: u16, on: bool) {
+        let to = self.theirs(handle, AV_MEDIA).map(|c| c.0).filter(|_| on);
+        if let Some(l) = self.link(handle) {
+            l.av.started = to.is_some();
+        }
+        self.sound = to.map(|to| (handle, to));
+        bt_audio::clear();
+        bt_audio::PLAYING.store(to.is_some(), Ordering::Release);
+        tasks::set_realtime(to.is_some()); // ระหว่างเล่นเพลง งานนี้ต้องได้ CPU ตรงเวลา
+    }
+
+    // เริ่ม/พักหูฟังตามว่ามีเสียงจะเล่นไหม
+    pub fn tend_audio(&mut self) {
+        let wanted = bt_audio::WANTED.load(Ordering::Acquire);
+        let now = crate::pic::ticks();
+        let Some((handle, seid)) = self.links.iter().find(|l| l.live && l.av.opened && l.av.started != wanted && now >= l.av.retry).map(|l| (l.handle, l.av.theirs)) else { return };
+        if !wanted {
+            self.set_started(handle, false); // หยุดส่งก่อนแล้วค่อยบอก
+        }
+        let result = self.av(handle, if wanted { 7 } else { 9 }, &[seid << 2]);
+        if let Some(l) = self.link(handle) {
+            l.av.retry = now + if result.is_ok() { 0 } else { 200 };
+        }
+        if wanted && result.is_ok() {
+            self.set_started(handle, true);
+        }
+    }
+
+    // ปุ่มบนหูฟัง (AVRCP): เราเป็นฝ่ายถูกสั่ง
+    fn on_remote(&mut self, handle: u16, d: &[u8]) {
+        // [เลขคู่ถามตอบ, 11 0E, ชนิด, หน่วย, คำสั่ง, ...]
+        if d.len() < 6 || d[0] & 0xE != 0 || d[1..3] != [0x11, 0x0E] {
+            return;
+        }
+        let live = self.link(handle).is_some_and(|l| l.live && l.encrypted);
+        let mut answer = d.to_vec();
+        answer[0] |= 2;
+        match d[5] {
+            // กดปุ่ม: บิต 7 = ปล่อย
+            0x7C if d.len() >= 7 => {
+                answer[3] = 9;
+                let code = match d[6] {
+                    0x44 | 0x46 | 0x45 => 0xE022, // เล่น หยุดชั่วคราว หยุด
+                    0x4B => 0xE019,
+                    0x4C => 0xE010,
+                    _ => 0,
+                };
+                if live && code != 0 {
+                    usb::push_code(code, false);
+                    usb::push_code(code, true);
+                }
+            }
+            0x30 | 0x31 => {
+                answer.truncate(6);
+                answer[3] = 0xC;
+                answer.extend_from_slice(if d[5] == 0x30 { &[7, 0x48, 0, 0x19, 0x58] } else { &[7, 0x48, 0xFF, 0xFF, 0xFF] });
+            }
+            // คำสั่งเสริม (ชื่อเพลง สถานะ): ยังไม่มี
+            0 if d.len() >= 13 => {
+                answer.truncate(10);
+                answer[3] = 0xA;
+                answer.extend_from_slice(&[0, 0, 1, 0]);
+            }
+            _ => answer[3] = 8,
+        }
+        if let Some((to, _)) = self.theirs(handle, REMOTE) {
+            let _ = self.write(handle, to, &answer);
+        }
+    }
+
+    // เครื่องอื่นถามว่าเราทำอะไรได้ (SDP): แหล่งเสียง และรับปุ่มสั่งงาน
+    fn on_question(&mut self, handle: u16, d: &[u8]) {
+        let Some((to, most)) = self.theirs(handle, SDP_IN) else { return };
+        if let Some(answer) = sdp_answer(d, most) {
+            let _ = self.write(handle, to, &answer);
+        }
+    }
+
     // ---------- ต่อกลับเอง ----------
 
     pub fn busy(&self) -> bool {
@@ -1151,6 +1405,11 @@ impl Host {
         let visible = self.bonds.iter().any(|b| !b.le);
         if visible != self.visible && self.command(0x0C1A, &[if visible { 2 } else { 0 }]).is_some() {
             self.visible = visible;
+        }
+        // หูฟังที่เปิดรออยู่ก่อนเราเปิดเครื่อง ไม่เรียกหาเราเอง: เรียกมันหนึ่งครั้ง
+        if let Some(i) = self.bonds.iter().position(|b| b.kind == DeviceKind::Audio && !b.called && self.away(b)) {
+            self.bonds[i].called = true;
+            let _ = self.connect(i, None);
         }
         let caller = self.links.iter().find(|l| !l.le && l.incoming && !l.live).map(|l| (l.handle, l.address));
         if let Some((handle, address)) = caller {
@@ -1260,7 +1519,11 @@ fn parse(line: &str) -> Option<Bond> {
         random: random == "1",
         le: kind == "le",
         name: String::from(name),
-        kind: if device.parse() == Ok(DeviceKind::Keyboard as u8) { DeviceKind::Keyboard } else { DeviceKind::Mouse },
+        kind: match device.parse::<u8>().ok()? {
+            k if k == DeviceKind::Keyboard as u8 => DeviceKind::Keyboard,
+            k if k == DeviceKind::Audio as u8 => DeviceKind::Audio,
+            _ => DeviceKind::Mouse,
+        },
         key: unhex(key).try_into().ok()?,
         ediv: id.get(..2)?.try_into().ok()?,
         rand: id.get(2..10)?.try_into().ok()?,
@@ -1269,6 +1532,7 @@ fn parse(line: &str) -> Option<Bond> {
         reports: reports.split(',').filter_map(|r| r.split_once(':')).filter_map(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).collect(),
         paused: false,
         retry: 0,
+        called: false,
     })
 }
 
@@ -1279,6 +1543,111 @@ fn press(usage: u32, released: bool) {
         (0xC, 0xE9) => usb::push_code(0xE030, released),
         (0xC, 0xEA) => usb::push_code(0xE02E, released),
         (0xC, 0xE2) => usb::push_code(0xE020, released),
+        (0xC, 0xCD) => usb::push_code(0xE022, released),
+        (0xC, 0xB5) => usb::push_code(0xE019, released),
+        (0xC, 0xB6) => usb::push_code(0xE010, released),
         _ => {}
     }
+}
+
+// ---------- บริการที่เราประกาศ (SDP) ----------
+
+// ข้อมูลย่อยในกอง (35 = ยาวหนึ่งไบต์, 36 = สองไบต์): คืน (ข้างใน, ที่เหลือ)
+fn sequence(d: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (from, n) = match *d.first()? {
+        0x35 => (2, *d.get(1)? as usize),
+        0x36 => (3, (*d.get(1)? as usize) << 8 | *d.get(2)? as usize),
+        _ => return None,
+    };
+    Some((d.get(from..from + n)?, &d[from + n..]))
+}
+
+fn group(parts: &[&[u8]]) -> Vec<u8> {
+    let body = parts.concat();
+    [&[0x35, body.len() as u8], &body[..]].concat()
+}
+
+fn sdp_answer(d: &[u8], most: usize) -> Option<Vec<u8>> {
+    let id = |n: u16| [&[0x19u8][..], &n.to_be_bytes()].concat();
+    let number = |n: u16| [&[9u8][..], &n.to_be_bytes()].concat();
+    // (บริการ, ช่อง L2CAP, โปรโตคอล, รุ่น, โปรไฟล์, รุ่น)
+    let records: Vec<(u32, u16, Vec<(u16, Vec<u8>)>)> = [(0x110A, 0x19, 0x19, 0x0103, 0x110D, 0x0103), (0x110C, 0x17, 0x17, 0x0104, 0x110E, 0x0103)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (service, psm, protocol, a, profile, b))| {
+            let handle = 0x1_0001 + i as u32;
+            (handle, service, vec![
+                (0, [&[0x0A][..], &handle.to_be_bytes()].concat()),
+                (1, group(&[&id(service)])),
+                (4, group(&[&group(&[&id(0x0100), &number(psm)]), &group(&[&id(protocol), &number(a)])])),
+                (5, group(&[&id(0x1002)])),
+                (9, group(&[&group(&[&id(profile), &number(b)])])),
+                (0x311, number(1)),
+            ])
+        })
+        .collect();
+    let (&kind, turn) = (d.first()?, d.get(1..3)?);
+    let body = d.get(5..)?;
+    let wants = |pattern: &[u8], r: &(u32, u16, Vec<(u16, Vec<u8>)>)| {
+        let mut p = pattern;
+        while let Some((&tag, rest)) = p.split_first() {
+            let (n, at) = match tag { 0x19 => (2, 0), 0x1A => (4, 2), 0x1C => (16, 2), _ => return false };
+            let Some(u) = rest.get(at..at + 2) else { return false };
+            let u = (u[0] as u16) << 8 | u[1] as u16;
+            // 0x0100 = L2CAP และ 0x1002 = รายการทั้งหมด: ทุกบริการมี
+            if !(u == r.1 || u == 0x0100 || u == 0x1002) {
+                return false;
+            }
+            p = rest.get(n..).unwrap_or(&[]);
+        }
+        true
+    };
+    let (found, rest) = if kind == 4 {
+        let handle = u32::from_be_bytes(body.get(..4)?.try_into().ok()?);
+        (records.iter().filter(|r| r.0 == handle).collect::<Vec<_>>(), &body[4..])
+    } else {
+        let (pattern, rest) = sequence(body)?;
+        (records.iter().filter(|r| wants(pattern, r)).collect(), rest)
+    };
+    let mut out = vec![kind + 1, turn[0], turn[1], 0, 0];
+    if kind == 2 {
+        let n = found.len() as u8;
+        out.extend_from_slice(&[0, n, 0, n]);
+        found.iter().for_each(|r| out.extend_from_slice(&r.0.to_be_bytes()));
+        out.push(0);
+    } else if matches!(kind, 4 | 6) {
+        let limit = (*rest.first()? as usize) << 8 | *rest.get(1)? as usize;
+        let (asked, more) = sequence(rest.get(2..)?)?;
+        let listed = |n: u16| {
+            let mut a = asked;
+            while let Some((&tag, rest)) = a.split_first() {
+                let size = if tag == 0x0A { 4 } else { 2 };
+                let Some(v) = rest.get(..size) else { return false };
+                let get = |i: usize| (v[i] as u16) << 8 | v[i + 1] as u16;
+                if if size == 4 { (get(0)..=get(2)).contains(&n) } else { get(0) == n } {
+                    return true;
+                }
+                a = &rest[size..];
+            }
+            false
+        };
+        let lists: Vec<Vec<u8>> = found.iter().map(|r| {
+            let parts: Vec<Vec<u8>> = r.2.iter().filter(|(n, _)| listed(*n)).map(|(n, v)| [number(*n), v.clone()].concat()).collect();
+            group(&parts.iter().map(|p| &p[..]).collect::<Vec<_>>())
+        }).collect();
+        let whole = if kind == 4 { lists.into_iter().next().unwrap_or_else(|| group(&[])) } else { group(&lists.iter().map(|l| &l[..]).collect::<Vec<_>>()) };
+        // ยาวเกินที่เขารับ: ส่งทีละท่อน เขาส่งเลขที่ค้างกลับมาถามต่อ
+        let at = if more.first() == Some(&2) { (*more.get(1)? as usize) << 8 | *more.get(2)? as usize } else { 0 };
+        let part = whole.get(at..)?;
+        let part = &part[..part.len().min(limit.max(7)).min(most.max(48) - 12)];
+        out.extend_from_slice(&(part.len() as u16).to_be_bytes());
+        out.extend_from_slice(part);
+        let next = at + part.len();
+        if next < whole.len() { out.extend_from_slice(&[2, (next >> 8) as u8, next as u8]) } else { out.push(0) }
+    } else {
+        return Some(vec![1, turn[0], turn[1], 0, 2, 0, 3]);
+    }
+    let size = (out.len() - 5) as u16;
+    out[3..5].copy_from_slice(&size.to_be_bytes());
+    Some(out)
 }
