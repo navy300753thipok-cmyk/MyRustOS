@@ -180,6 +180,7 @@ pub fn take_frame(reserve: usize) -> Option<u64> {
     if let Some(refs) = heap.refs(frame as usize) {
         refs.store(1, core::sync::atomic::Ordering::Relaxed);
     }
+    FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     Some(frame as u64)
 }
 
@@ -203,7 +204,15 @@ pub fn drop_frame(frame: u64) {
     };
     if refs.fetch_sub(1, core::sync::atomic::Ordering::Relaxed) == 1 {
         unsafe { heap.dealloc(frame as *mut u8, FRAME) };
+        FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
     }
+}
+
+// RAM ที่เป็นเนื้อของโปรแกรมทุกตัวรวมกัน (หน้าที่ใช้ร่วมกันนับครั้งเดียว)
+static FRAMES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn frame_bytes() -> usize {
+    FRAMES.load(core::sync::atomic::Ordering::Relaxed) * PAGE
 }
 
 // (ว่างทั้งหมด, ก้อนใหญ่สุด) สำหรับข้อความตอน panic: ไม่รอกุญแจ เพราะคนถืออาจเป็นคนที่ล่มเอง

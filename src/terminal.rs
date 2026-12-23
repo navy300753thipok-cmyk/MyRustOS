@@ -2368,6 +2368,9 @@ impl Terminal {
             let fs = FS.lock();
             (fs.count(), fs.total_bytes(), fs.cached_bytes())
         };
+        let u = crate::vm::usage();
+        let system = u.total - u.programs - cached - u.free.min(u.total - u.programs - cached);
+        let _ = writeln!(self, "programs {:>10}\nsystem   {:>10}\navailable{:>10}  (free + files that can be read again)", Size(u.programs), Size(system), Size(u.free + cached));
         let (used, total) = crate::swap::usage();
         if total > 0 {
             let _ = writeln!(self, "swap     {:>10}  used of {}", Size(used * 4096), Size(total * 4096));

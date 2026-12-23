@@ -10,7 +10,7 @@
 use crate::spin::SpinLock;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 struct Swap {
     blocks: Vec<(u64, u64)>, // ช่วงของ block บนดิสก์ (เริ่ม, จำนวน) ต่อกันเป็นช่องเรียงกัน
@@ -57,6 +57,12 @@ pub fn start(blocks: Vec<(u64, u64)>) -> bool {
 // (ใช้ไป, ทั้งหมด) เป็นหน้า
 pub fn usage() -> (usize, usize) {
     SWAP.lock().as_ref().map_or((0, 0), |s| (s.used - 1, s.users.len() - 1))
+}
+
+static MOVED: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0)); // หน้าที่เคยอ่านกลับ / เขียนออก ตั้งแต่เปิดเครื่อง
+
+pub fn moved() -> (u64, u64) {
+    (MOVED.0.load(Ordering::Relaxed), MOVED.1.load(Ordering::Relaxed))
 }
 
 pub fn free() -> usize {
@@ -147,6 +153,7 @@ pub fn write(pages: &[(u64, u64)]) -> bool {
         if !crate::storage::raw_blocks(block, &mut data, true) {
             return false;
         }
+        MOVED.1.fetch_add(n as u64, Ordering::Relaxed);
         i += n;
     }
     true
@@ -165,5 +172,6 @@ pub fn read(slot: u64, frames: &[u64]) -> usize {
         // SAFETY: หน้าที่เพิ่งขอมา ยังไม่มีใครเห็น
         unsafe { core::ptr::copy_nonoverlapping(page.as_ptr(), *frame as *mut u8, 4096) };
     }
+    MOVED.0.fetch_add(n as u64, Ordering::Relaxed);
     n
 }

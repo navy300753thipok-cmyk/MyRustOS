@@ -12,7 +12,7 @@ use crate::theme::Tone;
 use crate::keyboard::Key;
 use crate::netsettings::size;
 use crate::tasks::{self, State, TaskInfo};
-use crate::{disk, heap, net, storage, users};
+use crate::{disk, heap, net, storage, users, vm};
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -42,6 +42,9 @@ const BLUE: Tone = Tone(Rgb(64, 156, 255), Rgb(20, 110, 230));
 const PURPLE: Tone = Tone(Rgb(196, 120, 255), Rgb(150, 70, 220));
 const GREEN: Tone = Tone(Rgb(108, 210, 96), Rgb(50, 150, 40));
 const ORANGE: Tone = Tone(Rgb(255, 160, 72), Rgb(214, 110, 20));
+
+const YELLOW: Tone = Tone(Rgb(240, 200, 70), Rgb(200, 150, 0));
+const RED: Tone = Tone(Rgb(255, 96, 88), Rgb(210, 50, 40));
 
 const TABS: [&str; 3] = ["Processes", "Performance", "Details"];
 
@@ -92,6 +95,8 @@ struct Row {
 struct Sample {
     cpu: u32,
     memory: u32, // %
+    pressure: u32, // 0-100 (vm::Usage::pressure)
+    swapping: (u64, u64), // ไบต์ต่อวินาที (อ่านกลับ, เขียนออก)
     disk: (u64, u64), // ไบต์ต่อวินาที (อ่าน, เขียน)
     net: (u64, u64),  // (รับ, ส่ง)
 }
@@ -108,6 +113,7 @@ pub struct TaskManager {
     cores: Vec<u32>,
     history: VecDeque<Sample>,
     last_bytes: Option<((u64, u64), (u64, u64))>,
+    usage: vm::Usage,
     memory: heap::Stats, // อ่านครั้งเดียวต่อวินาที ตอนวาด (หลายคอร์พร้อมกัน) ทุกแถบจึงเห็นเลขเดียวกัน
     up: u64,
     switches: u64,
@@ -115,6 +121,18 @@ pub struct TaskManager {
     last_sample: Option<u64>,
     width: i32,
     height: i32,
+}
+
+// แรมตึงแค่ไหน (คำ, สี): ดูทั้งส่วนที่คืนไม่ได้ และการย้ายเข้าออก swap ที่ทำให้เครื่องช้าจริง
+fn strain(s: &Sample) -> (&'static str, Tone) {
+    let moving = s.swapping.0 + s.swapping.1;
+    match s.pressure {
+        90.. => ("High", RED),
+        75.. if moving > 32 << 20 => ("High", RED),
+        75.. => ("Medium", YELLOW),
+        _ if moving > 4 << 20 => ("Medium", YELLOW),
+        _ => ("Low", GREEN),
+    }
 }
 
 impl TaskManager {
@@ -131,6 +149,7 @@ impl TaskManager {
             cores: Vec::new(),
             history: VecDeque::with_capacity(SAMPLES),
             last_bytes: None,
+            usage: vm::usage(),
             memory: heap::stats(),
             up: 0,
             switches: tasks::switches(),
@@ -157,9 +176,11 @@ impl TaskManager {
     pub fn update(&mut self, now: u64, windows: Vec<WindowInfo>) {
         self.windows = windows;
         self.last_sample = Some(now);
+        let before = self.usage;
         self.read();
         let idle = self.tasks.iter().find(|t| t.name.as_str() == "idle").map_or(100, |t| t.cpu_percent);
         let memory = self.memory;
+        let moved = (self.usage.moved, before.moved);
         let bytes = (disk::traffic(), net::info().map_or((0, 0), |i| (i.rx_bytes, i.tx_bytes)));
         let old = self.last_bytes.replace(bytes).unwrap_or(bytes); // ครั้งแรกยังไม่มีของเทียบ = 0
         let less = |a: (u64, u64), b: (u64, u64)| (a.0.saturating_sub(b.0), a.1.saturating_sub(b.1));
@@ -169,6 +190,8 @@ impl TaskManager {
         self.history.push_back(Sample {
             cpu: 100u32.saturating_sub(idle),
             memory: (memory.used as u64 * 100 / memory.size.max(1) as u64) as u32,
+            pressure: self.usage.pressure(),
+            swapping: less(moved.0, moved.1),
             disk: less(bytes.0, old.0),
             net: less(bytes.1, old.1),
         });
@@ -184,6 +207,7 @@ impl TaskManager {
         // desktop = ทุกอย่างในเคอร์เนลที่ไม่ใช่ของงานอื่น
         let others: usize = self.tasks.iter().filter(|t| t.name.as_str() != "desktop").map(|t| t.memory).sum();
         self.memory = heap::stats();
+        self.usage = vm::usage();
         self.up = crate::pic::ticks() / crate::pic::TIMER_HZ;
         let used = self.memory.used;
         if let Some(t) = self.tasks.iter_mut().find(|t| t.name.as_str() == "desktop") {
@@ -482,8 +506,8 @@ impl TaskManager {
         c.draw_text(b.x + (b.w - text_width("End task")) / 2, b.y + 6, "End task", if on { WHITE } else { crate::theme::FAINT.now() });
     }
 
-    // กราฟเส้นทึบ: values = 0..=1000 (พันส่วนของความสูง)
-    fn plot(&self, c: &mut Canvas, g: Rect, color: Rgb, values: impl Iterator<Item = u32>, detail: bool) {
+    // กราฟเส้นทึบ: values = (0..=1000 พันส่วนของความสูง, สี)
+    fn plot(&self, c: &mut Canvas, g: Rect, color: Rgb, values: impl Iterator<Item = (u32, Rgb)>, detail: bool) {
         c.fill_rect(g, crate::theme::FIELD.now());
         if detail {
             for i in 1..10 {
@@ -495,7 +519,7 @@ impl TaskManager {
         }
         let n = self.history.len() as i32;
         let slots = SAMPLES as i32;
-        for (i, v) in values.enumerate() {
+        for (i, (v, color)) in values.enumerate() {
             let i = i as i32;
             let (left, right) = (g.w * (slots - n + i) / slots, g.w * (slots - n + i + 1) / slots);
             let h = ((g.h - 2) as i64 * v.min(1000) as i64 / 1000) as i32;
@@ -514,11 +538,13 @@ impl TaskManager {
         let value = |s: &Sample, which: usize| -> u32 {
             match which {
                 0 => s.cpu * 10,
-                1 => s.memory * 10,
+                1 => s.pressure * 10,
                 2 => ((s.disk.0 + s.disk.1) * 1000 / disk_peak) as u32,
                 _ => ((s.net.0 + s.net.1) * 1000 / net_peak) as u32,
             }
         };
+        // กราฟของแรมเปลี่ยนสีตามความตึง แบบ Activity Monitor
+        let shade = |s: &Sample, which: usize, color: Rgb| if which == 1 { strain(s).1.now() } else { color };
         let memory = self.memory;
         let cards = [
             ("CPU", BLUE.now(), format!("{}%", last.cpu)),
@@ -532,7 +558,7 @@ impl TaskManager {
             if i == self.graph {
                 c.fill_rect(r, SELECT.now());
             }
-            self.plot(c, Rect::new(r.x + 6, r.y + 10, 58, 42), *color, self.history.iter().map(|s| value(s, i)), false);
+            self.plot(c, Rect::new(r.x + 6, r.y + 10, 58, 42), *color, self.history.iter().map(|s| (value(s, i), shade(s, i, *color))), false);
             c.draw_text(r.x + 72, r.y + 12, name, TEXT.now());
             c.draw_text(r.x + 72, r.y + 32, now, DIM.now());
         }
@@ -548,11 +574,16 @@ impl TaskManager {
         };
         c.draw_text(left + w - text_width(&top), y + TABS_H + 26, &top, DIM.now());
         let cores_h = if self.graph == 0 && self.cores.len() > 1 { 44 } else { 0 };
-        let g = Rect::new(left, y + TABS_H + 46, w, (self.height - TABS_H - 46 - 132 - cores_h).max(60));
-        self.plot(c, g, *color, self.history.iter().map(|s| value(s, self.graph)), true);
+        let below = self.height - TABS_H - 46;
+        let g = Rect::new(left, y + TABS_H + 46, w, if self.graph == 1 { (below - 176) / 2 } else { below - 132 - cores_h }.max(60));
+        self.plot(c, g, *color, self.history.iter().map(|s| (value(s, self.graph), shade(s, self.graph, *color))), true);
         c.draw_text(g.x, g.bottom() + 4, "60 seconds", DIM.now());
         c.draw_text(g.right() - 8, g.bottom() + 4, "0", DIM.now());
         let mut fy = g.bottom() + 26;
+        if self.graph == 1 {
+            self.draw_memory(c, left, fy, w, y + self.height, last);
+            return;
+        }
         if cores_h > 0 {
             // แท่งของแต่ละคอร์
             let n = self.cores.len() as i32;
@@ -575,14 +606,6 @@ impl TaskManager {
                 ("Threads", format!("{}", self.tasks.iter().filter(|t| t.name.as_str() != "idle").map(|t| t.threads).sum::<u32>())),
                 ("Switches", format!("{}/s", self.switch_rate)),
                 ("Up time", format!("{}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60)),
-            ],
-            1 => alloc::vec![
-                ("In use", size(memory.used as u64)),
-                ("Available", size((memory.size - memory.used) as u64)),
-                ("Total", size(memory.size as u64)),
-                ("Most used", size(memory.peak as u64)),
-                ("Blocks", format!("{}", memory.allocations)),
-                ("Largest free", size(memory.largest_free as u64)),
             ],
             2 => {
                 let mut f = alloc::vec![("Read", format!("{}/s", size(last.disk.0))), ("Write", format!("{}/s", size(last.disk.1)))];
@@ -607,11 +630,62 @@ impl TaskManager {
                 f
             }
         };
+        self.draw_facts(c, left, fy, w, &facts);
+    }
+
+    fn draw_facts(&self, c: &mut Canvas, left: i32, fy: i32, w: i32, facts: &[(&str, String)]) {
         for (i, (label, text)) in facts.iter().enumerate() {
             let (col, row) = (i as i32 % 3, i as i32 / 3);
             let fx = left + col * (w / 3);
             c.draw_text(fx, fy + row * 40, label, DIM.now());
             c.draw_text(fx, fy + row * 40 + 17, &crate::desktop::fit_text(text, w / 3 - 8), TEXT.now());
+        }
+    }
+
+    // ใต้กราฟของแรม: แถบว่าแรมไปอยู่ไหน, ตัวเลข, และใครใช้มากที่สุด
+    fn draw_memory(&self, c: &mut Canvas, left: i32, top: i32, w: i32, bottom: i32, last: &Sample) {
+        let u = self.usage;
+        let parts = [("Programs", u.programs, BLUE.now()), ("System", u.system, PURPLE.now()), ("Files", u.files, GREEN.now()), ("Free", u.free, crate::theme::FAINT.now())];
+        let bar = Rect::new(left, top, w, 14);
+        c.fill_rect(bar, BAR.now());
+        let (mut sum, mut from) = (0u64, 0);
+        for (i, (name, bytes, color)) in parts.iter().enumerate() {
+            sum += *bytes as u64;
+            let to = (bar.w as u64 * sum / u.total.max(1) as u64) as i32;
+            if i < 3 {
+                c.fill_rect(Rect::new(bar.x + from, bar.y, to - from, bar.h), *color);
+            }
+            from = to;
+            let lx = left + w * i as i32 / 4;
+            c.fill_rect(Rect::new(lx, top + 23, 9, 9), *color);
+            c.draw_text(lx + 14, top + 19, name, DIM.now());
+            c.draw_text(lx + 14, top + 35, &size(*bytes as u64), TEXT.now());
+        }
+        c.stroke_rect(bar, LINE.now());
+
+        let (word, _) = strain(last);
+        let swap = if u.swap.1 == 0 { String::from("off") } else { size(u.swap.0 as u64) };
+        let facts = [
+            ("Pressure", String::from(word)),
+            ("Available", size(u.available() as u64)),
+            ("Total", size(u.total as u64)),
+            ("Swap used", swap),
+            ("From / to swap", format!("{} / {}", size(last.swapping.0), size(last.swapping.1))),
+            ("Most used", size(self.memory.peak as u64)),
+        ];
+        self.draw_facts(c, left, top + 60, w, &facts);
+
+        let mut list: Vec<&TaskInfo> = self.tasks.iter().filter(|t| t.name.as_str() != "idle" && !matches!(t.state, State::Done(_))).collect();
+        list.sort_by_key(|t| (core::cmp::Reverse(t.memory), t.id));
+        let head = top + 142;
+        for (i, t) in list.iter().take(((bottom - head - 6) / 19).max(0) as usize).enumerate() {
+            let ry = head + i as i32 * 19;
+            let name = if t.name.as_str() == "desktop" { "System and built-in apps" } else { t.name.as_str() };
+            let share = (t.memory as u64 * 1000 / u.total.max(1) as u64) as i32;
+            c.fill_rect(Rect::new(left, ry - 1, (w * share / 1000).max(2), 17), SELECT.now());
+            c.draw_text(left + 4, ry, name, TEXT.now());
+            let text = size(t.memory as u64);
+            c.draw_text(left + w - text_width(&text) - 4, ry, &text, TEXT.now());
         }
     }
 }

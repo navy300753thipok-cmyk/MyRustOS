@@ -1334,6 +1334,52 @@ pub fn reclaim(want: usize) -> bool {
     false
 }
 
+// ---------- RAM ไปอยู่ที่ไหน (Task Manager และคำสั่ง free) ----------
+
+#[derive(Clone, Copy, Default)]
+pub struct Usage {
+    pub total: usize,
+    pub programs: usize, // เนื้อของโปรแกรม
+    pub files: usize,    // เนื้อไฟล์ที่จำไว้ ทิ้งได้เมื่อมีคนต้องใช้
+    pub system: usize,   // เคอร์เนล หน้าจอ และที่เหลือ
+    pub free: usize,
+    pub swap: (usize, usize), // (ใช้, ทั้งหมด) ไบต์
+    pub moved: (u64, u64),    // ไบต์ที่ (อ่านกลับ, เขียนออก) ตั้งแต่เปิดเครื่อง
+}
+
+impl Usage {
+    pub fn available(&self) -> usize {
+        self.free + self.files
+    }
+
+    // แรมตึงแค่ไหน 0-100: ส่วนที่คืนให้ใครไม่ได้ทันที
+    pub fn pressure(&self) -> u32 {
+        100 - (self.available() as u64 * 100 / self.total.max(1) as u64).min(100) as u32
+    }
+}
+
+// การนับเนื้อไฟล์ต้องไล่ทุกไฟล์และถือกุญแจ FS จึงให้ keeper นับไว้ให้ คนถาม (desktop) ไม่ต้องรอใคร
+static FILES: AtomicUsize = AtomicUsize::new(0);
+static ASKED: AtomicU64 = AtomicU64::new(0); // มีคนถามล่าสุดเมื่อ tick ไหน (ไม่มีใครดู = ไม่ต้องนับ)
+
+pub fn usage() -> Usage {
+    ASKED.store(crate::pic::ticks().max(1), Ordering::Relaxed);
+    let heap = crate::heap::stats();
+    let programs = crate::heap::frame_bytes().min(heap.used);
+    let files = FILES.load(Ordering::Relaxed).min(heap.used - programs);
+    let (used, total) = crate::swap::usage();
+    let moved = crate::swap::moved();
+    Usage {
+        total: heap.size,
+        programs,
+        files,
+        system: heap.used - programs - files,
+        free: heap.size - heap.used,
+        swap: (used * PAGE as usize, total * PAGE as usize),
+        moved: (moved.0 * PAGE, moved.1 * PAGE),
+    }
+}
+
 // ก่อนสร้างงานใหม่: ต้องมีที่ติดกันพอสำหรับ stack ของเคอร์เนล (RAM ใกล้เต็ม = เก็บคืนก่อน ไม่ใช่บอกว่า fork ไม่ได้)
 pub fn room_for_task(stack: usize) {
     for _ in 0..4 {
@@ -1348,7 +1394,14 @@ pub fn room_for_task(stack: usize) {
 // งานเบื้องหลัง: เก็บ RAM คืนก่อนที่ใครจะต้องรอ (kswapd ของ Linux)
 pub fn keeper() -> ! {
     let mut swap_wanted = true;
+    let mut counted = 0;
     loop {
+        let (now, asked) = (crate::pic::ticks(), ASKED.load(Ordering::Relaxed));
+        if asked != 0 && now < asked + 3 * crate::pic::TIMER_HZ && now >= counted + crate::pic::TIMER_HZ / 2 {
+            counted = now;
+            let bytes = crate::fs::FS.lock().cached_bytes();
+            FILES.store(bytes, Ordering::Relaxed);
+        }
         // ดิสก์ที่เข้ารหัสพร้อมใช้หลังใส่รหัสผ่าน จึงลองจนกว่าจะพร้อม
         if swap_wanted && crate::storage::ready() {
             swap_wanted = false;
