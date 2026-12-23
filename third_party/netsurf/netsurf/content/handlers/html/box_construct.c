@@ -307,6 +307,9 @@ box_get_style(html_content *c,
 }
 
 
+static void
+box_text_transform(char *s, unsigned int len, enum css_text_transform_e tt); /* myos */
+
 /**
  * Construct the box required for a generated element.
  *
@@ -324,42 +327,133 @@ box_construct_generate(dom_node *n,
 		       struct box *box,
 		       const css_computed_style *style)
 {
-	struct box *gen = NULL;
-	enum css_display_e computed_display;
-	const css_computed_content_item *c_item;
+	/* myos: only did empty blocks. Now with text, inside of blocks and of lines */
+	const css_computed_content_item *item = NULL;
+	struct box *gen, *line = NULL, *at = box;
+	char text[512];
+	size_t length = 0;
+	uint8_t display, position, side;
+	bool block, inside;
 
-	/* Nothing to generate if the parent box is not a block */
-	if (box->type != BOX_BLOCK)
+	if (style == NULL || box->type == BOX_NONE || box->type == BOX_BR || box->type == BOX_TABLE ||
+			box->type == BOX_TABLE_ROW || box->type == BOX_TABLE_ROW_GROUP ||
+			css_computed_content(style, &item) != CSS_CONTENT_SET || item == NULL)
+		return;
+	display = ns_computed_display_static(style);
+	if (display == CSS_DISPLAY_NONE)
 		return;
 
-	/* To determine if an element has a pseudo element, we select
-	 * for it and test to see if the returned style's content
-	 * property is set to normal. */
-	if (style == NULL ||
-			css_computed_content(style, &c_item) ==
-			CSS_CONTENT_NORMAL) {
-		/* No pseudo element */
-		return;
+	for (; item->type != CSS_COMPUTED_CONTENT_NONE; item++) {
+		const char *add = "";
+		size_t size = 0;
+		dom_string *name = NULL, *value = NULL;
+
+		if (item->type == CSS_COMPUTED_CONTENT_STRING && item->data.string != NULL) {
+			add = lwc_string_data(item->data.string);
+			size = lwc_string_length(item->data.string);
+		} else if (item->type == CSS_COMPUTED_CONTENT_ATTR && item->data.attr != NULL &&
+				dom_string_create_interned((const uint8_t *)lwc_string_data(item->data.attr),
+					lwc_string_length(item->data.attr), &name) == DOM_NO_ERR) {
+			dom_element_get_attribute(n, name, &value);
+			dom_string_unref(name);
+			if (value != NULL)
+				add = dom_string_data(value), size = dom_string_byte_length(value);
+		} else if (item->type == CSS_COMPUTED_CONTENT_OPEN_QUOTE) {
+			add = "\342\200\234", size = 3;
+		} else if (item->type == CSS_COMPUTED_CONTENT_CLOSE_QUOTE) {
+			add = "\342\200\235", size = 3;
+		}
+		if (size > sizeof(text) - length) {
+			size = sizeof(text) - length;
+			while (size > 0 && ((unsigned char)add[size] & 0xc0) == 0x80)
+				size--;
+		}
+		for (size_t i = 0; i < size; i++)
+			text[length++] = (unsigned char)add[i] < 0x20 ? ' ' : add[i];
+		if (value != NULL)
+			dom_string_unref(value);
 	}
 
-	/* create box for this element */
-	computed_display = ns_computed_display(style, box_is_root(n));
-	if (computed_display == CSS_DISPLAY_BLOCK ||
-			computed_display == CSS_DISPLAY_TABLE) {
-		/* currently only support block level boxes */
+	position = css_computed_position(style);
+	side = css_computed_float(style);
+	block = display != CSS_DISPLAY_INLINE && display != CSS_DISPLAY_INLINE_BLOCK && display != CSS_DISPLAY_INLINE_TABLE &&
+		display != CSS_DISPLAY_INLINE_FLEX && display != CSS_DISPLAY_INLINE_GRID;
+	if (box->type == BOX_FLEX || box->type == BOX_INLINE_FLEX || ns_computed_display_static(box->style) == CSS_DISPLAY_GRID ||
+			ns_computed_display_static(box->style) == CSS_DISPLAY_INLINE_GRID)
+		block = true, side = CSS_FLOAT_NONE;
+	inside = display == CSS_DISPLAY_INLINE && position != CSS_POSITION_ABSOLUTE && position != CSS_POSITION_FIXED &&
+		side != CSS_FLOAT_LEFT && side != CSS_FLOAT_RIGHT && !block;
+	if (inside && length == 0)
+		return;
 
-		/** \todo Not wise to drop const from the computed style */
-		gen = box_create(NULL, (css_computed_style *) style,
-				false, NULL, NULL, NULL, NULL, content->bctx);
-		if (gen == NULL) {
+	if (box->type == BOX_INLINE) { /* what belongs to it stands behind it in the same line */
+		line = box->parent;
+		if (line == NULL || line->type != BOX_INLINE_CONTAINER)
 			return;
+		if (block && side != CSS_FLOAT_LEFT && side != CSS_FLOAT_RIGHT)
+			block = false; /* a block in the middle of a line: close enough */
+		if (line->parent != NULL && line->parent->last != line && line->parent->last->type == BOX_INLINE_CONTAINER)
+			line = line->parent->last;
+	} else if (!block || side == CSS_FLOAT_LEFT || side == CSS_FLOAT_RIGHT) {
+		line = box->last != NULL && box->last->type == BOX_INLINE_CONTAINER ? box->last : NULL;
+		if (line == NULL) {
+			line = box_create(NULL, NULL, false, NULL, NULL, NULL, NULL, content->bctx);
+			if (line == NULL)
+				return;
+			line->type = BOX_INLINE_CONTAINER;
+			box_add_child(box, line);
 		}
+	}
+	if (line != NULL)
+		at = line;
+	if (side == CSS_FLOAT_LEFT || side == CSS_FLOAT_RIGHT) {
+		struct box *flt = box_create(NULL, NULL, false, box->href, box->target, box->title, NULL, content->bctx);
+		if (flt == NULL)
+			return;
+		flt->type = side == CSS_FLOAT_LEFT ? BOX_FLOAT_LEFT : BOX_FLOAT_RIGHT;
+		box_add_child(line, flt);
+		at = flt;
+		block = true;
+	}
 
-		/* set box type from computed display */
-		gen->type = box_map[ns_computed_display(
-				style, box_is_root(n))];
-
-		box_add_child(box, gen);
+	/** \todo Not wise to drop const from the computed style */
+	gen = box_create(NULL, (css_computed_style *) style, false, box->href, box->target, box->title, NULL, content->bctx);
+	if (gen == NULL)
+		return;
+	gen->type = inside ? BOX_INLINE : block ? BOX_BLOCK : BOX_INLINE_BLOCK;
+	box_add_child(at, gen);
+	if (length > 0) {
+		struct box *t, *end;
+		if (!inside) {
+			at = box_create(NULL, NULL, false, NULL, NULL, NULL, NULL, content->bctx);
+			if (at == NULL)
+				return;
+			at->type = BOX_INLINE_CONTAINER;
+			box_add_child(gen, at);
+		}
+		t = box_create(NULL, (css_computed_style *) style, false, box->href, box->target, box->title, NULL, content->bctx);
+		if (t == NULL)
+			return;
+		t->type = BOX_TEXT;
+		t->text_owner = dom_node_ref(n);
+		if (length > 1 && text[length - 1] == ' ') {
+			t->space = UNKNOWN_WIDTH;
+			length--;
+		}
+		t->text = talloc_strndup(content->bctx, text, length);
+		t->length = t->text != NULL ? length : 0;
+		if (t->text != NULL && css_computed_text_transform(style) != CSS_TEXT_TRANSFORM_NONE)
+			box_text_transform(t->text, t->length, css_computed_text_transform(style));
+		box_add_child(at, t);
+		if (inside) {
+			end = box_create(NULL, (css_computed_style *) style, false, box->href, box->target, box->title, NULL, content->bctx);
+			if (end == NULL)
+				return;
+			end->type = BOX_INLINE_END;
+			box_add_child(at, end);
+			gen->inline_end = end;
+			end->inline_end = gen;
+		}
 	}
 }
 
@@ -629,7 +723,7 @@ box_construct_element(struct box_construct_ctx *ctx, bool *convert_children)
 	}
 
 	/* Handle the :before pseudo element */
-	if (!(box->flags & IS_REPLACED)) {
+	if (!(box->flags & IS_REPLACED) && box->type != BOX_INLINE) { /* myos: a line has to be there first */
 		box_construct_generate(ctx->n, ctx->content, box,
 				box->styles->styles[CSS_PSEUDO_ELEMENT_BEFORE]);
 	}
@@ -732,6 +826,9 @@ box_construct_element(struct box_construct_ctx *ctx, bool *convert_children)
 		assert(props.inline_container != NULL);
 
 		box_add_child(props.inline_container, box);
+		if (box->type == BOX_INLINE && !(box->flags & IS_REPLACED)) /* myos */
+			box_construct_generate(ctx->n, ctx->content, box,
+				box->styles->styles[CSS_PSEUDO_ELEMENT_BEFORE]);
 	} else {
 		if (ns_computed_display(box->style, props.node_is_root) ==
 				CSS_DISPLAY_LIST_ITEM) {
@@ -801,8 +898,15 @@ static void box_construct_element_after(dom_node *n, html_content *content)
 		if (err != DOM_NO_ERR)
 			return;
 
+		/* myos: <i class="icon"></i> has only what ::before says */
+		if (box->type == BOX_INLINE && !(box->flags & IS_REPLACED)) {
+			box_construct_generate(n, content, box,
+				box->styles->styles[CSS_PSEUDO_ELEMENT_AFTER]);
+			has_children |= box->next != NULL;
+		}
+
 		if (has_children == false ||
-				(box->flags & CONVERT_CHILDREN) == 0) {
+				((box->flags & CONVERT_CHILDREN) == 0 && box->next == NULL)) {
 			/* No children, or didn't want children converted */
 			return;
 		}

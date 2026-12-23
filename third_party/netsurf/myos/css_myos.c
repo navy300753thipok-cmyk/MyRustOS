@@ -788,6 +788,7 @@ struct myos_css {
 	struct arena arena;
 	struct buf imports;
 	struct rule *first, **last;
+	struct rule *faces, **last_face; /* @font-face */
 	struct rule *properties; /* @property: a value for everything that is not set */
 	bool uses;
 };
@@ -1334,6 +1335,18 @@ static void read_rules(struct myos_css *css, struct str text, const struct place
 			while (open < rest.n && rest.p[open] != '(') open++;
 			if (starts(from(rest, open >= 5 ? open - 5 : 0), "style(") || open == rest.n || !media(a, from(rest, open), where->media, &inner.media))
 				continue;
+		} else if (is(name, "@font-face")) {
+			struct place none = { S(""), NULL, 0, 20 };
+			struct rule **last = css->last, *mine = NULL;
+			css->last = &mine;
+			read_block(css, body, NULL, 0, &none);
+			css->last = last;
+			*last = NULL;
+			if (mine != NULL) {
+				*css->last_face = mine;
+				css->last_face = &mine->next;
+			}
+			continue;
 		} else if (is(name, "@property")) {
 			struct str *kept = take(a, sizeof(struct str));
 			struct place none = { S(""), NULL, 0, 20 };
@@ -1351,7 +1364,7 @@ static void read_rules(struct myos_css *css, struct str text, const struct place
 			}
 			continue;
 		} else if (!is(name, "@layer") && !is(name, "@scope") && !is(name, "@starting-style-off")) {
-			continue; /* @font-face, @keyframes, @page ... */
+			continue; /* @keyframes, @page ... */
 		}
 		if (where->parent_count > 0) {
 			/* @media inside a rule: its declarations belong to that rule */
@@ -1369,6 +1382,7 @@ struct myos_css *myos_css_parse(const char *text, size_t length)
 	if (css == NULL)
 		return NULL;
 	css->last = &css->first;
+	css->last_face = &css->faces;
 	/* our own copy without comments; everything else points into it */
 	char *copy = take(&css->arena, length + 1);
 	if (copy == NULL) {
@@ -1908,6 +1922,13 @@ static void write_decl(struct out *o, struct str name, struct str v)
 		if (starts(name, ignored[i]) && !is(name, "-webkit-mask-image") && !is(name, "-webkit-mask") && !is(name, "content"))
 			return;
 
+	if (is(name, "content")) { /* "x" / "what it means for people who cannot see it" */
+		for (size_t i = 0; i < v.n; i = skip(v.p, v.n, i))
+			if (v.p[i] == '/') {
+				v = trim((struct str){ v.p, i });
+				break;
+			}
+	}
 	if (starts(name, "animation")) {
 		if (!is(v, "none")) o->animated = true;
 		return;
@@ -2307,6 +2328,7 @@ char *myos_css_inline(const char *text, size_t length, const struct myos_vars *v
 	if (css == NULL)
 		return NULL;
 	css->last = &css->first;
+	css->last_face = &css->faces;
 	struct str copy = keep(&css->arena, text, length);
 	struct place top = { S(""), NULL, 0, 20 }; /* no nested rules in here */
 	if (copy.p != NULL) {
@@ -2379,6 +2401,20 @@ unsigned long long myos_vars_hash(const struct myos_vars *vars)
 	EAT(with, sizeof(with));
 	return h;
 #undef EAT
+}
+
+/* every @font-face, see webfonts_myos.h */
+void myos_css_faces(const struct myos_css *css, const char *base, void (*found)(void *pw, const struct myos_face_rule *rule), void *pw)
+{
+	static const char *names[5] = { "font-family", "src", "font-weight", "font-style", "unicode-range" };
+	for (const struct rule *r = css->faces; r != NULL; r = r->next) {
+		struct myos_face_rule out = { .base = base };
+		for (int i = 0; i < r->decl_count; i++)
+			for (int k = 0; k < 5; k++)
+				if (is(r->decls[i].name, names[k]) && !(k == 1 && !contains(r->decls[i].value, "url(")))
+					out.text[k] = r->decls[i].value.p, out.length[k] = r->decls[i].value.n;
+		found(pw, &out);
+	}
 }
 
 /* Everything that looks different under the pointer: tells found() the part of the selector that has :hover, without it

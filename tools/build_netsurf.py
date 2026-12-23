@@ -353,7 +353,8 @@ def generate_netsurf():
     web = p("myos", "font_web.bin")
     data = open(web, "rb").read()
     text = (f'#define FONT_WEB_BIN "{web.replace(chr(92), "/")}"\n#define FONT_WEB_COUNT {int.from_bytes(data[:4], "little")}\n'
-            f"/* {hashlib.sha256(data).hexdigest()} */\n")
+            f"/* {hashlib.sha256(data).hexdigest()} */\n"
+            f'#define BROTLI_BIN "{p("myos", "brotli.bin").replace(chr(92), "/")}"\n')
     header = os.path.join(GEN, "font-path.h")
     if not os.path.exists(header) or open(header).read() != text:
         with open(header, "w") as f:
@@ -461,7 +462,7 @@ def netsurf_sources():
     src += [os.path.join(GEN, f"image-{name}.c") for name in FB_IMAGES]
     src += [os.path.join(GEN, "font-ns-sans.c")]
     src += [p("myos", f) for f in ("fetch_myos.c", "main_myos.c", "zlib_myos.c", "image_myos.c", "relayout_myos.c",
-                                       "thai_myos.c", "address_myos.c", "font_myos.c",
+                                       "thai_myos.c", "address_myos.c", "font_myos.c", "webfont_myos.c", "webfonts_myos.c",
                                        "download_myos.c", "css_myos.c", "csspage_myos.c", "grid_myos.c", "paint_myos.c",
                                        "svg_myos.c", "svgdraw_myos.c")]
     return src

@@ -34,6 +34,8 @@ char *myos_css_inline(const char *text, size_t length, const struct myos_vars *v
 void myos_css_viewport(int width, int height);
 
 unsigned long long myos_vars_hash(const struct myos_vars *vars);
+struct myos_face_rule { const char *base; const char *text[5]; size_t length[5]; }; /* font-family, src, font-weight, font-style, unicode-range */
+void myos_css_faces(const struct myos_css *css, const char *base, void (*found)(void *pw, const struct myos_face_rule *rule), void *pw);
 void myos_css_live(const struct myos_css *css, void (*found)(void *pw, const char *text, size_t length, bool shows, int kind), void *pw);
 char *myos_css_variable(const char *name, size_t length, const struct myos_vars *vars);
 /* matchMedia() and CSS.supports() */

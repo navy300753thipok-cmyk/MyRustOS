@@ -20,6 +20,7 @@
 #include "myos/css_myos.h"
 #include "myos/csspage_myos.h"
 #include "myos/selector_myos.h"
+#include "myos/webfonts_myos.h"
 
 /* a sheet written for this page, with the ones it imports. Used by the next version of the page too when the custom
    properties are still the same: writing the four megabytes of YouTube takes half a second */
@@ -67,6 +68,7 @@ static void drop(struct myos_page *p)
 
 void myos_page_free(struct html_content *c)
 {
+	webfonts_forget(c);
 	drop(c->myos_page);
 	c->myos_page = NULL;
 }
@@ -294,6 +296,11 @@ void myos_page_prepare(struct html_content *c)
 			nscss_collect_vars(c->stylesheets[i].sheet, p->vars);
 	}
 	free(order);
+	webfonts_begin(c);
+	for (unsigned int i = STYLESHEET_START; i < c->stylesheet_count; i++)
+		if (usable(&c->stylesheets[i]))
+			nscss_faces(c->stylesheets[i].sheet, webfonts_add, c);
+	webfonts_end(c);
 	p->vars_hash = myos_vars_hash(p->vars);
 	for (unsigned int i = STYLESHEET_START; i < c->stylesheet_count; i++) {
 		struct content *content;

@@ -523,6 +523,21 @@ bool nscss_uses_vars(hlcache_handle *h)
 }
 
 /* exported interface documented in netsurf/css.h */
+/* myos: the @font-face rules, with the address their src is relative to */
+void nscss_faces(hlcache_handle *h, void (*found)(void *pw, const struct myos_face_rule *rule), void *pw)
+{
+	struct content_css_data *c = css_data(h);
+	const char *url = "";
+
+	if (c == NULL)
+		return;
+	for (uint32_t i = 0; i < c->import_count; i++)
+		nscss_faces(c->imports[i].c, found, pw);
+	css_stylesheet_get_url(c->sheet, &url);
+	if (c->myos != NULL)
+		myos_css_faces(c->myos, url, found, pw);
+}
+
 /* myos: rules with :hover or :focus, see myos_css_live() */
 void nscss_live(hlcache_handle *h, void (*found)(void *pw, const char *text, size_t length, bool shows, int kind), void *pw)
 {

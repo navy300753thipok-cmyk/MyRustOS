@@ -27,6 +27,8 @@
 #include "framebuffer/gui.h"
 #include "framebuffer/font.h"
 #include "myos/font_myos.h"
+#include "myos/webfont_myos.h"
+#include "myos/webfonts_myos.h"
 #include "font-path.h" /* FONT_WEB_BIN, FONT_WEB_COUNT */
 
 __asm__(".section .rodata.font_web,\"a\"\n.balign 4\n.globl font_web\nfont_web:\n.incbin \"" FONT_WEB_BIN "\"\n.previous\n");
@@ -58,7 +60,8 @@ void smooth_init(void)
 
 bool smooth_font(const plot_font_style_t *fstyle)
 {
-	return wanted && fstyle->family != PLOT_FONT_FAMILY_MONOSPACE;
+	return wanted && (fstyle->family != PLOT_FONT_FAMILY_MONOSPACE || (fstyle->web != 0 &&
+		webfonts_ready(fstyle->web, fstyle->weight, (fstyle->flags & (FONTF_ITALIC | FONTF_OBLIQUE)) != 0)));
 }
 
 /* ---------- letters ---------- */
@@ -97,7 +100,7 @@ static const struct letter *letter_of(int bold, uint32_t code)
 	return NULL;
 }
 
-struct made { uint32_t key; int16_t x, y, w, h; uint8_t *dots; };
+struct made { uint64_t key; int16_t x, y, w, h; uint8_t *dots; };
 #define SLOTS 8192 /* a power of 2 */
 static struct made cache[SLOTS];
 static int cached;
@@ -183,13 +186,15 @@ static void make(struct made *m, const struct letter *l, const struct look *k, f
 	cached_bytes += w * h;
 }
 
-static void draw(const struct letter *l, const struct look *k, float x, int y)
+/* l, or a letter of a font that came with the page */
+static void draw(const struct letter *l, const struct webfonts_pick *web, const struct look *k, float x, int y)
 {
 	int quarter = (int)floorf(x * 4 + 0.5f); /* letters stand on quarters of a pixel */
 	int whole = quarter >> 2, part = quarter & 3;
-	uint32_t index = l - (const struct letter *)(font_web + k->bold * FACE + 4);
-	uint32_t key = (index << 16 | (uint32_t)(k->px * 16) << 4 | part << 2 | k->italic << 1 | k->bold) + 1;
-	uint32_t slot = (key * 2654435761u) >> 19;
+	uint32_t index = web != NULL ? (uint32_t)web->letter : (uint32_t)(l - (const struct letter *)(font_web + k->bold * FACE + 4));
+	int italic = web != NULL ? web->slant : k->italic, bold = web != NULL ? web->bold : k->bold;
+	uint64_t key = ((uint64_t)(web != NULL ? web->id : 0) << 32 | index << 16 | (uint32_t)(k->px * 16) << 4 | part << 2 | italic << 1 | bold) + 1;
+	uint32_t home = (((uint32_t)key ^ (uint32_t)(key >> 32) * 40503u) * 2654435761u) >> 19, slot = home;
 	while (cache[slot].key != 0 && cache[slot].key != key)
 		slot = (slot + 1) % SLOTS;
 	struct made *m = &cache[slot];
@@ -200,11 +205,19 @@ static void draw(const struct letter *l, const struct look *k, float x, int y)
 			memset(cache, 0, sizeof cache);
 			cached = 0;
 			cached_bytes = 0;
-			m = &cache[(key * 2654435761u) >> 19];
+			m = &cache[home];
 		}
 		m->key = key;
 		cached++;
-		make(m, l, k, part / 4.0f);
+		if (web != NULL) {
+			int wx, wy, ww, wh;
+			m->dots = webfont_picture(web->font, web->letter, k->px, part / 4.0f, web->slant ? 0.2f : 0, web->bold ? k->px / 24 : 0, &wx, &wy, &ww, &wh);
+			m->x = wx, m->y = wy, m->w = ww, m->h = wh;
+			if (m->dots != NULL)
+				cached_bytes += (size_t)ww * wh;
+		} else {
+			make(m, l, k, part / 4.0f);
+		}
 	}
 	if (m->dots == NULL)
 		return;
@@ -243,14 +256,36 @@ static float put(const struct look *k, const struct letter *l, bool show, float 
 	if (l == NULL)
 		return 0;
 	if (show)
-		draw(l, k, x + dx / 4.0f * k->scale, y + (int)floorf(dy / 4.0f * k->scale + 0.5f));
+		draw(l, NULL, k, x + dx / 4.0f * k->scale, y + (int)floorf(dy / 4.0f * k->scale + 0.5f));
 	return l->advance / 64.0f * k->scale;
 }
 
 /* the letter at byte *i (moves *i behind it): its width; drawn at x on line y if show */
 static float cluster(const struct look *k, const char *text, size_t length, size_t *i, bool show, float x, int y)
 {
+	size_t start = *i;
 	uint32_t c = next_char(text, length, i);
+	struct webfonts_pick web;
+	/* Thai stays in our own font: its marks need tables that we only have for that one */
+	if (k->style->web != 0 && c >= 0x20 && !(c >= 0xe00 && c <= 0xe7f) && webfonts_pick(k->style->web, k->style->weight, k->italic, c, &web)) {
+		if (webfont_joins(web.font) && c > 0x20) { /* icon fonts: "menu" is one picture */
+			int letters[32], count = 0, used = 0;
+			size_t at[33], look = start;
+			while (count < 32 && look < length && (unsigned char)text[look] > 0x20) {
+				at[count] = look;
+				letters[count++] = webfont_letter(web.font, next_char(text, length, &look));
+			}
+			at[count] = look;
+			int joined = count > 1 ? webfont_join(web.font, letters, count, &used) : 0;
+			if (joined != 0) {
+				web.letter = joined;
+				*i = at[used];
+			}
+		}
+		if (show && c > 0x20)
+			draw(NULL, &web, k, x, y);
+		return webfont_width(web.font, web.letter) * k->px;
+	}
 	if (c > 0x20 && c < 0x7f) /* most of the web */
 		return put(k, letter_of(k->bold, c), show, x, y, 0, 0);
 	if (c <= 0x20 || c == 0xa0 || c == 0x202f)

@@ -22,6 +22,7 @@
  * HTML internal font handling implementation.
  */
 
+#include "myos/webfonts_myos.h"
 #include "utils/nsoption.h"
 #include "netsurf/plot_style.h"
 #include "css/utils.h"
@@ -145,6 +146,7 @@ void font_plot_style_from_css(
 	fstyle->family = plot_font_generic_family(
 			css_computed_font_family(css, &families));
 	fstyle->families = families;
+	fstyle->web = webfonts_stack(families); /* myos */
 
 	css_computed_font_size(css, &length, &unit);
 	fstyle->size = FIXTOINT(FMUL(css_unit_font_size_len2pt(css,
