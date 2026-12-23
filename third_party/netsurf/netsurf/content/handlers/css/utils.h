@@ -37,10 +37,10 @@ static inline uint8_t ns_computed_display(
 
 	switch (value) {
 	case CSS_DISPLAY_GRID:
-		return CSS_DISPLAY_BLOCK;
+		return CSS_DISPLAY_GRID; /* myos: myos/grid_myos.c */
 
 	case CSS_DISPLAY_INLINE_GRID:
-		return CSS_DISPLAY_INLINE_BLOCK;
+		return CSS_DISPLAY_INLINE_GRID;
 
 	default:
 		break;
@@ -60,10 +60,10 @@ static inline uint8_t ns_computed_display_static(
 
 	switch (value) {
 	case CSS_DISPLAY_GRID:
-		return CSS_DISPLAY_BLOCK;
+		return CSS_DISPLAY_GRID; /* myos: myos/grid_myos.c */
 
 	case CSS_DISPLAY_INLINE_GRID:
-		return CSS_DISPLAY_INLINE_BLOCK;
+		return CSS_DISPLAY_INLINE_GRID;
 
 	default:
 		break;

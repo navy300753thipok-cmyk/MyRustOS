@@ -44,6 +44,7 @@
 #include "html/box.h"
 #include "html/box_manipulate.h"
 #include "html/box_construct.h"
+#include "myos/csspage_myos.h"
 #include "html/box_special.h"
 #include "html/box_normalise.h"
 #include "html/form_internal.h"
@@ -110,8 +111,8 @@ static const box_type box_map[] = {
 	BOX_NONE,            /* CSS_DISPLAY_NONE */
 	BOX_FLEX,            /* CSS_DISPLAY_FLEX */
 	BOX_INLINE_FLEX,     /* CSS_DISPLAY_INLINE_FLEX */
-	BOX_BLOCK,           /* CSS_DISPLAY_GRID */
-	BOX_INLINE_BLOCK,    /* CSS_DISPLAY_INLINE_GRID */
+	BOX_FLEX,            /* CSS_DISPLAY_GRID (myos: see myos/grid_myos.c) */
+	BOX_INLINE_FLEX,     /* CSS_DISPLAY_INLINE_GRID */
 };
 
 
@@ -266,13 +267,16 @@ box_get_style(html_content *c,
 	}
 
 	if (s != NULL) {
-		inline_style = nscss_create_inline_style(
-				(const uint8_t *) dom_string_data(s),
-				dom_string_byte_length(s),
-				c->encoding,
+		size_t size; /* myos */
+		char *text = myos_page_inline(c, dom_string_data(s), dom_string_byte_length(s), &size);
+
+		inline_style = text == NULL ? NULL : nscss_create_inline_style(
+				(const uint8_t *) text, size,
+				"UTF-8",
 				nsurl_access(c->base_url),
 				c->quirks != DOM_DOCUMENT_QUIRKS_MODE_NONE);
 
+		free(text);
 		dom_string_unref(s);
 
 		if (inline_style == NULL)
@@ -603,6 +607,7 @@ box_construct_element(struct box_construct_ctx *ctx, bool *convert_children)
 			case BOX_INLINE_FLEX:
 				box->type = BOX_FLEX;
 				break;
+			case BOX_INLINE: /* myos: <span>, <a> ... are items of their own */
 			case BOX_INLINE_BLOCK:
 				box->type = BOX_BLOCK;
 				break;

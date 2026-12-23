@@ -40,10 +40,22 @@
 #include "framebuffer/framebuffer.h"
 #include "framebuffer/font.h"
 #include "myos/font_myos.h"
+#include "myos/paint_myos.h"
 #include "framebuffer/bitmap.h"
 
 /* netsurf framebuffer library handle */
 static nsfb_t *nsfb;
+
+/* myos: exported interface documented in myos/paint_myos.h */
+static bool clipped_out; /* the clip rectangle is empty: draw nothing */
+
+nsfb_t *framebuffer_target(void)
+{
+	return clipped_out ? NULL : nsfb;
+}
+
+/* myos: colours of pages are (1-A)BGR; those of the toolbar are ABGR, and always solid */
+#define SEE_THROUGH(c) (((c) & 0xff000000) != 0 && ((c) & 0xff000000) != 0xff000000)
 
 
 /**
@@ -63,9 +75,9 @@ framebuffer_plot_clip(const struct redraw_context *ctx, const struct rect *clip)
 	nsfb_clip.x1 = clip->x1;
 	nsfb_clip.y1 = clip->y1;
 
-	if (!nsfb_plot_set_clip(nsfb, &nsfb_clip)) {
-		return NSERROR_INVALID;
-	}
+	/* myos: nothing of it on the screen is not an error (that would end the drawing of the whole page) */
+	clipped_out = clip->x0 >= clip->x1 || clip->y0 >= clip->y1 ||
+			!nsfb_plot_set_clip(nsfb, &nsfb_clip);
 	return NSERROR_OK;
 }
 
@@ -91,8 +103,10 @@ framebuffer_plot_arc(const struct redraw_context *ctx,
 	       const plot_style_t *style,
 	       int x, int y, int radius, int angle1, int angle2)
 {
+	if (clipped_out)
+		return NSERROR_OK;
 	if (!nsfb_plot_arc(nsfb, x, y, radius, angle1, angle2, style->fill_colour)) {
-		return NSERROR_INVALID;
+		return NSERROR_OK; /* myos: outside the clip rectangle */
 	}
 	return NSERROR_OK;
 }
@@ -115,6 +129,8 @@ framebuffer_plot_disc(const struct redraw_context *ctx,
 		const plot_style_t *style,
 		int x, int y, int radius)
 {
+	if (clipped_out)
+		return NSERROR_OK;
 	nsfb_bbox_t ellipse;
 	ellipse.x0 = x - radius;
 	ellipse.y0 = y - radius;
@@ -148,6 +164,8 @@ framebuffer_plot_line(const struct redraw_context *ctx,
 		const plot_style_t *style,
 		const struct rect *line)
 {
+	if (clipped_out)
+		return NSERROR_OK;
 	nsfb_bbox_t rect;
 	nsfb_plot_pen_t pen;
 
@@ -195,6 +213,8 @@ framebuffer_plot_rectangle(const struct redraw_context *ctx,
 		     const plot_style_t *style,
 		     const struct rect *nsrect)
 {
+	if (clipped_out)
+		return NSERROR_OK;
 	nsfb_bbox_t rect;
 	bool dotted = false;
 	bool dashed = false;
@@ -205,7 +225,10 @@ framebuffer_plot_rectangle(const struct redraw_context *ctx,
 	rect.y1 = nsrect->y1;
 
 	if (style->fill_type != PLOT_OP_TYPE_NONE) {
-		nsfb_plot_rectangle_fill(nsfb, &rect, style->fill_colour);
+		if (SEE_THROUGH(style->fill_colour))
+			myos_fill(nsfb, rect.x0, rect.y0, rect.x1, rect.y1, style->fill_colour);
+		else
+			nsfb_plot_rectangle_fill(nsfb, &rect, style->fill_colour);
 	}
 
 	if (style->stroke_type != PLOT_OP_TYPE_NONE) {
@@ -245,8 +268,11 @@ framebuffer_plot_polygon(const struct redraw_context *ctx,
 		   const int *p,
 		   unsigned int n)
 {
-	if (!nsfb_plot_polygon(nsfb, p, n, style->fill_colour)) {
-		return NSERROR_INVALID;
+	if (clipped_out)
+		return NSERROR_OK;
+	/* myos: polygons are borders; mixed with white, the usual background */
+	if (!nsfb_plot_polygon(nsfb, p, n, myos_blend(style->fill_colour, 0xffffff))) {
+		return NSERROR_OK; /* myos: outside the clip rectangle */
 	}
 	return NSERROR_OK;
 }
@@ -272,6 +298,8 @@ framebuffer_plot_path(const struct redraw_context *ctx,
 		unsigned int n,
 		const float transform[6])
 {
+	if (clipped_out)
+		return NSERROR_OK;
 	NSLOG(netsurf, INFO, "path unimplemented");
 	return NSERROR_OK;
 }
@@ -310,6 +338,8 @@ framebuffer_plot_bitmap(const struct redraw_context *ctx,
 		  colour bg,
 		  bitmap_flags_t flags)
 {
+	if (clipped_out)
+		return NSERROR_OK;
 	nsfb_bbox_t loc;
 	nsfb_bbox_t clipbox;
 	bool repeat_x = (flags & BITMAPF_REPEAT_X);
@@ -335,7 +365,7 @@ framebuffer_plot_bitmap(const struct redraw_context *ctx,
 		loc.y1 = loc.y0 + height;
 
 		if (!nsfb_plot_copy(bm, NULL, nsfb, &loc)) {
-			return NSERROR_INVALID;
+			return NSERROR_OK; /* myos: outside the clip rectangle */
 		}
 		return NSERROR_OK;
 	}
@@ -350,7 +380,7 @@ framebuffer_plot_bitmap(const struct redraw_context *ctx,
 		if ((*(nsfb_colour_t *)bmptr & 0xff000000) != 0) {
 			if (!nsfb_plot_rectangle_fill(nsfb, &clipbox,
 						      *(nsfb_colour_t *)bmptr)) {
-				return NSERROR_INVALID;
+				return NSERROR_OK; /* myos: outside the clip rectangle */
 			}
 			return NSERROR_OK;
 		}
@@ -365,7 +395,7 @@ framebuffer_plot_bitmap(const struct redraw_context *ctx,
 			 *        pixel or average value would be better. */
 			if (!nsfb_plot_rectangle_fill(nsfb, &clipbox,
 						      *(nsfb_colour_t *)bmptr)) {
-				return NSERROR_INVALID;
+				return NSERROR_OK; /* myos: outside the clip rectangle */
 			}
 			return NSERROR_OK;
 		}
@@ -418,6 +448,8 @@ framebuffer_plot_text(const struct redraw_context *ctx,
 		const char *text,
 		size_t length)
 {
+	if (clipped_out)
+		return NSERROR_OK;
 	uint32_t ucs4;
 	size_t nxtchr = 0;
 	FT_Glyph glyph;
@@ -483,6 +515,8 @@ framebuffer_plot_text(const struct redraw_context *ctx,
 		const char *text,
 		size_t length)
 {
+	if (clipped_out)
+		return NSERROR_OK;
     enum fb_font_style style = fb_get_font_style(fstyle);
     int size = fb_get_font_size(fstyle);
     const uint8_t *chrp;
@@ -492,6 +526,13 @@ framebuffer_plot_text(const struct redraw_context *ctx,
     int p = FB_FONT_PITCH * size;
     int w = FB_FONT_WIDTH * size;
     int h = FB_FONT_HEIGHT * size;
+
+    struct plot_font_style solid; /* myos: a see-through text colour */
+    if (SEE_THROUGH(fstyle->foreground)) {
+	solid = *fstyle;
+	solid.foreground = myos_blend(fstyle->foreground, fstyle->background & 0xffffff);
+	fstyle = &solid;
+    }
 
     if (smooth_font(fstyle)) { /* myos */
 	smooth_plot(nsfb, fstyle, x, y, text, length);
@@ -541,7 +582,7 @@ const struct plotter_table fb_plotters = {
 	.path = framebuffer_plot_path,
 	.bitmap = framebuffer_plot_bitmap,
 	.text = framebuffer_plot_text,
-	.option_knockout = true,
+	.option_knockout = false, /* myos: it leaves out what a see-through colour needs below it */
 };
 
 

@@ -184,6 +184,10 @@ uint8_t css_computed_color(
 		const css_computed_style *style,
 		css_color *color);
 
+/* myos: the text of one of the CSS_PROP_MYOS_* properties, NULL = not set (not referenced for the caller) */
+lwc_string *css_computed_myos_text(const css_computed_style *style,
+		enum css_properties_e property);
+
 uint8_t css_computed_list_style_image(
 		const css_computed_style *style,
 		lwc_string **url);

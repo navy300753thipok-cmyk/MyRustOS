@@ -34,6 +34,7 @@
 #include "desktop/system_colour.h"
 
 #include "css/css.h"
+#include "myos/css_myos.h"
 #include "css/hints.h"
 #include "css/internal.h"
 
@@ -65,6 +66,10 @@ struct content_css_data
 	uint32_t next_to_register;	/**< Index of next import to register */
 	nscss_done_callback done;	/**< Completion callback */
 	void *pw;			/**< Client data */
+	char *text;			/**< myos: source until it is complete */
+	size_t text_size, text_room;
+	struct myos_css *myos;		/**< myos: the source taken apart (NULL: our own resource) */
+	bool plain;			/**< myos: give the source to LibCSS as it is */
 };
 
 /**
@@ -209,6 +214,10 @@ static nserror nscss_create_css_data(struct content_css_data *c,
 
 	c->pw = pw;
 	c->done = done;
+	c->text = NULL;
+	c->text_size = c->text_room = 0;
+	c->myos = NULL;
+	c->plain = url != NULL && strncmp(url, "resource:", 9) == 0;
 	c->next_to_register = (uint32_t) -1;
 	c->import_count = 0;
 	c->imports = NULL;
@@ -274,8 +283,23 @@ nscss_process_data(struct content *c, const char *data, unsigned int size)
 static css_error nscss_process_css_data(struct content_css_data *c,
 		const char *data, unsigned int size)
 {
-	return css_stylesheet_append_data(c->sheet,
-			(const uint8_t *) data, size);
+	if (c->plain)
+		return css_stylesheet_append_data(c->sheet,
+				(const uint8_t *) data, size);
+
+	/* myos: LibCSS gets the rewritten text when all of it is here */
+	if (c->text_size + size + 1 > c->text_room) {
+		size_t room = (c->text_size + size + 1) * 2;
+		char *text = realloc(c->text, room);
+
+		if (text == NULL)
+			return CSS_NOMEM;
+		c->text = text;
+		c->text_room = room;
+	}
+	memcpy(c->text + c->text_size, data, size);
+	c->text_size += size;
+	return CSS_NEEDDATA;
 }
 
 /**
@@ -307,6 +331,24 @@ bool nscss_convert(struct content *c)
 static css_error nscss_convert_css_data(struct content_css_data *c)
 {
 	css_error error;
+
+	if (c->text != NULL) {
+		c->myos = myos_css_parse(c->text, c->text_size);
+		free(c->text);
+		c->text = NULL;
+		if (c->myos == NULL)
+			return CSS_NOMEM;
+		/* with var() only the imports matter now, see nscss_page_sheet() */
+		size_t size;
+		char *text = myos_css_write(c->myos, NULL, &size);
+		if (text == NULL)
+			return CSS_NOMEM;
+		if (myos_css_uses_vars(c->myos))
+			size = myos_css_imports_size(c->myos);
+		if (size > 0)
+			css_stylesheet_append_data(c->sheet, (const uint8_t *)text, size);
+		free(text);
+	}
 
 	error = css_stylesheet_data_done(c->sheet);
 
@@ -373,6 +415,8 @@ static void nscss_destroy_css_data(struct content_css_data *c)
 	}
 
 	free(c->charset);
+	free(c->text);
+	myos_css_free(c->myos);
 }
 
 nserror nscss_clone(const struct content *old, struct content **newc)
@@ -454,6 +498,110 @@ struct nscss_import *nscss_get_imports(hlcache_handle *h, uint32_t *n)
 	*n = c->data.import_count;
 
 	return c->data.imports;
+}
+
+static struct content_css_data *css_data(hlcache_handle *h)
+{
+	nscss_content *c = h != NULL ? (nscss_content *) hlcache_handle_get_content(h) : NULL;
+
+	return c != NULL && c->base.handler->type() == CONTENT_CSS ? &c->data : NULL;
+}
+
+/* exported interface documented in netsurf/css.h */
+bool nscss_uses_vars(hlcache_handle *h)
+{
+	struct content_css_data *c = css_data(h);
+
+	if (c == NULL)
+		return false;
+	if (c->myos != NULL && myos_css_uses_vars(c->myos))
+		return true;
+	for (uint32_t i = 0; i < c->import_count; i++)
+		if (nscss_uses_vars(c->imports[i].c))
+			return true;
+	return false;
+}
+
+/* exported interface documented in netsurf/css.h */
+void nscss_collect_vars(hlcache_handle *h, struct myos_vars *vars)
+{
+	struct content_css_data *c = css_data(h);
+
+	if (c == NULL)
+		return;
+	for (uint32_t i = 0; i < c->import_count; i++)
+		nscss_collect_vars(c->imports[i].c, vars);
+	if (c->myos != NULL)
+		myos_vars_add(vars, c->myos);
+}
+
+static css_error no_import(void *pw, css_stylesheet *parent, lwc_string *url)
+{
+	return CSS_OK; /* they are here already */
+}
+
+/* exported interface documented in netsurf/css.h */
+css_stylesheet *nscss_page_sheet(hlcache_handle *h, const struct myos_vars *vars,
+		css_stylesheet ***list, unsigned int *count)
+{
+	struct content_css_data *c = css_data(h);
+	css_stylesheet_params params;
+	css_stylesheet *sheet = NULL, **more;
+	const char *url = "";
+	bool quirks = false;
+	size_t size;
+	char *text;
+
+	if (c == NULL || c->myos == NULL)
+		return NULL;
+	css_stylesheet_get_url(c->sheet, &url);
+	css_stylesheet_quirks_allowed(c->sheet, &quirks);
+
+	memset(&params, 0, sizeof(params));
+	params.params_version = CSS_STYLESHEET_PARAMS_VERSION_1;
+	params.level = CSS_LEVEL_DEFAULT;
+	params.charset = "UTF-8";
+	params.url = url;
+	params.allow_quirks = quirks;
+	params.resolve = nscss_resolve_url;
+	params.import = no_import;
+	params.color = ns_system_colour;
+	if (css_stylesheet_create(&params, &sheet) != CSS_OK)
+		return NULL;
+	more = realloc(*list, (*count + 1) * sizeof(**list));
+	if (more == NULL) {
+		css_stylesheet_destroy(sheet);
+		return NULL;
+	}
+	*list = more;
+	more[(*count)++] = sheet;
+
+	text = myos_css_write(c->myos, vars, &size);
+	if (text == NULL)
+		return NULL;
+	css_stylesheet_append_data(sheet, (const uint8_t *)text, size);
+	free(text);
+	if (css_stylesheet_data_done(sheet) == CSS_IMPORTS_PENDING) {
+		for (uint32_t i = 0; i < c->import_count; i++) {
+			css_stylesheet *import = nscss_page_sheet(c->imports[i].c, vars, list, count);
+			if (import == NULL) {
+				/* a failed import still has to be answered */
+				params.url = "";
+				if (css_stylesheet_create(&params, &import) != CSS_OK)
+					return NULL;
+				more = realloc(*list, (*count + 1) * sizeof(**list));
+				if (more == NULL) {
+					css_stylesheet_destroy(import);
+					return NULL;
+				}
+				*list = more;
+				more[(*count)++] = import;
+				css_stylesheet_data_done(import);
+			}
+			css_stylesheet_register_import(sheet, import);
+		}
+	}
+	return sheet;
 }
 
 /**

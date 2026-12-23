@@ -158,7 +158,22 @@ const css_prop_handler property_handlers[LAST_PROP + 1 - FIRST_PROP] =
 	css__parse_width,
 	css__parse_word_spacing,
 	css__parse_writing_mode,
-	css__parse_z_index
+	css__parse_z_index,
+	css__parse_myos_grid_columns,
+	css__parse_myos_grid_rows,
+	css__parse_myos_grid_areas,
+	css__parse_myos_grid_auto,
+	css__parse_myos_grid_column,
+	css__parse_myos_grid_row,
+	css__parse_myos_row_gap,
+	css__parse_myos_justify_items,
+	css__parse_myos_justify_self,
+	css__parse_myos_corner_radius,
+	css__parse_myos_shape_ratio,
+	css__parse_myos_object_fit,
+	css__parse_myos_box_shadow,
+	css__parse_myos_gradient,
+	css__parse_myos_text_overflow
 };
 
 /** Mapping from property bytecode index to bytecode unit class mask. */

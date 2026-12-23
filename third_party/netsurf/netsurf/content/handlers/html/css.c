@@ -43,6 +43,7 @@
 #include "html/html.h"
 #include "html/private.h"
 #include "html/css.h"
+#include "myos/csspage_myos.h"
 
 static nsurl *html_default_stylesheet_url;
 static nsurl *html_adblock_stylesheet_url;
@@ -669,6 +670,8 @@ html_css_new_selection_context(html_content *c, css_select_ctx **ret_select_ctx)
 		return css_error_to_nserror(css_ret);
 	}
 
+	myos_page_prepare(c); /* myos: custom properties */
+
 	/* Add sheets to it */
 	for (i = STYLESHEET_BASE; i != c->stylesheet_count; i++) {
 		const struct html_stylesheet *hsheet = &c->stylesheets[i];
@@ -692,7 +695,9 @@ html_css_new_selection_context(html_content *c, css_select_ctx **ret_select_ctx)
 		/* myos: a sheet added by a script may still be loading */
 		if (hsheet->sheet != NULL &&
 		    content_get_status(hsheet->sheet) == CONTENT_STATUS_DONE) {
-			sheet = nscss_get_stylesheet(hsheet->sheet);
+			sheet = myos_page_sheet(c, hsheet->sheet);
+			if (sheet == NULL)
+				sheet = nscss_get_stylesheet(hsheet->sheet);
 		}
 
 		if (sheet != NULL) {

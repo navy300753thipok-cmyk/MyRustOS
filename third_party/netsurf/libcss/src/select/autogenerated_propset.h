@@ -104,8 +104,8 @@ static inline css_error set_background_color(css_computed_style *style, uint8_t
 #undef BACKGROUND_COLOR_MASK
 
 #define BACKGROUND_IMAGE_INDEX 14
-#define BACKGROUND_IMAGE_SHIFT 16
-#define BACKGROUND_IMAGE_MASK 0x10000
+#define BACKGROUND_IMAGE_SHIFT 1
+#define BACKGROUND_IMAGE_MASK 0x2
 
 static inline css_error set_background_image(css_computed_style *style, uint8_t
 		type, lwc_string *string)
@@ -639,8 +639,8 @@ static inline css_error set_clip(
 #undef CLIP_MASK
 
 #define COLOR_INDEX 14
-#define COLOR_SHIFT 17
-#define COLOR_MASK 0x20000
+#define COLOR_SHIFT 2
+#define COLOR_MASK 0x4
 
 static inline css_error set_color(css_computed_style *style, uint8_t type,
 		css_color color)
@@ -902,8 +902,8 @@ static inline css_error set_content(
 #undef CONTENT_MASK
 
 #define COUNTER_INCREMENT_INDEX 14
-#define COUNTER_INCREMENT_SHIFT 18
-#define COUNTER_INCREMENT_MASK 0x40000
+#define COUNTER_INCREMENT_SHIFT 3
+#define COUNTER_INCREMENT_MASK 0x8
 
 static inline css_error set_counter_increment(css_computed_style *style,
 		uint8_t type, css_computed_counter *counter_arr)
@@ -938,8 +938,8 @@ static inline css_error set_counter_increment(css_computed_style *style,
 #undef COUNTER_INCREMENT_MASK
 
 #define COUNTER_RESET_INDEX 14
-#define COUNTER_RESET_SHIFT 19
-#define COUNTER_RESET_MASK 0x80000
+#define COUNTER_RESET_SHIFT 4
+#define COUNTER_RESET_MASK 0x10
 
 static inline css_error set_counter_reset(css_computed_style *style, uint8_t
 		type, css_computed_counter *counter_arr)
@@ -1064,8 +1064,8 @@ static inline css_error set_empty_cells(css_computed_style *style, uint8_t type)
 #undef EMPTY_CELLS_MASK
 
 #define FILL_OPACITY_INDEX 14
-#define FILL_OPACITY_SHIFT 20
-#define FILL_OPACITY_MASK 0x100000
+#define FILL_OPACITY_SHIFT 5
+#define FILL_OPACITY_MASK 0x20
 
 static inline css_error set_fill_opacity(css_computed_style *style, uint8_t
 		type, css_fixed fixed)
@@ -1125,8 +1125,8 @@ static inline css_error set_flex_direction(css_computed_style *style, uint8_t
 #undef FLEX_DIRECTION_MASK
 
 #define FLEX_GROW_INDEX 14
-#define FLEX_GROW_SHIFT 21
-#define FLEX_GROW_MASK 0x200000
+#define FLEX_GROW_SHIFT 6
+#define FLEX_GROW_MASK 0x40
 
 static inline css_error set_flex_grow(css_computed_style *style, uint8_t type,
 		css_fixed fixed)
@@ -1146,8 +1146,8 @@ static inline css_error set_flex_grow(css_computed_style *style, uint8_t type,
 #undef FLEX_GROW_MASK
 
 #define FLEX_SHRINK_INDEX 14
-#define FLEX_SHRINK_SHIFT 22
-#define FLEX_SHRINK_MASK 0x400000
+#define FLEX_SHRINK_SHIFT 7
+#define FLEX_SHRINK_MASK 0x80
 
 static inline css_error set_flex_shrink(css_computed_style *style, uint8_t
 		type, css_fixed fixed)
@@ -1417,8 +1417,8 @@ static inline css_error set_line_height(css_computed_style *style, uint8_t
 #undef LINE_HEIGHT_MASK
 
 #define LIST_STYLE_IMAGE_INDEX 14
-#define LIST_STYLE_IMAGE_SHIFT 23
-#define LIST_STYLE_IMAGE_MASK 0x800000
+#define LIST_STYLE_IMAGE_SHIFT 8
+#define LIST_STYLE_IMAGE_MASK 0x100
 
 static inline css_error set_list_style_image(css_computed_style *style, uint8_t
 		type, lwc_string *string)
@@ -1651,6 +1651,456 @@ static inline css_error set_min_width(css_computed_style *style, uint8_t type,
 #undef MIN_WIDTH_INDEX
 #undef MIN_WIDTH_SHIFT
 #undef MIN_WIDTH_MASK
+
+#define MYOS_BOX_SHADOW_INDEX 14
+#define MYOS_BOX_SHADOW_SHIFT 9
+#define MYOS_BOX_SHADOW_MASK 0x200
+
+static inline css_error set_myos_box_shadow(css_computed_style *style, uint8_t
+		type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_BOX_SHADOW_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_BOX_SHADOW_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_BOX_SHADOW_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_box_shadow;
+	
+	if (string != NULL) {
+		style->i.myos_box_shadow = lwc_string_ref(string);
+	} else {
+		style->i.myos_box_shadow = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_BOX_SHADOW_INDEX
+#undef MYOS_BOX_SHADOW_SHIFT
+#undef MYOS_BOX_SHADOW_MASK
+
+#define MYOS_CORNER_RADIUS_INDEX 14
+#define MYOS_CORNER_RADIUS_SHIFT 10
+#define MYOS_CORNER_RADIUS_MASK 0x400
+
+static inline css_error set_myos_corner_radius(css_computed_style *style,
+		uint8_t type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_CORNER_RADIUS_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_CORNER_RADIUS_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_CORNER_RADIUS_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_corner_radius;
+	
+	if (string != NULL) {
+		style->i.myos_corner_radius = lwc_string_ref(string);
+	} else {
+		style->i.myos_corner_radius = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_CORNER_RADIUS_INDEX
+#undef MYOS_CORNER_RADIUS_SHIFT
+#undef MYOS_CORNER_RADIUS_MASK
+
+#define MYOS_GRADIENT_INDEX 14
+#define MYOS_GRADIENT_SHIFT 11
+#define MYOS_GRADIENT_MASK 0x800
+
+static inline css_error set_myos_gradient(css_computed_style *style, uint8_t
+		type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_GRADIENT_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_GRADIENT_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_GRADIENT_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_gradient;
+	
+	if (string != NULL) {
+		style->i.myos_gradient = lwc_string_ref(string);
+	} else {
+		style->i.myos_gradient = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_GRADIENT_INDEX
+#undef MYOS_GRADIENT_SHIFT
+#undef MYOS_GRADIENT_MASK
+
+#define MYOS_GRID_AREAS_INDEX 14
+#define MYOS_GRID_AREAS_SHIFT 12
+#define MYOS_GRID_AREAS_MASK 0x1000
+
+static inline css_error set_myos_grid_areas(css_computed_style *style, uint8_t
+		type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_GRID_AREAS_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_GRID_AREAS_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_GRID_AREAS_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_grid_areas;
+	
+	if (string != NULL) {
+		style->i.myos_grid_areas = lwc_string_ref(string);
+	} else {
+		style->i.myos_grid_areas = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_GRID_AREAS_INDEX
+#undef MYOS_GRID_AREAS_SHIFT
+#undef MYOS_GRID_AREAS_MASK
+
+#define MYOS_GRID_AUTO_INDEX 14
+#define MYOS_GRID_AUTO_SHIFT 13
+#define MYOS_GRID_AUTO_MASK 0x2000
+
+static inline css_error set_myos_grid_auto(css_computed_style *style, uint8_t
+		type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_GRID_AUTO_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_GRID_AUTO_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_GRID_AUTO_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_grid_auto;
+	
+	if (string != NULL) {
+		style->i.myos_grid_auto = lwc_string_ref(string);
+	} else {
+		style->i.myos_grid_auto = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_GRID_AUTO_INDEX
+#undef MYOS_GRID_AUTO_SHIFT
+#undef MYOS_GRID_AUTO_MASK
+
+#define MYOS_GRID_COLUMN_INDEX 14
+#define MYOS_GRID_COLUMN_SHIFT 14
+#define MYOS_GRID_COLUMN_MASK 0x4000
+
+static inline css_error set_myos_grid_column(css_computed_style *style, uint8_t
+		type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_GRID_COLUMN_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_GRID_COLUMN_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_GRID_COLUMN_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_grid_column;
+	
+	if (string != NULL) {
+		style->i.myos_grid_column = lwc_string_ref(string);
+	} else {
+		style->i.myos_grid_column = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_GRID_COLUMN_INDEX
+#undef MYOS_GRID_COLUMN_SHIFT
+#undef MYOS_GRID_COLUMN_MASK
+
+#define MYOS_GRID_COLUMNS_INDEX 14
+#define MYOS_GRID_COLUMNS_SHIFT 15
+#define MYOS_GRID_COLUMNS_MASK 0x8000
+
+static inline css_error set_myos_grid_columns(css_computed_style *style,
+		uint8_t type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_GRID_COLUMNS_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_GRID_COLUMNS_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_GRID_COLUMNS_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_grid_columns;
+	
+	if (string != NULL) {
+		style->i.myos_grid_columns = lwc_string_ref(string);
+	} else {
+		style->i.myos_grid_columns = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_GRID_COLUMNS_INDEX
+#undef MYOS_GRID_COLUMNS_SHIFT
+#undef MYOS_GRID_COLUMNS_MASK
+
+#define MYOS_GRID_ROW_INDEX 14
+#define MYOS_GRID_ROW_SHIFT 16
+#define MYOS_GRID_ROW_MASK 0x10000
+
+static inline css_error set_myos_grid_row(css_computed_style *style, uint8_t
+		type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_GRID_ROW_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_GRID_ROW_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_GRID_ROW_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_grid_row;
+	
+	if (string != NULL) {
+		style->i.myos_grid_row = lwc_string_ref(string);
+	} else {
+		style->i.myos_grid_row = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_GRID_ROW_INDEX
+#undef MYOS_GRID_ROW_SHIFT
+#undef MYOS_GRID_ROW_MASK
+
+#define MYOS_GRID_ROWS_INDEX 14
+#define MYOS_GRID_ROWS_SHIFT 17
+#define MYOS_GRID_ROWS_MASK 0x20000
+
+static inline css_error set_myos_grid_rows(css_computed_style *style, uint8_t
+		type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_GRID_ROWS_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_GRID_ROWS_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_GRID_ROWS_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_grid_rows;
+	
+	if (string != NULL) {
+		style->i.myos_grid_rows = lwc_string_ref(string);
+	} else {
+		style->i.myos_grid_rows = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_GRID_ROWS_INDEX
+#undef MYOS_GRID_ROWS_SHIFT
+#undef MYOS_GRID_ROWS_MASK
+
+#define MYOS_JUSTIFY_ITEMS_INDEX 14
+#define MYOS_JUSTIFY_ITEMS_SHIFT 18
+#define MYOS_JUSTIFY_ITEMS_MASK 0x40000
+
+static inline css_error set_myos_justify_items(css_computed_style *style,
+		uint8_t type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_JUSTIFY_ITEMS_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_JUSTIFY_ITEMS_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_JUSTIFY_ITEMS_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_justify_items;
+	
+	if (string != NULL) {
+		style->i.myos_justify_items = lwc_string_ref(string);
+	} else {
+		style->i.myos_justify_items = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_JUSTIFY_ITEMS_INDEX
+#undef MYOS_JUSTIFY_ITEMS_SHIFT
+#undef MYOS_JUSTIFY_ITEMS_MASK
+
+#define MYOS_JUSTIFY_SELF_INDEX 14
+#define MYOS_JUSTIFY_SELF_SHIFT 19
+#define MYOS_JUSTIFY_SELF_MASK 0x80000
+
+static inline css_error set_myos_justify_self(css_computed_style *style,
+		uint8_t type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_JUSTIFY_SELF_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_JUSTIFY_SELF_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_JUSTIFY_SELF_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_justify_self;
+	
+	if (string != NULL) {
+		style->i.myos_justify_self = lwc_string_ref(string);
+	} else {
+		style->i.myos_justify_self = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_JUSTIFY_SELF_INDEX
+#undef MYOS_JUSTIFY_SELF_SHIFT
+#undef MYOS_JUSTIFY_SELF_MASK
+
+#define MYOS_OBJECT_FIT_INDEX 14
+#define MYOS_OBJECT_FIT_SHIFT 20
+#define MYOS_OBJECT_FIT_MASK 0x100000
+
+static inline css_error set_myos_object_fit(css_computed_style *style, uint8_t
+		type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_OBJECT_FIT_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_OBJECT_FIT_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_OBJECT_FIT_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_object_fit;
+	
+	if (string != NULL) {
+		style->i.myos_object_fit = lwc_string_ref(string);
+	} else {
+		style->i.myos_object_fit = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_OBJECT_FIT_INDEX
+#undef MYOS_OBJECT_FIT_SHIFT
+#undef MYOS_OBJECT_FIT_MASK
+
+#define MYOS_ROW_GAP_INDEX 14
+#define MYOS_ROW_GAP_SHIFT 21
+#define MYOS_ROW_GAP_MASK 0x200000
+
+static inline css_error set_myos_row_gap(css_computed_style *style, uint8_t
+		type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_ROW_GAP_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_ROW_GAP_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_ROW_GAP_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_row_gap;
+	
+	if (string != NULL) {
+		style->i.myos_row_gap = lwc_string_ref(string);
+	} else {
+		style->i.myos_row_gap = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_ROW_GAP_INDEX
+#undef MYOS_ROW_GAP_SHIFT
+#undef MYOS_ROW_GAP_MASK
+
+#define MYOS_SHAPE_RATIO_INDEX 14
+#define MYOS_SHAPE_RATIO_SHIFT 22
+#define MYOS_SHAPE_RATIO_MASK 0x400000
+
+static inline css_error set_myos_shape_ratio(css_computed_style *style, uint8_t
+		type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_SHAPE_RATIO_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_SHAPE_RATIO_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_SHAPE_RATIO_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_shape_ratio;
+	
+	if (string != NULL) {
+		style->i.myos_shape_ratio = lwc_string_ref(string);
+	} else {
+		style->i.myos_shape_ratio = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_SHAPE_RATIO_INDEX
+#undef MYOS_SHAPE_RATIO_SHIFT
+#undef MYOS_SHAPE_RATIO_MASK
+
+#define MYOS_TEXT_OVERFLOW_INDEX 14
+#define MYOS_TEXT_OVERFLOW_SHIFT 23
+#define MYOS_TEXT_OVERFLOW_MASK 0x800000
+
+static inline css_error set_myos_text_overflow(css_computed_style *style,
+		uint8_t type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_TEXT_OVERFLOW_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_TEXT_OVERFLOW_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_TEXT_OVERFLOW_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_text_overflow;
+	
+	if (string != NULL) {
+		style->i.myos_text_overflow = lwc_string_ref(string);
+	} else {
+		style->i.myos_text_overflow = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_TEXT_OVERFLOW_INDEX
+#undef MYOS_TEXT_OVERFLOW_SHIFT
+#undef MYOS_TEXT_OVERFLOW_MASK
 
 #define OPACITY_INDEX 14
 #define OPACITY_SHIFT 24

@@ -148,6 +148,21 @@ PROPERTY_FUNCS(width);
 PROPERTY_FUNCS(word_spacing);
 PROPERTY_FUNCS(writing_mode);
 PROPERTY_FUNCS(z_index);
+PROPERTY_FUNCS(myos_grid_columns);
+PROPERTY_FUNCS(myos_grid_rows);
+PROPERTY_FUNCS(myos_grid_areas);
+PROPERTY_FUNCS(myos_grid_auto);
+PROPERTY_FUNCS(myos_grid_column);
+PROPERTY_FUNCS(myos_grid_row);
+PROPERTY_FUNCS(myos_row_gap);
+PROPERTY_FUNCS(myos_justify_items);
+PROPERTY_FUNCS(myos_justify_self);
+PROPERTY_FUNCS(myos_corner_radius);
+PROPERTY_FUNCS(myos_shape_ratio);
+PROPERTY_FUNCS(myos_object_fit);
+PROPERTY_FUNCS(myos_box_shadow);
+PROPERTY_FUNCS(myos_gradient);
+PROPERTY_FUNCS(myos_text_overflow);
 
 #undef PROPERTY_FUNCS
 

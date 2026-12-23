@@ -657,6 +657,15 @@ void box_dump(FILE *stream, struct box *box, unsigned int depth, bool style)
 	fprintf(stream, "%p ", box);
 	fprintf(stream, "x%i y%i w%i h%i ",
 		box->x, box->y, box->width, box->height);
+	if (box->style != NULL) { /* myos */
+		css_color fg = 0, bg = 0;
+		css_computed_color(box->style, &fg);
+		css_computed_background_color(box->style, &bg);
+		fprintf(stream, "fg%08x bg%08x pos%d ov%d%d%s ", (unsigned)fg, (unsigned)bg,
+			css_computed_position(box->style),
+			css_computed_overflow_x(box->style), css_computed_overflow_y(box->style),
+			css_computed_visibility(box->style) == CSS_VISIBILITY_HIDDEN ? " HIDDEN" : "");
+	}
 	if (box->max_width != UNKNOWN_MAX_WIDTH) {
 		fprintf(stream, "min%i max%i ", box->min_width, box->max_width);
 	}

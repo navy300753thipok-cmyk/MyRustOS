@@ -62,6 +62,7 @@
 #include "html/font.h"
 #include "html/form_internal.h"
 #include "html/private.h"
+#include "myos/paint_myos.h"
 #include "html/layout.h"
 
 
@@ -85,6 +86,8 @@ static bool html_redraw_box_has_background(struct box *box)
 
 		if (nscss_color_is_transparent(colour) == false)
 			return true;
+		if (css_computed_myos_text(box->style, CSS_PROP_MYOS_GRADIENT) != NULL)
+			return true; /* myos */
 	}
 
 	return false;
@@ -606,6 +609,7 @@ static bool html_redraw_background(int x, int y, struct box *box, float scale,
 	struct box *clip_box = box;
 	int ox = x, oy = y;
 	int width, height;
+	int image_width = 0, image_height = 0; /* myos */
 	css_fixed hpos = 0, vpos = 0;
 	css_unit hunit = CSS_UNIT_PX, vunit = CSS_UNIT_PX;
 	struct box *parent;
@@ -640,6 +644,11 @@ static bool html_redraw_background(int x, int y, struct box *box, float scale,
 			height = box->padding[TOP] + box->height +
 					box->padding[BOTTOM];
 		}
+		/* myos: background-size */
+		image_width = content_get_width(background->background);
+		image_height = content_get_height(background->background);
+		myos_fit(background->style, unit_len_ctx, true, width, height,
+				&image_width, &image_height);
 		/* handle background-repeat */
 		switch (css_computed_background_repeat(background->style)) {
 		case CSS_BACKGROUND_REPEAT_REPEAT:
@@ -668,8 +677,7 @@ static bool html_redraw_background(int x, int y, struct box *box, float scale,
 		css_computed_background_position(background->style,
 				&hpos, &hunit, &vpos, &vunit);
 		if (hunit == CSS_UNIT_PCT) {
-			x += (width -
-				content_get_width(background->background)) *
+			x += (width - image_width) *
 				scale * FIXTOFLT(hpos) / 100.;
 		} else {
 			x += (int) (FIXTOFLT(css_unit_len2device_px(
@@ -678,8 +686,7 @@ static bool html_redraw_background(int x, int y, struct box *box, float scale,
 		}
 
 		if (vunit == CSS_UNIT_PCT) {
-			y += (height -
-				content_get_height(background->background)) *
+			y += (height - image_height) *
 				scale * FIXTOFLT(vpos) / 100.;
 		} else {
 			y += (int) (FIXTOFLT(css_unit_len2device_px(
@@ -744,8 +751,19 @@ static bool html_redraw_background(int x, int y, struct box *box, float scale,
 		/* plot the background colour */
 		css_computed_background_color(background->style, &bgcol);
 
-		if (nscss_color_is_transparent(bgcol) == false) {
-			*background_colour = nscss_color_to_ns(bgcol);
+		/* myos: round corners, see-through colours, gradients */
+		struct rect edge = r;
+		if (!clip_to_children && box->parent != NULL) {
+			edge.x0 = ox - box->border[LEFT].width * scale;
+			edge.y0 = oy - box->border[TOP].width * scale;
+			edge.x1 = ox + (box->padding[LEFT] + box->width + box->padding[RIGHT] + box->border[RIGHT].width) * scale;
+			edge.y1 = oy + (box->padding[TOP] + box->height + box->padding[BOTTOM] + box->border[BOTTOM].width) * scale;
+		}
+		if (!clip_to_children && myos_paint_background(background->style,
+				unit_len_ctx, &edge, &r, scale, background_colour)) {
+			/* done */
+		} else if (nscss_color_is_transparent(bgcol) == false) {
+			*background_colour = myos_blend(nscss_color_to_ns(bgcol), *background_colour);
 			pstyle_fill_bg.fill_colour = *background_colour;
 			if (plot_colour) {
 				res = ctx->plot->rectangle(ctx, &pstyle_fill_bg, &r);
@@ -756,8 +774,8 @@ static bool html_redraw_background(int x, int y, struct box *box, float scale,
 		}
 		/* and plot the image */
 		if (plot_content) {
-			width = content_get_width(background->background);
-			height = content_get_height(background->background);
+			width = image_width; /* myos */
+			height = image_height;
 
 			/* ensure clip area only as large as required */
 			if (!repeat_x) {
@@ -775,6 +793,7 @@ static bool html_redraw_background(int x, int y, struct box *box, float scale,
 			/* valid clipping rectangles only */
 			if ((r.x0 < r.x1) && (r.y0 < r.y1)) {
 				struct content_redraw_data bg_data;
+				struct myos_corners *corners;
 
 				res = ctx->plot->clip(ctx, &r);
 				if (res != NSERROR_OK) {
@@ -790,9 +809,12 @@ static bool html_redraw_background(int x, int y, struct box *box, float scale,
 				bg_data.repeat_x = repeat_x;
 				bg_data.repeat_y = repeat_y;
 
+				corners = clip_to_children || box->parent == NULL ? NULL :
+					myos_corners_begin(background->style, unit_len_ctx, &edge, &r, scale);
 				/* We just continue if redraw fails */
 				content_redraw(background->background,
 						&bg_data, &r, ctx);
+				myos_corners_end(corners);
 			}
 		}
 
@@ -904,7 +926,9 @@ static bool html_redraw_inline_background(int x, int y, struct box *box,
 	/* plot the background colour */
 	css_computed_background_color(box->style, &bgcol);
 
-	if (nscss_color_is_transparent(bgcol) == false) {
+	if (myos_paint_background(box->style, unit_len_ctx, &b, &r, scale, background_colour)) {
+		/* myos: round corners, see-through colours, gradients */
+	} else if (nscss_color_is_transparent(bgcol) == false) {
 		*background_colour = nscss_color_to_ns(bgcol);
 		pstyle_fill_bg.fill_colour = *background_colour;
 
@@ -1402,6 +1426,13 @@ bool html_redraw_box(const html_content *html, struct box *box,
 		return false;
 	}
 
+	/* myos: the shadow lies outside the box, so before clipping to it */
+	struct rect edge = { x - border_left, y - border_top,
+			x + padding_width + border_right, y + padding_height + border_bottom };
+	if (box->style != NULL && box->parent != NULL && box->type != BOX_TEXT &&
+			box->type != BOX_INLINE && box->type != BOX_INLINE_END)
+		myos_paint_shadow(box->style, &html->unit_len_ctx, &edge, clip, scale);
+
 	if (box->style != NULL &&
 			css_computed_position(box->style) ==
 					CSS_POSITION_ABSOLUTE &&
@@ -1533,7 +1564,8 @@ bool html_redraw_box(const html_content *html, struct box *box,
 	      (box->gadget->type == GADGET_TEXTAREA ||
 	       box->gadget->type == GADGET_TEXTBOX ||
 	       box->gadget->type == GADGET_PASSWORD))) &&
-	    (border_top || border_right || border_bottom || border_left)) {
+	    (border_top || border_right || border_bottom || border_left) &&
+	    !myos_paint_border(box, &html->unit_len_ctx, &edge, &r, scale)) {
 		if (!html_redraw_borders(box, x_parent, y_parent,
 				padding_width, padding_height, &r,
 				scale, ctx))
@@ -1601,7 +1633,7 @@ bool html_redraw_box(const html_content *html, struct box *box,
 				if (ctx->plot->clip(ctx, &r) != NSERROR_OK)
 					return false;
 				if (!html_redraw_inline_borders(box, b, &r,
-						scale, first, false, ctx))
+						scale, first, false, ctx)) /* (wrapped: corners stay square) */
 					return false;
 				/* reset coords */
 				b.x0 = ib_x - ib_b_left;
@@ -1633,7 +1665,8 @@ bool html_redraw_box(const html_content *html, struct box *box,
 		/* restore previous graphics window */
 		if (ctx->plot->clip(ctx, &r) != NSERROR_OK)
 			return false;
-		if (!html_redraw_inline_borders(box, b, &r, scale, first, true,
+		if (!(first && myos_paint_border(box, &html->unit_len_ctx, &b, &r, scale)) &&
+		    !html_redraw_inline_borders(box, b, &r, scale, first, true,
 				ctx))
 			return false;
 
@@ -1737,6 +1770,12 @@ bool html_redraw_box(const html_content *html, struct box *box,
 		}
 	}
 
+	/* myos: what is inside a box with round corners is cut off there too */
+	struct myos_corners *corners = NULL;
+	if (box->style != NULL && box->parent != NULL && box->type != BOX_TEXT &&
+	    (box->object != NULL || (overflow_x != CSS_OVERFLOW_VISIBLE && box->children != NULL)))
+		corners = myos_corners_begin(box->style, &html->unit_len_ctx, &edge, &r, scale);
+
 	/* text decoration */
 	if ((box->type != BOX_TEXT) &&
 	    box->style &&
@@ -1769,6 +1808,18 @@ bool html_redraw_box(const html_content *html, struct box *box,
 		obj_data.scale = scale;
 		obj_data.repeat_x = false;
 		obj_data.repeat_y = false;
+
+		/* myos: object-fit (the clip rectangle hides what is too big) */
+		if (content_get_type(box->object) != CONTENT_HTML && box->style != NULL) {
+			int w = content_get_width(box->object), h = content_get_height(box->object);
+			int room_w = width / scale, room_h = height / scale;
+			if (myos_fit(box->style, &html->unit_len_ctx, false, room_w, room_h, &w, &h)) {
+				obj_data.x += (room_w - w) / 2 * scale;
+				obj_data.y += (room_h - h) / 2 * scale;
+				obj_data.width = w * scale;
+				obj_data.height = h * scale;
+			}
+		}
 
 		if (content_get_type(box->object) == CONTENT_HTML) {
 			obj_data.x /= scale;
@@ -1863,6 +1914,8 @@ bool html_redraw_box(const html_content *html, struct box *box,
 				scale, current_background_color, ctx))
 			return false;
 	}
+
+	myos_corners_end(corners);
 
 	if (box->type == BOX_BLOCK || box->type == BOX_INLINE_BLOCK ||
 			box->type == BOX_TABLE_CELL || box->type == BOX_INLINE)

@@ -189,6 +189,38 @@ css_error css_computed_style_destroy(css_computed_style *style)
 	if (style->i.background_image != NULL)
 		lwc_string_unref(style->i.background_image);
 
+	/* myos */
+	if (style->i.myos_grid_columns != NULL)
+		lwc_string_unref(style->i.myos_grid_columns);
+	if (style->i.myos_grid_rows != NULL)
+		lwc_string_unref(style->i.myos_grid_rows);
+	if (style->i.myos_grid_areas != NULL)
+		lwc_string_unref(style->i.myos_grid_areas);
+	if (style->i.myos_grid_auto != NULL)
+		lwc_string_unref(style->i.myos_grid_auto);
+	if (style->i.myos_grid_column != NULL)
+		lwc_string_unref(style->i.myos_grid_column);
+	if (style->i.myos_grid_row != NULL)
+		lwc_string_unref(style->i.myos_grid_row);
+	if (style->i.myos_row_gap != NULL)
+		lwc_string_unref(style->i.myos_row_gap);
+	if (style->i.myos_justify_items != NULL)
+		lwc_string_unref(style->i.myos_justify_items);
+	if (style->i.myos_justify_self != NULL)
+		lwc_string_unref(style->i.myos_justify_self);
+	if (style->i.myos_corner_radius != NULL)
+		lwc_string_unref(style->i.myos_corner_radius);
+	if (style->i.myos_shape_ratio != NULL)
+		lwc_string_unref(style->i.myos_shape_ratio);
+	if (style->i.myos_object_fit != NULL)
+		lwc_string_unref(style->i.myos_object_fit);
+	if (style->i.myos_box_shadow != NULL)
+		lwc_string_unref(style->i.myos_box_shadow);
+	if (style->i.myos_gradient != NULL)
+		lwc_string_unref(style->i.myos_gradient);
+	if (style->i.myos_text_overflow != NULL)
+		lwc_string_unref(style->i.myos_text_overflow);
+
 	free(style);
 
 	return CSS_OK;
@@ -438,6 +470,33 @@ uint8_t css_computed_color(const css_computed_style *style,
 		css_color *color)
 {
 	return get_color(style, color);
+}
+
+/* myos: all properties that are one string */
+lwc_string *css_computed_myos_text(const css_computed_style *style,
+		enum css_properties_e property)
+{
+	lwc_string *s = NULL;
+
+	switch (property) {
+	case CSS_PROP_MYOS_GRID_COLUMNS: get_myos_grid_columns(style, &s); break;
+	case CSS_PROP_MYOS_GRID_ROWS: get_myos_grid_rows(style, &s); break;
+	case CSS_PROP_MYOS_GRID_AREAS: get_myos_grid_areas(style, &s); break;
+	case CSS_PROP_MYOS_GRID_AUTO: get_myos_grid_auto(style, &s); break;
+	case CSS_PROP_MYOS_GRID_COLUMN: get_myos_grid_column(style, &s); break;
+	case CSS_PROP_MYOS_GRID_ROW: get_myos_grid_row(style, &s); break;
+	case CSS_PROP_MYOS_ROW_GAP: get_myos_row_gap(style, &s); break;
+	case CSS_PROP_MYOS_JUSTIFY_ITEMS: get_myos_justify_items(style, &s); break;
+	case CSS_PROP_MYOS_JUSTIFY_SELF: get_myos_justify_self(style, &s); break;
+	case CSS_PROP_MYOS_CORNER_RADIUS: get_myos_corner_radius(style, &s); break;
+	case CSS_PROP_MYOS_SHAPE_RATIO: get_myos_shape_ratio(style, &s); break;
+	case CSS_PROP_MYOS_OBJECT_FIT: get_myos_object_fit(style, &s); break;
+	case CSS_PROP_MYOS_BOX_SHADOW: get_myos_box_shadow(style, &s); break;
+	case CSS_PROP_MYOS_GRADIENT: get_myos_gradient(style, &s); break;
+	case CSS_PROP_MYOS_TEXT_OVERFLOW: get_myos_text_overflow(style, &s); break;
+	default: break;
+	}
+	return s;
 }
 
 uint8_t css_computed_list_style_image(const css_computed_style *style,

@@ -155,6 +155,8 @@ typedef struct html_content {
 	unsigned int stylesheet_count;
 	/** Stylesheets. Each may be NULL. */
 	struct html_stylesheet *stylesheets;
+	/** myos: sheets with var() replaced for this page (myos/csspage_myos.c) */
+	struct myos_page *myos_page;
 	/**< Style selection context */
 	css_select_ctx *select_ctx;
 	/**< Style selection media specification */

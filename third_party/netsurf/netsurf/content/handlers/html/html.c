@@ -61,6 +61,7 @@
 #include "html/private.h"
 #include "html/dom_event.h"
 #include "html/css.h"
+#include "myos/csspage_myos.h"
 #include "html/object.h"
 #include "html/html_save.h"
 #include "html/interaction.h"
@@ -1071,6 +1072,19 @@ static void html_reformat(struct content *c, int width, int height)
 
 	layout_document(htmlc, width, height);
 	layout = htmlc->layout;
+	/* myos: a list of all boxes for whoever works on the layout (make the empty file box.txt first) */
+	if (getenv("HOME") != NULL) {
+		char path[256];
+		FILE *f;
+		snprintf(path, sizeof(path), "%s/box.txt", getenv("HOME"));
+		if ((f = fopen(path, "r")) != NULL) {
+			fclose(f);
+			if ((f = fopen(path, "w")) != NULL) {
+				box_dump(f, layout, 0, false);
+				fclose(f);
+			}
+		}
+	}
 
 	/* width and height are at least margin box of document */
 	c->width = layout->x + layout->padding[LEFT] + layout->width +
@@ -1301,6 +1315,7 @@ static void html_destroy(struct content *c)
 	}
 
 	/* Free stylesheets */
+	myos_page_free(html);
 	html_css_free_stylesheets(html);
 
 	/* Free scripts */

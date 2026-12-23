@@ -461,7 +461,7 @@ def netsurf_sources():
     src += [os.path.join(GEN, "font-ns-sans.c")]
     src += [p("myos", f) for f in ("fetch_myos.c", "main_myos.c", "zlib_myos.c", "image_myos.c", "relayout_myos.c",
                                        "thai_myos.c", "address_myos.c", "font_myos.c",
-                                       "download_myos.c")]
+                                       "download_myos.c", "css_myos.c", "csspage_myos.c", "grid_myos.c", "paint_myos.c")]
     return src
 
 

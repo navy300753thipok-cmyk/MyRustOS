@@ -37,6 +37,12 @@ enum op_align_self {
 	ALIGN_SELF_AUTO			= 0x0005
 };
 
+enum op_myos_text { /* the same numbers as BACKGROUND_IMAGE_* */
+	MYOS_TEXT_SET			= 0x0080,
+
+	MYOS_TEXT_NONE			= 0x0000
+};
+
 enum op_azimuth {
 	AZIMUTH_ANGLE			= 0x0080,
 

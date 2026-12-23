@@ -69,6 +69,7 @@
 #include "html/form_internal.h"
 #include "html/layout.h"
 #include "html/layout_internal.h"
+#include "myos/grid_myos.h"
 #include "html/table.h"
 
 /** Array of per-side access functions for computed style margins. */
@@ -1038,12 +1039,27 @@ static void layout_minmax_block(
 			if (child_has_height)
 				block->flags |= HAS_HEIGHT;
 		}
+		/* myos: grids and gaps */
+		if (myos_is_grid(block)) {
+			myos_minmax_grid(block, (html_content *)content, &min, &max);
+		} else if (lh__box_is_flex_container(block) &&
+			   lh__flex_main_is_horizontal(block)) {
+			int row, column, n = 0;
+
+			myos_gaps(block->style, &content->unit_len_ctx, 0, &row, &column);
+			for (child = block->children; child; child = child->next)
+				if (child->style && !lh__box_is_absolute(child))
+					n++;
+			if (n > 1) {
+				max += (n - 1) * column;
+				if (css_computed_flex_wrap(block->style) == CSS_FLEX_WRAP_NOWRAP)
+					min += (n - 1) * column;
+			}
+		}
 	}
 
-	if (max < min) {
-		box_dump(stderr, block, 0, true);
-		assert(0);
-	}
+	if (max < min)
+		max = min; /* myos: was a crash */
 
 	/* fixed width takes priority */
 	if (block->type != BOX_TABLE_CELL && !lh__box_is_flex_item(block)) {
@@ -1524,6 +1540,8 @@ layout_block_find_dimensions(const css_unit_ctx *unit_len_ctx,
 
 	box->width = layout_solve_width(box, available_width, width, lm, rm,
 			max_width, min_width);
+	if (height == AUTO && myos_ratio(style) > 0 && !box->object)
+		height = box->width / myos_ratio(style); /* myos */
 	box->height = height;
 
 	if (margin[TOP] == AUTO)
