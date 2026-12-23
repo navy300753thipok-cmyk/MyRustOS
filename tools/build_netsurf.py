@@ -476,7 +476,7 @@ def libnsfb_sources():
 
 
 NETSURF_DEFINES = [
-    "-Dnsframebuffer", "-Dsmall", "-DWITH_BMP", "-DWITH_GIF", "-DWITH_PNG", "-DWITH_JPEG", "-DWITH_UTF8PROC",
+    "-Dnsframebuffer", "-Dsmall", "-DWITH_BMP", "-DWITH_GIF", "-DWITH_PNG", "-DWITH_JPEG", "-DWITH_WEBP", "-DWITH_UTF8PROC",
     '-DNETSURF_UA_FORMAT_STRING="Mozilla/5.0 (%s) NetSurf/%d.%d"', '-DNETSURF_HOMEPAGE="about:welcome"',
     "-DNETSURF_LOG_LEVEL=WARNING",
     "-Dutf8proc_normalize_utf32=utf8proc_normalise",  # libutf8proc 1.3 spells it the British way

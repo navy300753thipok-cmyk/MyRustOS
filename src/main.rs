@@ -63,6 +63,8 @@ mod crypt;
 mod luks;
 mod heap;
 mod image;
+mod webp;
+mod webp_tables;
 mod http;
 mod interrupts;
 mod keyboard;

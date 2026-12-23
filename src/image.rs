@@ -1,4 +1,4 @@
-// image.rs — ถอดรหัสรูปภาพ PNG, JPEG (baseline + progressive), BMP เป็นพิกเซล
+// image.rs — ถอดรหัสรูปภาพ PNG, JPEG (baseline + progressive), BMP เป็นพิกเซล (WebP อยู่ใน webp.rs)
 //
 // แนวคิด:
 // - ไฟล์รูปบีบอัดข้อมูลไว้ ต้อง "ถอด" ออกมาเป็นตารางพิกเซลก่อนวาดได้ งานนี้กิน CPU จึงทำในงานเบื้องหลังเสมอ
@@ -36,12 +36,20 @@ pub fn decode_as(data: &[u8], clear: bool) -> Result<Image> {
         Jpeg::decode(data)
     } else if data.starts_with(b"BM") {
         bmp(data)
+    } else if crate::webp::is_webp(data) {
+        let (w, h) = crate::webp::dimensions(data).ok_or("the WebP picture is damaged")?;
+        check_size(w, h)?;
+        let mut picture = crate::webp::decode(data)?;
+        for p in &mut picture.pixels {
+            *p = pixel((*p >> 16) as u8, (*p >> 8) as u8, *p as u8, (*p >> 24) as u8, clear);
+        }
+        Ok(Image { width: picture.width, height: picture.height, pixels: picture.pixels })
     } else if data.starts_with(b"GIF8") {
         Err("GIF pictures are not supported yet")
     } else if data.starts_with(b"<svg") || data.starts_with(b"<?xml") {
         Err("SVG pictures are not supported")
     } else {
-        Err("not a PNG, JPEG or BMP picture")
+        Err("not a PNG, JPEG, WebP or BMP picture")
     }
 }
 
@@ -52,6 +60,9 @@ pub fn dimensions(data: &[u8]) -> Option<(usize, usize)> {
     let le32 = |i: usize| Some(i32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?));
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some((be32(16)?, be32(20)?)); // ก้อน IHDR มาก่อนเสมอ
+    }
+    if crate::webp::is_webp(data) {
+        return crate::webp::dimensions(data);
     }
     if data.starts_with(b"BM") {
         return Some((le32(18)?.unsigned_abs() as usize, le32(22)?.unsigned_abs() as usize));
@@ -80,7 +91,7 @@ pub fn dimensions(data: &[u8]) -> Option<(usize, usize)> {
 
 pub fn is_image_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".bmp"].iter().any(|e| lower.ends_with(e))
+    [".png", ".jpg", ".jpeg", ".webp", ".bmp"].iter().any(|e| lower.ends_with(e))
 }
 
 fn check_size(w: usize, h: usize) -> Result<()> {

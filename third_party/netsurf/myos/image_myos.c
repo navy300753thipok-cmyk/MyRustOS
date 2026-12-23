@@ -1,12 +1,12 @@
 /*
- * image_myos.c - PNG and JPEG pictures in NetSurf, decoded by the My Rust OS kernel.
+ * image_myos.c - PNG, JPEG and WebP pictures in NetSurf, decoded by the My Rust OS kernel.
  *
  * Part of the My Rust OS port of NetSurf; licensed like NetSurf (GPL v2).
  *
- * The kernel already has its own PNG / JPEG / BMP decoder (src/image.rs). Rather than carrying
+ * The kernel already has its own PNG / JPEG / WebP / BMP decoder (src/image.rs, src/webp.rs). Rather than carrying
  * libpng and libjpeg, NetSurf asks it: system call 29 reads the picture size from the header,
  * system call 30 decodes into our memory. The work runs in NetSurf's own task, so the desktop
- * stays smooth. Built with -DWITH_PNG -DWITH_JPEG, so image.c calls nspng_init / nsjpeg_init,
+ * stays smooth. Built with -DWITH_PNG -DWITH_JPEG -DWITH_WEBP, so image.c calls nspng_init / nsjpeg_init / nswebp_init,
  * which this file defines.
  */
 #include <stdbool.h>
@@ -136,4 +136,7 @@ static const char *png_types[] = { "image/png", "image/x-png" };
 static const char *jpeg_types[] = { "image/jpeg", "image/jpg", "image/pjpeg" };
 
 CONTENT_FACTORY_REGISTER_TYPES(nspng, png_types, myos_image_handler);
+static const char *webp_types[] = { "image/webp" };
+
 CONTENT_FACTORY_REGISTER_TYPES(nsjpeg, jpeg_types, myos_image_handler);
+CONTENT_FACTORY_REGISTER_TYPES(nswebp, webp_types, myos_image_handler);
