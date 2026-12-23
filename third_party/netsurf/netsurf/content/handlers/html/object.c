@@ -42,6 +42,7 @@
 
 #include "html/html.h"
 #include "html/private.h"
+#include "myos/script_myos.h"
 #include "html/interaction.h"
 #include "html/box.h"
 #include "html/box_inspect.h"
@@ -198,6 +199,8 @@ html_object_callback(hlcache_handle *object,
 		NSLOG(netsurf, INFO, "%d fetches active", c->base.active);
 
 		html_object_done(box, object, o->background);
+		if (!o->background)
+			myos_script_later(c, box->node, "load");
 
 		if (c->base.status != CONTENT_STATUS_LOADING &&
 				box->flags & REPLACE_DIM) {
@@ -230,6 +233,8 @@ html_object_callback(hlcache_handle *object,
 		NSLOG(netsurf, INFO, "%d fetches active", c->base.active);
 
 		html_object_failed(box, c, o->background);
+		if (!o->background)
+			myos_script_later(c, box->node, "error");
 
 		break;
 

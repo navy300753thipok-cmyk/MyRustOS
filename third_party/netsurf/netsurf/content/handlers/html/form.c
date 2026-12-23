@@ -54,6 +54,7 @@
 
 #include "html/html.h"
 #include "html/private.h"
+#include "myos/script_myos.h"
 #include "html/layout.h"
 #include "html/box.h"
 #include "html/box_inspect.h"
@@ -1385,6 +1386,8 @@ form__select_process_selection(html_content *html,
 	inline_box->width = control->box->width;
 
 	html__redraw_a_box(html, control->box);
+	myos_script_later(html, control->node, "input");
+	myos_script_later(html, control->node, "change");
 
 	return ret;
 }
@@ -2040,6 +2043,8 @@ void form_radio_set(struct form_control *radio)
 	radio->selected = true;
 	dom_html_input_element_set_checked(radio->node, true);
 	html__redraw_a_box(radio->html, radio->box);
+	myos_script_later(radio->html, radio->node, "input");
+	myos_script_later(radio->html, radio->node, "change");
 }
 
 

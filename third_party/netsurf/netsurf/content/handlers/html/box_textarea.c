@@ -32,6 +32,7 @@
 #include "desktop/textarea.h"
 
 #include "html/private.h"
+#include "myos/script_myos.h"
 #include "html/interaction.h"
 #include "html/box.h"
 #include "html/box_inspect.h"
@@ -62,7 +63,9 @@ nserror box_textarea_keypress(html_content *html, struct box *box, uint32_t key)
 	switch (key) {
 	case NS_KEY_NL:
 	case NS_KEY_CR:
-		if (form) {
+		if (form == NULL) {
+			myos_script_later(html, gadget->node, "!enter");
+		} else if (myos_script_submit(html, form->node, NULL)) {
 			res = form_submit(content_get_url(c),
 					  html->bw,
 					  form,
@@ -244,10 +247,15 @@ static void box_textarea_callback(void *data, struct textarea_msg *msg)
 		}
 		break;
 
-	case TEXTAREA_MSG_TEXT_MODIFIED:
+	case TEXTAREA_MSG_TEXT_MODIFIED: {
+		bool typed = gadget->value == NULL ? msg->data.modified.len > 1 :
+			strcmp(gadget->value, msg->data.modified.text) != 0; /* myos */
 		form_gadget_update_value(gadget,
 					 strndup(msg->data.modified.text,
 						 msg->data.modified.len));
+		if (typed)
+			myos_script_later(html, gadget->node, "input");
+		}
 		break;
 	}
 }

@@ -51,6 +51,9 @@ write_log_entry(duk_context *ctx, unsigned int group, browser_window_console_fla
 	duk_size_t msglen;
 	const char *msg = duk_safe_to_lstring(ctx, 0, &msglen);
 
+	if (flags == BW_CS_FLAG_LEVEL_ERROR || flags == BW_CS_FLAG_LEVEL_WARN) /* myos: see main_myos.c */
+		fprintf(stderr, "console: %.*s\n", (int)(msglen > 1000 ? 1000 : msglen), msg);
+
 	if (priv_win == NULL || priv_win->win == NULL || priv_win->closed_down == true ||
 	    browser_window_console_log(priv_win->win, BW_CS_SCRIPT_CONSOLE,
 				       msg, msglen,

@@ -56,6 +56,7 @@
 #include "html/font.h"
 #include "html/form_internal.h"
 #include "html/private.h"
+#include "myos/script_myos.h"
 #include "html/imagemap.h"
 #include "html/interaction.h"
 
@@ -870,6 +871,8 @@ gadget_mouse_action(html_content *html,
 				(dom_html_input_element *)(mas->gadget.control->node),
 				mas->gadget.control->selected);
 			html__redraw_a_box(html, mas->gadget.box);
+			myos_script_later(html, mas->gadget.control->node, "input");
+			myos_script_later(html, mas->gadget.control->node, "change");
 		}
 		break;
 
@@ -1398,13 +1401,41 @@ mouse_action_drag_none(html_content *html,
 		content_broadcast(c, CONTENT_MSG_POINTER, &msg_data);
 	}
 
-	/* fire dom click event */
-	if (mouse & BROWSER_MOUSE_CLICK_1) {
-		/* myos: a script that prevents the default action was ignored */
-		if (!fire_generic_dom_event(corestring_dom_click, mas.node, true, true) &&
-		    html->enable_scripting &&
-		    (mas.result.action == ACTION_GO || mas.result.action == ACTION_SUBMIT))
-			mas.result.action = ACTION_NONE;
+	/* fire dom events. myos: with positions, and the ones around a click */
+	if (html->jsthread == NULL) {
+		if (mouse & BROWSER_MOUSE_CLICK_1)
+			fire_generic_dom_event(corestring_dom_click, mas.node, true, true);
+	} else {
+		dom_node *node = dom_node_ref(mas.node);
+
+		if (html->hover != node) {
+			dom_node *before = html->hover;
+			html->hover = dom_node_ref(node);
+			if (before != NULL) {
+				myos_script_mouse(html, before, "mouseout", x, y, mouse);
+				dom_node_unref(before);
+			}
+			myos_script_mouse(html, node, "mouseover", x, y, mouse);
+		}
+		myos_script_mouse(html, node, "mousemove", x, y, mouse);
+		if (mouse & BROWSER_MOUSE_PRESS_1)
+			myos_script_mouse(html, node, "mousedown", x, y, mouse);
+		if (mouse & BROWSER_MOUSE_CLICK_1) {
+			myos_script_mouse(html, node, "mouseup", x, y, mouse);
+			if (!myos_script_mouse(html, node, "click", x, y, mouse)) {
+				if (mas.result.action == ACTION_GO || mas.result.action == ACTION_SUBMIT)
+					mas.result.action = ACTION_NONE;
+			} else if (mas.result.action == ACTION_NONE) {
+				myos_script_clicked(html, node);
+			} else if (mas.result.action == ACTION_SUBMIT) {
+				if (!myos_script_submit(html, mas.gadget.control->form->node, mas.gadget.control->node))
+					mas.result.action = ACTION_NONE;
+			} else if (mas.result.action == ACTION_GO && mas.link.target == NULL) {
+				if (myos_script_hash(html, mas.link.url))
+					mas.result.action = ACTION_NONE;
+			}
+		}
+		dom_node_unref(node);
 	}
 
 	/* deferred actions that can cause this browser_window to be destroyed
@@ -1559,8 +1590,21 @@ bool html_keypress(struct content *c, uint32_t key)
 	 * we're not supposed to.
 	 */
 	if (html->layout != NULL && html->layout->node != NULL) {
-		fire_dom_keyboard_event(corestring_dom_keydown,
-				html->layout->node, true, true, key);
+		/* myos: at the element that has the focus, and a script can stop the key */
+		dom_node *target = html->layout->node;
+		if (html->focus_type == HTML_FOCUS_TEXTAREA &&
+		    html->focus_owner.textarea->gadget != NULL)
+			target = html->focus_owner.textarea->gadget->node;
+		target = dom_node_ref(target);
+		bool go_on = fire_dom_keyboard_event(corestring_dom_keydown,
+				target, true, true, key) || !html->enable_scripting;
+		if (go_on && ((key >= ' ' && key < 0x10000) || key == NS_KEY_NL || key == NS_KEY_CR) && key != 127)
+			go_on = fire_dom_keyboard_event(corestring_dom_keypress,
+				target, true, true, key) || !html->enable_scripting;
+		myos_script_later(html, target, "!keyup");
+		dom_node_unref(target);
+		if (!go_on)
+			return true;
 	}
 
 	switch (html->focus_type) {
@@ -1718,6 +1762,16 @@ void html_set_focus(html_content *html, html_focus_type focus_type,
 		break;
 	}
 
+	{ /* myos: focus and blur for scripts */
+		struct box *before = html->focus_type == HTML_FOCUS_TEXTAREA ? html->focus_owner.textarea : NULL;
+		struct box *now = focus_type == HTML_FOCUS_TEXTAREA ? focus_owner.textarea : NULL;
+		if (before != now) {
+			if (before != NULL && before->gadget != NULL)
+				myos_script_later(html, before->gadget->node, "!blur");
+			if (now != NULL && now->gadget != NULL)
+				myos_script_later(html, now->gadget->node, "!focus");
+		}
+	}
 	html->focus_type = focus_type;
 	html->focus_owner = focus_owner;
 

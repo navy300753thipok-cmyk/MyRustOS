@@ -39,6 +39,7 @@
 #include "css/select.h"
 #include "desktop/gui_internal.h"
 
+#include "myos/grid_myos.h"
 #include "html/private.h"
 #include "html/object.h"
 #include "html/box.h"
@@ -633,6 +634,10 @@ box_construct_element(struct box_construct_ctx *ctx, bool *convert_children)
 	if (box->type == BOX_NONE || (ns_computed_display(box->style,
 			props.node_is_root) == CSS_DISPLAY_NONE &&
 			props.node_is_root == false)) {
+		/* myos: display: contents */
+		const char *fit = myos_text(box->style, CSS_PROP_MYOS_OBJECT_FIT);
+		bool contents = box->type == BOX_NONE && fit != NULL && strcmp(fit, "contents") == 0;
+
 		css_select_results_destroy(styles);
 		box->styles = NULL;
 		box->style = NULL;
@@ -648,7 +653,7 @@ box_construct_element(struct box_construct_ctx *ctx, bool *convert_children)
 		 * (for now) */
 		/* box_free_box(box); */
 
-		*convert_children = false;
+		*convert_children = contents;
 
 		return true;
 	}
@@ -1002,6 +1007,27 @@ static bool box_construct_text(struct box_construct_ctx *ctx)
 	dom_exception err;
 
 	assert(ctx->n != NULL);
+
+	/* myos: text directly in a closed <details> */
+	{
+		dom_node *up = NULL;
+		dom_string *name = NULL, *open = NULL;
+		bool hide = false, is_open = false;
+		dom_node_get_parent_node(ctx->n, &up);
+		if (up != NULL && dom_node_get_node_name(up, &name) == DOM_NO_ERR && name != NULL) {
+			if (dom_string_byte_length(name) == 7 && strcasecmp(dom_string_data(name), "details") == 0 &&
+			    dom_string_create((const uint8_t *)"open", 4, &open) == DOM_NO_ERR) {
+				dom_element_has_attribute(up, open, &is_open);
+				dom_string_unref(open);
+				hide = !is_open;
+			}
+			dom_string_unref(name);
+		}
+		if (up != NULL)
+			dom_node_unref(up);
+		if (hide)
+			return true;
+	}
 
 	box_extract_properties(ctx->n, &props);
 

@@ -268,12 +268,17 @@ pub fn get_big(address: &str, limit: usize) -> Result<Response, String> {
 // คำขอแบบเต็มสำหรับโปรแกรมผู้ใช้ (userfetch.rs): method ใดก็ได้ (GET/POST/HEAD), หัวเพิ่มเติม (เช่น Cookie)
 // เป็นบรรทัด "Name: value\r\n", ข้อมูลที่ส่ง (ฟอร์ม POST) และเลือกได้ว่าจะตาม redirect เองไหม
 // (NetSurf ตามเอง เพราะต้องจดคุกกี้และเปลี่ยน URL ของหน้าเอง)
+fn program_limit() -> usize {
+    // เว็บอย่าง YouTube มีไฟล์ JavaScript ไฟล์เดียวเกิน 4 MB: รับได้ถ้า RAM เหลือเยอะจริง
+    if crate::heap::free_bytes() > 512 << 20 { 4 * MAX_BODY } else { MAX_BODY }
+}
+
 pub fn request(method: &str, address: &str, headers: &str, body: Option<&[u8]>, follow: bool) -> Result<Response, String> {
     let mut url = Url::parse(address)?;
     let mut method = String::from(method);
     let mut body = body;
     for _ in 0..=MAX_REDIRECTS {
-        let response = send(&url, &method, headers, body, MAX_BODY)?;
+        let response = send(&url, &method, headers, body, program_limit())?;
         if follow && matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(location) = response.header("location") {
                 let next = url.join(location).ok_or_else(|| format!("redirect to an unsupported address: {}", location))?;
@@ -402,12 +407,13 @@ fn exchange(mut connection: Connection, key: &str, url: &Url, method: &str, extr
     let status = response.status;
 
     let chunked = response.header("transfer-encoding").map_or(false, |v| v.to_ascii_lowercase().contains("chunked"));
-    let length: Option<usize> = response.header("content-length").and_then(|v| v.parse().ok());
+    let length: Option<usize> = response.header("content-length").and_then(|v| v.parse().ok()).filter(|_| !chunked);
     let no_body = head_only || status == 204 || status == 304 || (100..200).contains(&status);
     // ใช้สายนี้ต่อได้ไหม: HTTP/1.1, เว็บไม่ได้บอกปิด, และรู้ว่าคำตอบจบตรงไหน (ไม่ใช่แบบ "อ่านจนเว็บปิดสาย")
     let close = response.header("connection").map_or(false, |v| v.to_ascii_lowercase().contains("close"));
     let mut reusable = modern && !close && (no_body || chunked || length.is_some());
     let mut ended = false; // เว็บปิดสายระหว่างส่ง body
+    let mut chunk_at = 0; // ต้นของท่อนที่ยังมาไม่ครบ
 
     // ไฟล์ที่ใหญ่เกินแน่ ๆ และไม่ใช่ของที่แสดงในหน้าเว็บได้: ไม่ต้องโหลดมาทิ้ง (NetSurf จะสั่งดาวน์โหลดลงดิสก์แทน)
     let shown = ["text/", "image/", "application/xhtml", "application/javascript", "application/json"].iter().any(|t| response.content_type().starts_with(t));
@@ -428,9 +434,14 @@ fn exchange(mut connection: Connection, key: &str, url: &Url, method: &str, extr
                     break;
                 }
             }
-            // chunked ครบเมื่อจบด้วยท่อนขนาด 0 (เช็กแค่ท้าย ไม่ถอดทั้งก้อนทุกรอบ ซึ่งจะช้ามากกับหน้าใหญ่)
-            if chunked && (body.ends_with(b"\r\n0\r\n\r\n") || body == b"0\r\n\r\n") {
-                break;
+            // chunked ครบเมื่อเจอท่อนขนาด 0: เดินจากท่อนล่าสุดที่จำไว้ ไม่เริ่มใหม่ทุกรอบ
+            if chunked {
+                if let Some(end) = chunks_end(&body, &mut chunk_at)? {
+                    if body.len() > end {
+                        reusable = false;
+                    }
+                    break;
+                }
             }
             if body.len() > limit {
                 response.truncated = true;
@@ -547,6 +558,32 @@ impl Chunks {
 // หา needle ใน haystack คืนตำแหน่งแรก
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+// ท่อนสุดท้ายมาหรือยัง คืนตำแหน่งหลังจบคำตอบ | at = ต้นของท่อนที่ยังไม่ครบ (ขยับไปเรื่อย ๆ ระหว่างรอบ)
+// ห้ามดูแค่ว่าข้อมูลลงท้ายด้วย "0\r\n\r\n": บางเว็บเขียนศูนย์หลายตัว ("00000000") หรือมีหัวต่อท้าย เคยรอจนหมดเวลา 20 วินาที
+fn chunks_end(data: &[u8], at: &mut usize) -> Result<Option<usize>, Failure> {
+    loop {
+        let Some(n) = data.get(*at..).and_then(|rest| find(rest, b"\r\n")) else { return Ok(None) };
+        let size = core::str::from_utf8(&data[*at..*at + n]).ok().map(|line| line.split(';').next().unwrap_or("").trim());
+        let size = size.and_then(|s| usize::from_str_radix(s, 16).ok()).filter(|&s| s < 1 << 40).ok_or(Failure::from("the answer is damaged (chunk size)"))?;
+        let mut end = *at + n + 2;
+        if size > 0 {
+            if end + size + 2 > data.len() {
+                return Ok(None);
+            }
+            *at = end + size + 2;
+            continue;
+        }
+        // หลังท่อนศูนย์อาจมีหัวเพิ่ม จบที่บรรทัดว่าง
+        loop {
+            match find(&data[end..], b"\r\n") {
+                Some(0) => return Ok(Some(end + 2)),
+                Some(k) => end += k + 2,
+                None => return Ok(None),
+            }
+        }
+    }
 }
 
 // ถอด chunked: [ขนาดฐาน16]\r\n[ข้อมูล]\r\n ... 0\r\n\r\n  คืน (ข้อมูลรวม, ครบหรือยัง)

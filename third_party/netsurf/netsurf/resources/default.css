@@ -152,3 +152,11 @@ mark {
 	background: yellow;
 	color: black;
 }
+
+/* myos: elements that are younger than this file */
+details, summary, dialog, main, article, section, nav, aside, header, footer, figure, figcaption, hgroup, search { display: block; }
+template, datalist, dialog:not([open]), [hidden] { display: none; }
+[data-unslotted] { display: none !important; }
+slot { display: contents; }
+summary { cursor: pointer; }
+details:not([open]) > *:not(summary) { display: none; }

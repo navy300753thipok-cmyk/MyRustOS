@@ -20,6 +20,9 @@ double log(double x); double log2(double x); double log10(double x); double cbrt
 double pow(double x, double y);
 double sin(double x); double cos(double x); double tan(double x); double asin(double x); double acos(double x);
 double atan(double x); double atan2(double y, double x); double sinh(double x); double cosh(double x); double tanh(double x);
+double scalbn(double x, int e); double copysign(double x, double y); long lrint(double x); double hypot(double x, double y);
+double acosh(double x); double asinh(double x); double atanh(double x); double expm1(double x); double log1p(double x);
+double rint(double x); double nearbyint(double x); double fmin(double x, double y); double fmax(double x, double y);
 double frexp(double x, int *e); double ldexp(double x, int e); double modf(double x, double *ip);
 float floorf(float x); float ceilf(float x); float roundf(float x); float truncf(float x); float sqrtf(float x); long lroundf(float x); float fabsf(float x);
 #endif

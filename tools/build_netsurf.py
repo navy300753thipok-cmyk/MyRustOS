@@ -402,11 +402,11 @@ def generate_javascript():
              os.path.join(shim, "getopt.c"), "-o", tool])
     stamp = os.path.join(OBJ, "bindings.stamp")
     bindings = [os.path.join(JS, d, f) for d in ("duktape", "WebIDL") for f in os.listdir(os.path.join(JS, d))]
-    if any(newer(f, stamp) for f in bindings + [tool]):
+    if any(newer(f, stamp) for f in bindings + [tool, p("myos", "modern.js")]):
         run([tool, "-I"] + [x.replace("\\", "/") for x in (  # it looks for "/" in paths
             os.path.join(JS, "WebIDL"), os.path.join(JS, "duktape", "netsurf.bnd"), JS_GEN)])
-        for name in ("generics", "polyfill"):  # the JavaScript part, as a C array (instead of xxd -i)
-            data = open(os.path.join(JS, "duktape", name + ".js"), "rb").read().replace(b"\r\n", b"\n")
+        for name, where in (("generics", os.path.join(JS, "duktape")), ("modern", p("myos"))):  # as C arrays (instead of xxd -i)
+            data = open(os.path.join(where, name + ".js"), "rb").read().replace(b"\r\n", b"\n")
             with open(os.path.join(JS_GEN, name + ".js.inc"), "w") as f:
                 f.write(f"unsigned char {name}_js[] = {{{','.join(map(str, data))}}};\n"
                         f"unsigned int {name}_js_len = {len(data)};\n")
@@ -416,7 +416,8 @@ def generate_javascript():
 def javascript_sources():
     names = re.search(r"NSGENBIND_SOURCES:=(.*)", open(os.path.join(JS_GEN, "Makefile")).read()).group(1).split()
     return [os.path.join(JS_GEN, n) for n in names] + \
-           [os.path.join(JS, f) for f in ("content.c", "fetcher.c", "duktape/dukky.c", "duktape/duktape.c")]
+           [os.path.join(JS, f) for f in ("content.c", "fetcher.c", "duktape/dukky.c")] + \
+           [p("myos", f) for f in ("js_myos.c", "script_myos.c", "selector_myos.c")]
 
 
 def netsurf_sources():
@@ -476,7 +477,6 @@ def libnsfb_sources():
 
 NETSURF_DEFINES = [
     "-Dnsframebuffer", "-Dsmall", "-DWITH_BMP", "-DWITH_GIF", "-DWITH_PNG", "-DWITH_JPEG", "-DWITH_UTF8PROC",
-    "-DDUK_OPT_HAVE_CUSTOM_H",
     '-DNETSURF_UA_FORMAT_STRING="Mozilla/5.0 (%s) NetSurf/%d.%d"', '-DNETSURF_HOMEPAGE="about:welcome"',
     "-DNETSURF_LOG_LEVEL=WARNING",
     "-Dutf8proc_normalize_utf32=utf8proc_normalise",  # libutf8proc 1.3 spells it the British way
@@ -491,6 +491,8 @@ NETSURF_DEFINES = [
 def netsurf_flags(src):
     incs = [p("netsurf"), p("netsurf", "include"), p("netsurf", "frontends"), p("netsurf", "content", "handlers"), NS, GEN]
     extra = []
+    if src.endswith("js_myos.c"):  # QuickJS is included in it
+        incs.append(os.path.join(ROOT, "third_party", "quickjs"))
     if src.endswith(os.path.join("content", "fetch.c")):
         extra.append("-DWITH_CURL")  # makes fetcher_init() call fetch_curl_register(), which is ours
     if src.endswith(os.path.join("utils", "utils.c")):

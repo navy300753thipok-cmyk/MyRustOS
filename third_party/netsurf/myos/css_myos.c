@@ -809,7 +809,7 @@ static bool known_pseudo(struct str name)
 /* 1 = always true here, 0 = LibCSS cannot tell (the selector never matches) */
 static bool true_pseudo(struct str name)
 {
-	return is(name, "defined") || is(name, "read-write") || is(name, "valid") || is(name, "optional") || is(name, "scope") || is(name, "host");
+	return is(name, "defined") || is(name, "read-write") || is(name, "valid") || is(name, "optional") || is(name, "scope");
 }
 
 struct list { struct str items[MAX_SELECTORS]; int count; };
@@ -919,7 +919,7 @@ static void expand(struct arena *a, struct str s, struct list *out, int depth)
 		}
 		if (!two && in.p == NULL && true_pseudo(name)) {
 			if (at == 0 || space(s.p[at - 1]))
-				puts_(&b, is(name, "scope") || is(name, "host") ? ":root" : "*");
+				puts_(&b, is(name, "scope") ? ":root" : "*");
 			continue;
 		}
 		if (!two && is(name, "any-link")) {
@@ -1967,6 +1967,10 @@ static void write_decl(struct out *o, struct str name, struct str v)
 		else if (is(v, "inline flow-root") || is(v, "inline flow")) v = S("inline-block");
 		else if (is(v, "block flex")) v = S("flex");
 		else if (is(v, "block grid")) v = S("grid");
+		if (is(v, "contents")) { /* no box of its own, but its children are shown: see box_construct.c */
+			emit_text(o, "-myos-object-fit", v);
+			v = S("none");
+		}
 		return emit(o, "display", v);
 	}
 	if (is(name, "position")) {
@@ -2311,4 +2315,39 @@ char *myos_css_inline(const char *text, size_t length, const struct myos_vars *v
 		put(&b, "", 0);
 	*out_length = b.p != NULL ? b.n : 0;
 	return b.p;
+}
+
+/* ---------- questions from scripts ---------- */
+
+bool myos_css_media(const char *query, size_t length)
+{
+	struct arena a = { 0 };
+	struct str out = NONE;
+	bool r = media(&a, (struct str){ query, length }, NONE, &out) && media_now(out);
+	arena_free(&a);
+	return r;
+}
+
+bool myos_css_supports(const char *text, size_t length)
+{
+	struct buf b = { 0 };
+	int r = condition((struct str){ text, length }, &b, 0, supported);
+	free(b.p);
+	return r == 1;
+}
+
+/* the value of a custom property, free() it. NULL = not set */
+char *myos_css_variable(const char *name, size_t length, const struct myos_vars *vars)
+{
+	struct buf use = { 0 }, full = { 0 };
+	struct rule none = { 0 };
+	puts_(&use, "var("), put(&use, name, length), puts_(&use, ")");
+	bool ok = vars != NULL && replace(&full, (struct str){ use.p, use.n }, vars, NULL, &none, 0);
+	free(use.p);
+	if (!ok) {
+		free(full.p);
+		return NULL;
+	}
+	put(&full, "", 1); /* the 0 at the end */
+	return full.p;
 }

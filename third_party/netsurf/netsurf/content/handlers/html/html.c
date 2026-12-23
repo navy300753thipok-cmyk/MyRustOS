@@ -62,6 +62,7 @@
 #include "html/dom_event.h"
 #include "html/css.h"
 #include "myos/csspage_myos.h"
+#include "myos/script_myos.h"
 #include "html/object.h"
 #include "html/html_save.h"
 #include "html/interaction.h"
@@ -174,9 +175,14 @@ bool fire_dom_keyboard_event(dom_string *type, dom_node *target,
 			break;
 		}
 	} else {
-		char utf8[6];
+		char utf8[12];
 		size_t length = utf8_from_ucs4(key, utf8);
 		utf8[length] = '\0';
+		/* myos: keys that are characters for NetSurf, but have names */
+		if (key == 8) strcpy(utf8, "Backspace");
+		else if (key == 9) strcpy(utf8, "Tab");
+		else if (key == 10 || key == 13) strcpy(utf8, "Enter");
+		else if (key == 127) strcpy(utf8, "Delete");
 
 		exc = dom_string_create((const uint8_t *)utf8, strlen(utf8),
 				&dom_key);
@@ -818,7 +824,7 @@ bool html_can_begin_conversion(html_content *htmlc)
 	unsigned int i;
 
 	/* Cannot begin conversion if we're still fetching stuff */
-	if (htmlc->base.active != 0)
+	if (htmlc->base.active > htmlc->late) /* myos: async scripts do not hold up the page */
 		return false;
 
 	for (i = 0; i != htmlc->stylesheet_count; i++) {
@@ -891,10 +897,15 @@ html_begin_conversion(html_content *htmlc)
 	}
 
 	/* Conversion begins proper at this point */
+	bool again = htmlc->conversion_begun; /* myos */
 	htmlc->conversion_begun = true;
 
 	/* complete script execution, including deferred scripts */
 	html_script_exec(htmlc, true);
+	if (again && htmlc->select_ctx != NULL) { /* myos: only a style sheet or script that came later */
+		html_finish_conversion(htmlc);
+		return true;
+	}
 
 	/* fire a simple event that bubbles named DOMContentLoaded at
 	 * the Document.
@@ -995,7 +1006,7 @@ html_begin_conversion(html_content *htmlc)
 
 	dom_node_unref(html);
 
-	if (htmlc->base.active == 0) {
+	if (htmlc->base.active <= htmlc->late) {
 		html_finish_conversion(htmlc);
 	}
 
@@ -1062,6 +1073,10 @@ static void html_reformat(struct content *c, int width, int height)
 
 	nsu_getmonotonic_ms(&ms_before);
 
+	if (htmlc->had_initial_layout && (width != htmlc->last_width || height != htmlc->last_height))
+		myos_script_later(htmlc, (dom_node *)htmlc->document, "!resize"); /* myos */
+	htmlc->last_width = width;
+	htmlc->last_height = height;
 	htmlc->reflowing = true;
 
 	htmlc->unit_len_ctx.viewport_width = css_unit_device2css_px(
@@ -1234,6 +1249,8 @@ static void html_destroy(struct content *c)
 	}
 
 	selection_destroy(html->sel);
+	if (html->hover != NULL)
+		dom_node_unref(html->hover);
 
 	/* Destroy forms */
 	for (f = html->forms; f != NULL; f = g) {

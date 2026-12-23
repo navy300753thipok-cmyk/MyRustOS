@@ -997,7 +997,8 @@ impl Desktop {
                 outcome => {
                     self.launched.remove(i);
                     crate::process::forget(pid);
-                    if let crate::tasks::Outcome::Ended { exit: crate::tasks::Exit::Crashed, .. } = outcome {
+                    if let crate::tasks::Outcome::Ended { exit: crate::tasks::Exit::Crashed, note, .. } = outcome {
+                        serial_println!("{} crashed: {}", kind.name(), note.as_str());
                         self.show_toast(alloc::format!("{} stopped working (the rest is fine)", kind.name()));
                     }
                 }

@@ -40,8 +40,11 @@
 #include "content/fetch.h"
 #include "content/hlcache.h"
 
+#include "desktop/gui_internal.h"
+#include "netsurf/misc.h"
 #include "html/html.h"
 #include "html/private.h"
+#include "myos/script_myos.h"
 
 typedef bool (script_handler_t)(struct jsthread *jsthread, const uint8_t *data, size_t size, const char *name);
 
@@ -86,8 +89,15 @@ nserror html_script_exec(html_content *c, bool allow_defer)
 			/* ensure script handler for content type */
 			script_handler = select_script_handler(
 					content_get_type(s->data.handle));
-			if (script_handler == NULL)
-				continue; /* unsupported type */
+			if (content_get_type(s->data.handle) == CONTENT_TEXTPLAIN)
+				script_handler = js_exec; /* myos: servers that do not know .js */
+			if (script_handler == NULL) { /* unsupported type */
+				if (content_get_status(s->data.handle) == CONTENT_STATUS_DONE) {
+					s->already_started = true; /* myos: an error page instead of the script */
+					myos_script_later(c, s->node, "error");
+				}
+				continue;
+			}
 
 			if (content_get_status(s->data.handle) ==
 					CONTENT_STATUS_DONE) {
@@ -96,9 +106,17 @@ nserror html_script_exec(html_content *c, bool allow_defer)
 				size_t size;
 				data = content_get_source_data(
 						s->data.handle, &size );
+				s->already_started = true; /* myos: it may lead back here */
+				myos_script_current(c, s->node);
 				script_handler(c->jsthread, data, size,
 					       nsurl_access(hlcache_handle_get_url(s->data.handle)));
 				have_run_something = true;
+				/* myos: onload of <script src> */
+				if (c->jsthread != NULL && c->scripts != NULL) {
+					myos_script_current(c, NULL);
+					c->scripts[i].already_started = true;
+					myos_script_fire(c, c->scripts[i].node, "load");
+				}
 				/* We have to re-acquire this here since the
 				 * c->scripts array may have been reallocated
 				 * as a result of executing this script.
@@ -110,6 +128,9 @@ nserror html_script_exec(html_content *c, bool allow_defer)
 			}
 		}
 	}
+
+	if (allow_defer)
+		myos_script_run_modules(c);
 
 	if (have_run_something) {
 		return html_proceed_to_done(c);
@@ -144,12 +165,33 @@ html_process_new_script(html_content *c,
 	nscript->ready_exec = false;
 	nscript->async = false;
 	nscript->defer = false;
+	nscript->node = NULL;
+	nscript->encoding = NULL;
 
 	nscript->type = type;
 
 	nscript->mimetype = dom_string_ref(mimetype); /* reference mimetype */
 
 	return nscript;
+}
+
+/* myos: run what has arrived, but not while the boxes of the page are made: they are read from the page */
+static void run_async_scripts(void *pw)
+{
+	html_content *c = pw;
+
+	if (c->aborted)
+		return;
+	if (c->box_conversion_context != NULL) {
+		guit->misc->schedule(20, run_async_scripts, c);
+		return;
+	}
+	if (html_can_begin_conversion(c) && !c->conversion_begun)
+		html_begin_conversion(c); /* runs them too */
+	else
+		html_script_exec(c, false);
+	if (c->conversion_begun)
+		html_proceed_to_done(c);
 }
 
 /**
@@ -183,6 +225,7 @@ convert_script_async_cb(hlcache_handle *script,
 		NSLOG(netsurf, INFO, "script %d done '%s'", i,
 		      nsurl_access(hlcache_handle_get_url(script)));
 		parent->base.active--;
+		parent->late--;
 		NSLOG(netsurf, INFO, "%d fetches active", parent->base.active);
 
 		break;
@@ -195,6 +238,7 @@ convert_script_async_cb(hlcache_handle *script,
 		hlcache_handle_release(script);
 		s->data.handle = NULL;
 		parent->base.active--;
+		parent->late--;
 		NSLOG(netsurf, INFO, "%d fetches active", parent->base.active);
 
 		break;
@@ -203,19 +247,14 @@ convert_script_async_cb(hlcache_handle *script,
 		break;
 	}
 
-	/* if there are no active fetches remaining begin post parse
-	 * conversion
-	 */
-	if (html_can_begin_conversion(parent)) {
-		html_begin_conversion(parent);
+	if (event->type != CONTENT_MSG_DONE && event->type != CONTENT_MSG_ERROR)
+		return NSERROR_OK;
+	if (event->type == CONTENT_MSG_ERROR) {
+		s->already_started = true;
+		myos_script_later(parent, s->node, "error");
 	}
-
-	/* if we have already started converting though, then we can handle the
-	 * scripts as they come in.
-	 */
-	else if (parent->conversion_begun) {
-		return html_script_exec(parent, false);
-	}
+	/* myos: it runs as soon as it is there; the page does not wait for it */
+	run_async_scripts(parent);
 
 	return NSERROR_OK;
 }
@@ -323,8 +362,11 @@ convert_script_sync_cb(hlcache_handle *script,
 			const uint8_t *data;
 			size_t size;
 			data = content_get_source_data(s->data.handle, &size );
+			myos_script_current(parent, s->node);
 			script_handler(parent->jsthread, data, size,
 				       nsurl_access(hlcache_handle_get_url(s->data.handle)));
+			myos_script_current(parent, NULL);
+			myos_script_fire(parent, parent->scripts[i].node, "load");
 		}
 
 		/* continue parse */
@@ -349,6 +391,7 @@ convert_script_sync_cb(hlcache_handle *script,
 		NSLOG(netsurf, INFO, "%d fetches active", parent->base.active);
 
 		s->already_started = true;
+		myos_script_later(parent, s->node, "error");
 
 		/* continue parse */
 		if (parent->parser != NULL && active_sync_scripts == 0) {
@@ -427,6 +470,9 @@ exec_src_script(html_content *c,
 		return DOM_HUBBUB_OK; /* dom error */
 	}
 
+	if (c->script_from_script && !async) {
+		async = true; /* myos */
+	}
 	if (c->parse_completed) {
 		/* After parse completed, all scripts are essentially async */
 		async = true;
@@ -463,6 +509,7 @@ exec_src_script(html_content *c,
 		return DOM_HUBBUB_NOMEM;
 	}
 
+	nscript->node = dom_node_ref(node);
 	/* set up child fetch encoding and quirks */
 	child.charset = c->encoding;
 	child.quirks = c->base.quirks;
@@ -490,6 +537,8 @@ exec_src_script(html_content *c,
 	} else {
 		/* update base content active fetch count */
 		c->base.active++;
+		if (script_type == HTML_SCRIPT_ASYNC)
+			c->late++;
 		NSLOG(netsurf, INFO, "%d fetches active", c->base.active);
 
 		switch (script_type) {
@@ -543,18 +592,57 @@ exec_inline_script(html_content *c, dom_node *node, dom_string *mimetype)
 		return DOM_HUBBUB_DOM;
 	}
 
-	script_handler = select_script_handler(content_factory_type_from_mime_type(lwcmimetype));
+	/* myos: type="" is JavaScript too, JSON is not */
+	script_handler = lwc_string_length(lwcmimetype) == 0 ? js_exec :
+		select_script_handler(content_factory_type_from_mime_type(lwcmimetype));
 	lwc_string_unref(lwcmimetype);
 
 	if (script_handler != NULL) {
+		myos_script_current(c, node);
 		script_handler(c->jsthread,
 			       (const uint8_t *)dom_string_data(script),
 			       dom_string_byte_length(script),
 			       "?inline script?");
+		myos_script_current(c, NULL);
 	}
 	return DOM_HUBBUB_OK;
 }
 
+
+/* myos: <script type="module">, type="importmap", and what is only there for old browsers */
+static bool myos_special_script(html_content *c, dom_node *node, dom_string *type, dom_string *src)
+{
+	const char *t = dom_string_data(type);
+	size_t n = dom_string_byte_length(type);
+	dom_string *name = NULL, *text = NULL;
+	bool old = false;
+
+	if (n == 6 && strncasecmp(t, "module", 6) == 0) {
+		nsurl *url = NULL;
+		if (src != NULL) {
+			if (nsurl_join(c->base_url, dom_string_data(src), &url) != NSERROR_OK)
+				return true;
+			myos_script_module(c, node, url, NULL, 0);
+			nsurl_unref(url);
+		} else if (dom_node_get_text_content(node, &text) == DOM_NO_ERR && text != NULL) {
+			myos_script_module(c, node, NULL, dom_string_data(text), dom_string_byte_length(text));
+			dom_string_unref(text);
+		}
+		return true;
+	}
+	if (n == 9 && strncasecmp(t, "importmap", 9) == 0) {
+		if (dom_node_get_text_content(node, &text) == DOM_NO_ERR && text != NULL) {
+			myos_script_import_map(c, dom_string_data(text), dom_string_byte_length(text));
+			dom_string_unref(text);
+		}
+		return true;
+	}
+	if (dom_string_create((const uint8_t *)"nomodule", 8, &name) == DOM_NO_ERR) {
+		dom_element_has_attribute(node, name, &old);
+		dom_string_unref(name);
+	}
+	return old;
+}
 
 /**
  * process script node parser callback
@@ -594,7 +682,15 @@ html_process_script(void *ctx, dom_node *node)
 	}
 
 	exc = dom_element_get_attribute(node, corestring_dom_src, &src);
-	if (exc != DOM_NO_ERR || src == NULL) {
+	if (exc != DOM_NO_ERR)
+		src = NULL;
+	if (myos_special_script(c, node, mimetype, src)) {
+		if (src != NULL)
+			dom_string_unref(src);
+		dom_string_unref(mimetype);
+		return DOM_HUBBUB_OK;
+	}
+	if (src == NULL) {
 		err = exec_inline_script(c, node, mimetype);
 	} else {
 		err = exec_src_script(c, node, mimetype, src);
@@ -636,7 +732,10 @@ nserror html_script_free(html_content *html)
 {
 	unsigned int i;
 
+	guit->misc->schedule(-1, run_async_scripts, html);
 	for (i = 0; i != html->scripts_count; i++) {
+		if (html->scripts[i].node != NULL)
+			dom_node_unref(html->scripts[i].node);
 		if (html->scripts[i].mimetype != NULL) {
 			dom_string_unref(html->scripts[i].mimetype);
 		}

@@ -14,7 +14,7 @@ enum {
     SYS_GETUID = 41, SYS_CHMOD = 42, SYS_CHOWN = 43, SYS_STAT_FULL = 44, SYS_USER = 45,
     SYS_AUDIO_OPEN = 46, SYS_AUDIO_WRITE = 47, SYS_AUDIO_CONTROL = 48,
     SYS_FONT = 49, SYS_THEME = 50, /* 0 = dark, 1 = light */
-    SYS_WIN_MENUS = 51, SYS_CLIPBOARD = 52, SYS_DOWNLOAD = 53,
+    SYS_WIN_MENUS = 51, SYS_CLIPBOARD = 52, SYS_DOWNLOAD = 53, SYS_RANDOM = 54,
 };
 
 static inline long __syscall(long n, long a, long b, long c, long d) {
@@ -85,6 +85,8 @@ static inline int myos_win_title(int id, const char *t, size_t n) { return (int)
 static inline int myos_win_menus(int id, const char *text, size_t n) { return (int)__syscall(SYS_WIN_MENUS, id, (long)text, (long)n, 0); }
 /* the text clipboard of the whole system. get: returns the full length, copies only when it fits */
 static inline long myos_clipboard_get(char *buf, size_t n) { return __syscall(SYS_CLIPBOARD, (long)buf, (long)n, 0, 0); }
+/* random numbers nobody can guess; 0 = done */
+static inline long myos_random(void *buf, size_t n) { return __syscall(SYS_RANDOM, (long)buf, (long)n, 0, 0); }
 static inline long myos_clipboard_set(const char *text, size_t n) { return __syscall(SYS_CLIPBOARD, (long)text, (long)n, 1, 0); }
 /* ---- web (kernel: http.rs + tls.rs, system call 24) ----
    Sends one HTTP/HTTPS request and returns a file descriptor holding the whole answer, laid out like a real

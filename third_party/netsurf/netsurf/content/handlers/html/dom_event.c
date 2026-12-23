@@ -290,7 +290,9 @@ dom_SCRIPT_showed_up(html_content *htmlc, dom_html_script_element *script)
 		return;
 	}
 
+	htmlc->script_from_script = true; /* myos */
 	res = html_process_script(htmlc, (dom_node *) script);
+	htmlc->script_from_script = false;
 	if (res == DOM_HUBBUB_OK) {
 		NSLOG(netsurf, DEEPDEBUG, "Inserted script has finished running");
 	} else {

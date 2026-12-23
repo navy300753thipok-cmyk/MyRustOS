@@ -99,43 +99,19 @@ static bool is_name_char(uint32_t ch)
  */
 bool _dom_validate_name(dom_string *name)
 {
-	uint32_t ch;
-	size_t clen, slen;
-	parserutils_error err;
-	const uint8_t *s;
+	/* myos: the rule of the HTML standard instead of XML's: pages use names like "@click" and ".value" */
+	size_t slen;
+	const char *s;
 
-	if (name == NULL)
+	if (name == NULL || dom_string_byte_length(name) == 0)
 		return false;
 
-	slen = dom_string_length(name);
-	if (slen == 0)
-		return false;
-
-	s = (const uint8_t *) dom_string_data(name);
+	s = dom_string_data(name);
 	slen = dom_string_byte_length(name);
-	
-	err = parserutils_charset_utf8_to_ucs4(s, slen, &ch, &clen);
-	if (err != PARSERUTILS_OK) {
-		return false;
-	}
-	
-	if (is_first_char(ch) == false)
-		return false;
-	
-	s += clen;
-	slen -= clen;
-	
-	while (slen > 0) {
-		err = parserutils_charset_utf8_to_ucs4(s, slen, &ch, &clen);
-		if (err != PARSERUTILS_OK) {
+	for (size_t i = 0; i < slen; i++) {
+		if (s[i] == 0 || s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\f' || s[i] == '\r' ||
+		    s[i] == '/' || s[i] == '>' || s[i] == '=')
 			return false;
-		}
-
-		if (is_name_char(ch) == false)
-			return false;
-
-		s += clen;
-		slen -= clen;
 	}
 
 	return true;

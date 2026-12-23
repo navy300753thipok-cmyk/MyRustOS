@@ -212,6 +212,13 @@ typedef struct html_content {
 	 */
 	struct form_control *visible_select_menu;
 
+	/** myos: fetches the first display does not wait for (async scripts) */
+	unsigned int late;
+	/** myos: a script put a <script> into the page: never wait for it */
+	bool script_from_script;
+	/** myos: the element the pointer is on */
+	struct dom_node *hover;
+	int last_width, last_height;
 	/* myos: laying the page out again after a script changed it (relayout_myos.c) */
 	bool relayout_pending;
 	bool relayout_running;

@@ -140,3 +140,58 @@ double cbrt(double x) {
     r -= (r * r * r - a) / (3 * r * r);
     return x < 0 ? -r : r;
 }
+
+/* ---------- the rest of C99 that QuickJS needs ---------- */
+double scalbn(double x, int e) { return ldexp(x, e); }
+double copysign(double x, double y) { return __builtin_copysign(x, y); }
+/* rounds halves to the even number, as the FPU is set */
+double rint(double x) { return fabs(x) < 4503599627370496.0 ? copysign((double)x87_rint(x), x) : x; }
+double nearbyint(double x) { return rint(x); }
+long lrint(double x) { return (long)rint(x); }
+double fmin(double x, double y) { return x != x ? y : y != y ? x : x < y || (x == y && signbit(x)) ? x : y; }
+double fmax(double x, double y) { return x != x ? y : y != y ? x : x > y || (x == y && !signbit(x)) ? x : y; }
+double hypot(double x, double y) {
+    if (isinf(x) || isinf(y)) return __builtin_inf();
+    ld a = x, b = y, r = a * a + b * b; /* 80 bits: the squares do not overflow */
+    __asm__("fsqrt" : "=t"(r) : "0"(r));
+    return (double)r;
+}
+/* log(1 + x) without losing the small x */
+static ld log1pl_x87(ld x) {
+    ld r;
+    if (x > -0.29L && x < 0.29L) __asm__("fldln2; fxch; fyl2xp1" : "=t"(r) : "0"(x) : "st(1)");
+    else __asm__("fldln2; fxch; fyl2x" : "=t"(r) : "0"(1 + x) : "st(1)");
+    return r;
+}
+double log1p(double x) {
+    if (x < -1 || x != x) return __builtin_nan("");
+    if (x == -1) return -__builtin_inf();
+    if (x == 0 || isinf(x)) return x;
+    return (double)log1pl_x87(x);
+}
+double expm1(double x) {
+    if (x == 0 || x != x) return x;
+    ld y = (ld)x * 1.442695040888963407359924681001892137L, r;
+    if (y > -1 && y < 1) { __asm__("f2xm1" : "=t"(r) : "0"(y)); return (double)r; }
+    return (double)(exp2l_x87(y) - 1);
+}
+double asinh(double x) {
+    if (x == 0 || x != x || isinf(x)) return x;
+    ld a = fabs(x), q = a * a, root;
+    __asm__("fsqrt" : "=t"(root) : "0"(q + 1));
+    return copysign((double)log1pl_x87(a + q / (1 + root)), x);
+}
+double acosh(double x) {
+    if (x < 1 || x != x) return __builtin_nan("");
+    if (isinf(x)) return x;
+    ld t = (ld)x - 1, root;
+    __asm__("fsqrt" : "=t"(root) : "0"(t * (t + 2)));
+    return (double)log1pl_x87(t + root);
+}
+double atanh(double x) {
+    if (x < -1 || x > 1 || x != x) return __builtin_nan("");
+    if (x == 0) return x;
+    if (fabs(x) == 1) return copysign(__builtin_inf(), x);
+    ld a = fabs(x);
+    return copysign((double)(log1pl_x87(2 * a / (1 - a)) / 2), x);
+}

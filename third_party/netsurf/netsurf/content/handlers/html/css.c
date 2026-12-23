@@ -42,6 +42,8 @@
 
 #include "html/html.h"
 #include "html/private.h"
+#include "myos/script_myos.h"
+#include "myos/css_myos.h"
 #include "html/css.h"
 #include "myos/csspage_myos.h"
 
@@ -115,6 +117,7 @@ html_convert_css_callback(hlcache_handle *css,
 		NSLOG(netsurf, INFO, "done stylesheet slot %d '%s'", i,
 		      nsurl_access(hlcache_handle_get_url(css)));
 		parent->base.active--;
+		myos_script_later(parent, s->node, "load");
 		NSLOG(netsurf, INFO, "%d fetches active", parent->base.active);
 		break;
 
@@ -126,6 +129,7 @@ html_convert_css_callback(hlcache_handle *css,
 		hlcache_handle_release(css);
 		s->sheet = NULL;
 		parent->base.active--;
+		myos_script_later(parent, s->node, "error");
 		NSLOG(netsurf, INFO, "%d fetches active", parent->base.active);
 		break;
 
@@ -139,6 +143,8 @@ html_convert_css_callback(hlcache_handle *css,
 
 	if (html_can_begin_conversion(parent)) {
 		html_begin_conversion(parent);
+	} else if (parent->select_ctx != NULL && (event->type == CONTENT_MSG_DONE || event->type == CONTENT_MSG_ERROR)) {
+		html_relayout_request(parent); /* myos: pictures are still loading, the new style shows now */
 	}
 
 	return NSERROR_OK;
@@ -230,7 +236,8 @@ html_create_style_element(html_content *c, dom_node *style)
 	if (exc == DOM_NO_ERR && val != NULL) {
 		if (strcasestr(dom_string_data(val), "screen") == NULL &&
 				strcasestr(dom_string_data(val),
-						"all") == NULL) {
+						"all") == NULL &&
+				!myos_css_media(dom_string_data(val), dom_string_byte_length(val))) {
 			dom_string_unref(val);
 			return NULL;
 		}
@@ -374,7 +381,8 @@ bool html_css_process_style(html_content *c, dom_node *node)
 	if (exc == DOM_NO_ERR && val != NULL) {
 		if (strcasestr(dom_string_data(val), "screen") == NULL &&
 				strcasestr(dom_string_data(val),
-						"all") == NULL) {
+						"all") == NULL &&
+				!myos_css_media(dom_string_data(val), dom_string_byte_length(val))) {
 			s->unused = true;
 		}
 		dom_string_unref(val);
@@ -428,7 +436,9 @@ bool html_css_process_link(html_content *htmlc, dom_node *node)
 	exc = dom_element_get_attribute(node, corestring_dom_media, &media);
 	if (exc == DOM_NO_ERR && media != NULL) {
 		if (strcasestr(dom_string_data(media), "screen") == NULL &&
-		    strcasestr(dom_string_data(media), "all") == NULL) {
+		    strcasestr(dom_string_data(media), "all") == NULL &&
+		    !myos_css_media(dom_string_data(media), dom_string_byte_length(media))) {
+			myos_script_later(htmlc, node, "load"); /* myos: <link media=print onload="this.media='all'"> */
 			dom_string_unref(media);
 			return true;
 		}
@@ -465,7 +475,7 @@ bool html_css_process_link(html_content *htmlc, dom_node *node)
 	}
 
 	htmlc->stylesheets = stylesheets;
-	htmlc->stylesheets[htmlc->stylesheet_count].node = NULL;
+	htmlc->stylesheets[htmlc->stylesheet_count].node = dom_node_ref(node); /* myos: for its load event */
 	htmlc->stylesheets[htmlc->stylesheet_count].modified = false;
 	htmlc->stylesheets[htmlc->stylesheet_count].unused = false;
 
@@ -682,7 +692,7 @@ html_css_new_selection_context(html_content *c, css_select_ctx **ret_select_ctx)
 		/* TODO: We should probably pass the sheet in anyway, and let
 		 *       libcss handle the filtering.
 		 */
-		if (hsheet->unused) {
+		if (hsheet->unused || !myos_sheet_in_page(hsheet)) { /* myos */
 			continue;
 		}
 

@@ -126,6 +126,17 @@ static void install(void)
 
 int main(int argc, char **argv)
 {
+	/* for whoever works on this: with an (empty) file ~/netsurf.log, errors of scripts and console.error() go there */
+	char path[256];
+	struct stat st;
+	snprintf(path, sizeof path, "%s/netsurf.log", getenv("HOME") != NULL ? getenv("HOME") : "");
+	if (stat(path, &st) == 0) {
+		FILE *f = fopen(path, "w");
+		if (f != NULL) {
+			setvbuf(f, NULL, _IONBF, 0);
+			stderr = stdout = f;
+		}
+	}
 	myos_light = __syscall(SYS_THEME, 0, 0, 0, 0) == 1;
 	if (myos_light)
 		dark_icons();

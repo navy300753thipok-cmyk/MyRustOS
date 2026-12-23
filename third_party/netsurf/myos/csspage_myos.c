@@ -116,9 +116,35 @@ static uint64_t mix_attributes(uint64_t h, dom_element *e)
 	return h;
 }
 
+/* a <style> that was taken out of the page, or is in a <template> or a piece of page a script is still building */
+bool myos_sheet_in_page(const struct html_stylesheet *s)
+{
+	dom_node *n, *up;
+	bool in = s->node == NULL; /* our own sheets */
+
+	for (n = s->node != NULL ? dom_node_ref(s->node) : NULL; n != NULL; n = up) {
+		dom_string *name = NULL;
+		dom_node_type type = 0;
+		bool template = false;
+
+		up = NULL;
+		dom_node_get_node_type(n, &type);
+		if (type == DOM_DOCUMENT_NODE)
+			in = true;
+		else if (type == DOM_ELEMENT_NODE && dom_node_get_node_name(n, &name) == DOM_NO_ERR && name != NULL) {
+			template = dom_string_byte_length(name) == 8 && strcasecmp(dom_string_data(name), "template") == 0;
+			dom_string_unref(name);
+		}
+		if (!in && !template)
+			dom_node_get_parent_node(n, &up);
+		dom_node_unref(n);
+	}
+	return in;
+}
+
 static bool usable(const struct html_stylesheet *s)
 {
-	return !s->unused && s->sheet != NULL && content_get_status(s->sheet) == CONTENT_STATUS_DONE;
+	return myos_sheet_in_page(s) && !s->unused && s->sheet != NULL && content_get_status(s->sheet) == CONTENT_STATUS_DONE;
 }
 
 void myos_page_prepare(struct html_content *c)
@@ -185,4 +211,9 @@ css_stylesheet *myos_page_sheet(struct html_content *c, struct hlcache_handle *s
 char *myos_page_inline(struct html_content *c, const char *text, size_t length, size_t *size)
 {
 	return myos_css_inline(text, length, c->myos_page != NULL ? c->myos_page->vars : NULL, size);
+}
+
+char *myos_page_variable(struct html_content *c, const char *name, size_t length)
+{
+	return c->myos_page != NULL ? myos_css_variable(name, length, c->myos_page->vars) : NULL;
 }

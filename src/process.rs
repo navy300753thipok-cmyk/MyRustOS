@@ -973,6 +973,12 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             };
             crate::downloads::request(url, headers, name, data)
         }
+        // random(buffer, bytes): เลขสุ่มที่เดาไม่ได้ (random.rs) เช่น crypto.getRandomValues ของเว็บ
+        54 => {
+            let Some(out) = user_slice(a, b.min(1 << 20)) else { return -EINVAL };
+            crate::random::fill(out);
+            0
+        }
         // clipboard(buffer, bytes, 0 = อ่าน / 1 = เขียน): อ่านคืนความยาวทั้งหมด ก๊อปให้เมื่อ buffer พอ
         52 if c == 1 => {
             let Some(text) = user_slice(a, b.min(1 << 20)) else { return -EINVAL };

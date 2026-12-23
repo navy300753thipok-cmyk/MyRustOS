@@ -233,7 +233,7 @@ getter Element::id ()
 		duk_push_lstring(ctx, "", 0);
 	} else {
 		duk_push_lstring(ctx, dom_string_data(idstr),
-				 dom_string_length(idstr));
+				 dom_string_byte_length(idstr));
 		dom_string_unref(idstr);
 	}
 	return 1;
@@ -299,7 +299,7 @@ method Element::getAttribute()
 		duk_push_null(ctx);
 	} else {
 		duk_push_lstring(ctx, dom_string_data(attr_value),
-				 dom_string_length(attr_value));
+				 dom_string_byte_length(attr_value));
 		dom_string_unref(attr_value);
 	}
 	return 1;
@@ -368,7 +368,7 @@ getter Element::className ()
 		duk_push_lstring(ctx, "", 0);
 	} else {
 		duk_push_lstring(ctx, dom_string_data(classstr),
-				 dom_string_length(classstr));
+				 dom_string_byte_length(classstr));
 		dom_string_unref(classstr);
 	}
 	return 1;

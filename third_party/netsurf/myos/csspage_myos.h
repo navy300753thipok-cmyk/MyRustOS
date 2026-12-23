@@ -14,6 +14,9 @@ void myos_page_prepare(struct html_content *c);
 css_stylesheet *myos_page_sheet(struct html_content *c, struct hlcache_handle *sheet);
 /* the text of a style="" attribute for LibCSS, free() it */
 char *myos_page_inline(struct html_content *c, const char *text, size_t length, size_t *size);
+struct html_stylesheet;
+bool myos_sheet_in_page(const struct html_stylesheet *s);
+char *myos_page_variable(struct html_content *c, const char *name, size_t length);
 void myos_page_free(struct html_content *c);
 
 #endif
