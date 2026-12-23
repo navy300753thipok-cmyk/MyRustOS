@@ -136,6 +136,11 @@ pub fn start_timer() {
     write(TIMER_START, TICKS_PER_SLICE.load(Ordering::Relaxed));
 }
 
+// บิต 16 = ปิดเสียง
+pub fn stop_timer() {
+    write(TIMER, 1 << 16);
+}
+
 // ส่งคำสั่งถึงคอร์อื่น ต้องเรียกตอนปิด interrupt (แบบ xAPIC เขียนสองครั้ง ห้ามมีใครแทรก)
 fn command(target: u32, low: u32) {
     if X2.load(Ordering::Relaxed) {

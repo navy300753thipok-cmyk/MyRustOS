@@ -78,6 +78,12 @@ mod netsettings;
 mod e1000;
 mod rtl8168;
 mod net_jobs;
+mod downloads;
+mod zip;
+mod archive;
+mod mp3;
+mod takeover;
+mod update;
 mod paging;
 mod pci;
 mod power;
@@ -154,7 +160,12 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     // USB: คีย์บอร์ด/เมาส์/แฟลชไดรฟ์ (ต้องก่อนเปิดดิสก์ เพราะไฟล์อาจเก็บอยู่ในแฟลชไดรฟ์)
     usb::init();
 
+    takeover::init(multiboot_info);
     fs::open_disk();
+    // มีรุ่นใหม่กว่าที่โหลดไว้ = ส่งเครื่องต่อให้มัน (เลือก "original version" ในเมนูบูตเพื่อข้าม)
+    if !storage::is_locked() && !multiboot::has_option(multiboot_info, "original") {
+        update::boot(None);
+    }
     if !storage::is_locked() {
         users::prepare();
     } // โฟลเดอร์ระบบ + /etc/passwd ถ้ายังไม่มี (ดิสก์ใหม่ หรือจากรุ่นที่ยังไม่มีผู้ใช้)
@@ -191,6 +202,16 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     }
     // งาน "usb": เสียบ/ถอดอุปกรณ์ขณะเปิดเครื่อง
     if let Some(task) = tasks::spawn("usb", false, usb::watch) {
+        tasks::release(task);
+    }
+    if let Some(task) = tasks::spawn("update", false, || {
+        tasks::sleep(800);
+        while storage::is_locked() {
+            tasks::sleep(100); // รอผู้ใช้ปลดล็อกดิสก์ก่อน ถึงจะรู้ว่ามีรุ่นที่ต้องยืนยันไหม
+        }
+        update::confirm();
+        alloc::string::String::new()
+    }) {
         tasks::release(task);
     }
     acpi::init(multiboot_info); // วิธีปิดเครื่องของเครื่องนี้
@@ -320,6 +341,7 @@ fn run_desktop(mut screen: Screen) -> ! {
     let mut last_clock_check = 0;
     let mut usb_input = alloc::vec::Vec::new();
     loop {
+        takeover::poll();
         // รับทุกอย่างที่รออยู่ในคิวให้หมดก่อน แล้วค่อยวาดครั้งเดียว
         while let Some(data) = ps2::poll() {
             match data {

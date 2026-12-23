@@ -1232,7 +1232,7 @@ fn place(space: &Space, file: &Arc<fs::Handle>, name: &str, base: u64) -> Result
 }
 
 // แยกบรรทัดคำสั่งเป็นคำ ("..." และ '...' = คำเดียว)
-fn split_words(line: &str) -> Vec<String> {
+pub fn split_words(line: &str) -> Vec<String> {
     let (mut words, mut word, mut quote, mut any) = (Vec::new(), String::new(), None, false);
     let mut chars = line.chars();
     while let Some(c) = chars.next() {

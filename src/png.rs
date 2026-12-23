@@ -15,17 +15,18 @@ const MAX_MATCH: usize = 258;
 const BLOCK: usize = 1 << 16; // กี่ตัวต่อหนึ่งก้อน (แต่ละก้อนมีตาราง Huffman ของตัวเอง)
 
 // ความยาว 3-258 และระยะ 1-32768 แบ่งเป็นช่วง: (ค่าเริ่มของช่วง, จำนวนบิตที่บอกตำแหน่งในช่วง)
-const LENGTHS: [(u16, u8); 29] = [
+pub const LENGTHS: [(u16, u8); 29] = [
     (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0), (10, 0), (11, 1), (13, 1), (15, 1), (17, 1), (19, 2), (23, 2), (27, 2), (31, 2),
     (35, 3), (43, 3), (51, 3), (59, 3), (67, 4), (83, 4), (99, 4), (115, 4), (131, 5), (163, 5), (195, 5), (227, 5), (258, 0),
 ];
-const DISTANCES: [(u16, u8); 30] = [
+pub const DISTANCES: [(u16, u8); 30] = [
     (1, 0), (2, 0), (3, 0), (4, 0), (5, 1), (7, 1), (9, 2), (13, 2), (17, 3), (25, 3), (33, 4), (49, 4), (65, 5), (97, 5), (129, 6), (193, 6),
     (257, 7), (385, 7), (513, 8), (769, 8), (1025, 9), (1537, 9), (2049, 10), (3073, 10), (4097, 11), (6145, 11), (8193, 12), (12289, 12), (16385, 13), (24577, 13),
 ];
 
-struct Bits {
-    out: Vec<u8>,
+#[derive(Default)]
+pub struct Bits {
+    pub out: Vec<u8>,
     hold: u64,
     count: u32,
 }
@@ -38,6 +39,13 @@ impl Bits {
             self.out.push(self.hold as u8);
             self.hold >>= 8;
             self.count -= 8;
+        }
+    }
+
+    // เติมให้เต็มไบต์สุดท้าย
+    pub fn finish(&mut self) {
+        if self.count > 0 {
+            self.put(0, 8 - self.count);
         }
     }
 }
@@ -137,16 +145,38 @@ fn write_block(bits: &mut Bits, symbols: &[(u16, u16)], last: bool) {
     bits.put(code, n);
 }
 
-fn deflate(data: &[u8], bits: &mut Bits) {
+// บีบทีละชิ้นได้ (ไฟล์ใหญ่กว่า RAM): จำ 32 KB ท้ายของชิ้นก่อนไว้ให้ชิ้นถัดไปย้อนไปอ้างถึง
+pub struct Deflate {
+    before: Vec<u8>,
+}
+
+impl Deflate {
+    pub fn new() -> Deflate {
+        Deflate { before: Vec::new() }
+    }
+
+    pub fn add(&mut self, piece: &[u8], last: bool, bits: &mut Bits) {
+        let mut data = core::mem::take(&mut self.before);
+        let start = data.len();
+        data.extend_from_slice(piece);
+        deflate(&data, start, last, bits);
+        data.drain(..data.len().saturating_sub(WINDOW));
+        self.before = data;
+    }
+}
+
+fn deflate(data: &[u8], start: usize, last: bool, bits: &mut Bits) {
     let mut seen = vec![u32::MAX; 1 << 15]; // ท่อน 4 ไบต์แบบนี้เจอล่าสุดที่ไหน
+    let slot_of = |at: usize| (u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]).wrapping_mul(0x9E37_79B1) >> 17) as usize;
+    for at in 0..start.min(data.len().saturating_sub(3)) {
+        seen[slot_of(at)] = at as u32;
+    }
     let mut symbols = Vec::with_capacity(BLOCK);
-    let mut at = 0;
+    let mut at = start;
     while at < data.len() {
         let mut found = None;
         if at + 4 <= data.len() {
-            let word = u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
-            let slot = (word.wrapping_mul(0x9E37_79B1) >> 17) as usize;
-            let before = core::mem::replace(&mut seen[slot], at as u32) as usize;
+            let before = core::mem::replace(&mut seen[slot_of(at)], at as u32) as usize;
             if before < at && at - before < WINDOW {
                 let most = (data.len() - at).min(MAX_MATCH);
                 let n = (0..most).take_while(|&i| data[before + i] == data[at + i]).count();
@@ -170,7 +200,9 @@ fn deflate(data: &[u8], bits: &mut Bits) {
             symbols.clear();
         }
     }
-    write_block(bits, &symbols, true);
+    if last || !symbols.is_empty() {
+        write_block(bits, &symbols, last);
+    }
 }
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8], table: &[u32; 256]) {
@@ -203,10 +235,8 @@ pub fn encode(width: usize, height: usize, rgb: &[u8]) -> Vec<u8> {
         }
     }
     let mut bits = Bits { out: vec![0x78, 0x01], hold: 0, count: 0 };
-    deflate(&filtered, &mut bits);
-    if bits.count > 0 {
-        bits.put(0, 8 - bits.count);
-    }
+    deflate(&filtered, 0, true, &mut bits);
+    bits.finish();
     // ตัวเลขตรวจของ zlib (Adler-32)
     let (mut a, mut b) = (1u32, 0u32);
     for part in filtered.chunks(5552) {

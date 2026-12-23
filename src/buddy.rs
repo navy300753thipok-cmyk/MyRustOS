@@ -278,6 +278,13 @@ impl Heap {
         out
     }
 
+    // หน้าติดกันจากโซนใต้ 4 GiB เท่านั้น
+    pub unsafe fn alloc_low(&mut self, layout: Layout) -> *mut u8 {
+        let out = self.take_pages(0, pages_of(layout.size()), 1).map_or(core::ptr::null_mut(), |p| (p * PAGE) as *mut u8);
+        self.allocations += !out.is_null() as usize;
+        out
+    }
+
     pub unsafe fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
         self.allocations -= 1;
         match class_of(&layout) {

@@ -319,6 +319,7 @@ enum Target {
     Sound,
     Net,
     Clock,
+    Downloads, // มีเฉพาะตอนกำลังโหลดไฟล์
     Dock(AppKind), // ไอคอนแอปใน Dock
     Trash,         // ถังขยะท้าย Dock (แบบ Mac)
 }
@@ -413,6 +414,10 @@ enum MenuCmd {
     NewFolder,
     Copy(usize),
     Cut(usize),
+    Zip(usize),
+    Unzip(usize),
+    FilesZip(usize),
+    FilesUnzip(usize),
     Paste,
     OpenTrash,
     EmptyTrash,
@@ -440,6 +445,8 @@ enum MenuCmd {
     Focus(usize),        // ยกหน้าต่างนี้ขึ้นมา (เมนูของไอคอนใน Dock)
     NewWindow(AppKind),
     Quit(AppKind),       // ปิดทุกหน้าต่างของแอปนี้
+    CancelDownload(u32),
+    OpenDownloads,
     Label,     // หัวเมนู กดไม่ได้
     Separator, // เส้นคั่น
 }
@@ -516,6 +523,7 @@ pub struct Desktop {
     last_title_click: Option<(usize, u64)>,  // คลิกแถบชื่อล่าสุด: ดับเบิลคลิก = ขยาย/คืนขนาด
     right_down: bool,
     wallpaper: usize, // ลำดับใน wallpaper::WALLPAPERS
+    downloads: Vec<crate::downloads::Item>, // ที่กำลังโหลดอยู่ (สำเนาไว้วาด)
     net_status: net::Status, // สถานะเน็ตที่วาดไอคอนไว้ (เปลี่ยนเมื่อไรวาดไอคอนใหม่)
     net_menu_open: bool,
     sound: audio::Info,    // สถานะเสียงที่วาดอยู่ (อ่านจาก audio.rs ใน tick)
@@ -525,6 +533,7 @@ pub struct Desktop {
     switcher: Option<(Vec<usize>, usize)>, // Alt+Tab: (รายการหน้าต่าง, ตัวที่เลือก)
     icons: Vec<DesktopIcon>,
     trash_full: bool,                      // ถังขยะมีของไหม (รูปใน Dock)
+    sync_due: u64,                         // จัดไอคอนครั้งต่อไปได้เมื่อไร (tick)
     fs_version: u64,                       // รุ่นของระบบไฟล์ที่ไอคอนตรงอยู่ (ไม่ตรง = ไฟล์เปลี่ยน ต้องจัดไอคอนใหม่)
     selected_icon: Option<usize>,
     last_icon_click: Option<(usize, u64)>, // ใช้จับดับเบิลคลิกไอคอน
@@ -580,6 +589,7 @@ impl Desktop {
             right_down: false,
             wallpaper: 0,
             net_status: net::Status::Starting,
+            downloads: Vec::new(),
             net_menu_open: false,
             sound: audio::Info { card: String::new(), outputs: Vec::new(), choice: 0, volume: 60, muted: false, streams: Vec::new() },
             sound_menu_open: false,
@@ -588,6 +598,7 @@ impl Desktop {
             switcher: None,
             icons: Vec::new(),
             trash_full: false,
+            sync_due: 0,
             fs_version: u64::MAX,
             selected_icon: None,
             last_icon_click: None,
@@ -1090,8 +1101,45 @@ impl Desktop {
                     self.open_window(AppKind::Player, &title, App::Player(p), player::PIXEL_WIDTH, player::PIXEL_HEIGHT);
                 }
             }
+        } else if crate::archive::is_zip(path) {
+            self.unzip(vec![String::from(path)]); // แบบ Mac: เปิด zip = แตกไว้ข้าง ๆ
         } else {
             self.open_editor(path);
+        }
+    }
+
+    // แตก zip ไว้ในโฟลเดอร์เดียวกับมัน / บีบของพวกนี้เป็น zip: ในงานเบื้องหลัง เสร็จแล้วแจ้งเตือน
+    fn unzip(&mut self, paths: Vec<String>) {
+        self.archive_task("Extracting", paths, |path| {
+            let name = crate::fs::base_name(path);
+            match crate::archive::extract(path, crate::fs::parent(path)) {
+                Ok((target, n)) => alloc::format!("{}: {} in {}", name, files::items_text(n), crate::fs::base_name(&target)),
+                Err(e) => alloc::format!("Can't extract {}: {}", name, e),
+            }
+        });
+    }
+
+    fn compress(&mut self, paths: Vec<String>) {
+        let Some(first) = paths.first() else { return };
+        let out = FS.lock().free_name(crate::fs::parent(first), &crate::archive::name_for(&paths));
+        self.archive_task("Compressing", vec![out], move |out| match crate::archive::create(&paths, out) {
+            Ok(n) => alloc::format!("{}: {}", crate::fs::base_name(out), files::items_text(n)),
+            Err(e) => alloc::format!("Can't make {}: {}", crate::fs::base_name(out), e),
+        });
+    }
+
+    fn archive_task(&mut self, doing: &str, paths: Vec<String>, work: impl Fn(&str) -> String + Send + 'static) {
+        let Some(first) = paths.first() else { return };
+        self.show_toast(alloc::format!("{} {}...", doing, crate::fs::base_name(first)));
+        let task = crate::tasks::spawn("zip", true, move || {
+            for path in &paths {
+                crate::downloads::tell(work(path));
+            }
+            String::new()
+        });
+        match task {
+            Some(task) => crate::tasks::release(task), // release = ไม่รอผล (detach = สั่งหยุดด้วย)
+            None => self.show_toast(String::from("Too many tasks running")),
         }
     }
 
@@ -2278,6 +2326,21 @@ impl Desktop {
                 self.mark(shadowed(self.net_menu_rect()).union(self.target_rect(Target::Net)));
             }
             Target::Clock => self.open_app("calendar"),
+            Target::Downloads => {
+                let mut items: Vec<MenuItem> = Vec::new();
+                for d in &self.downloads {
+                    let state = match d.total {
+                        Some(_) => alloc::format!("{}%", crate::downloads::percent(core::slice::from_ref(d)).unwrap_or(0)),
+                        None => files::size_text(d.got as usize),
+                    };
+                    let short: String = if d.name.chars().count() > 22 { d.name.chars().take(20).chain("..".chars()).collect() } else { d.name.clone() };
+                    items.push(item(&short, &state, MenuCmd::Label, false));
+                    items.push(item("Cancel", "", MenuCmd::CancelDownload(d.id), true));
+                    items.push(separator());
+                }
+                items.push(item("Open Downloads folder", "", MenuCmd::OpenDownloads, true));
+                self.open_menu(self.target_rect(Target::Downloads).x, BAR_H + 2, items);
+            }
             Target::Trash => self.open_trash(),
         }
     }
@@ -2434,6 +2497,7 @@ impl Desktop {
                 // เมนูของแอป Files: บนแถว = ทำกับแถวนั้น, ที่ว่าง = สร้างใหม่
                 let in_trash = matches!(self.windows.get(slot), Some(Some(Window { app: App::Files(f), .. })) if f.in_trash());
                 let can_paste = self.clipboard.is_some() && !in_trash;
+                let zips = matches!(self.windows.get(slot), Some(Some(Window { app: App::Files(f), .. })) if f.chosen_paths().iter().all(|p| crate::archive::is_zip(p)));
                 match files_menu {
                     Some(Some(_)) if in_trash => self.open_menu(x, y, vec![
                         item("Restore", "", MenuCmd::FilesRestore(slot), true),
@@ -2443,6 +2507,7 @@ impl Desktop {
                     ]),
                     Some(Some(_)) => self.open_menu(x, y, vec![
                         item("Open", "Enter", MenuCmd::FilesOpen(slot), true),
+                        if zips { item("Extract", "", MenuCmd::FilesUnzip(slot), true) } else { item("Compress to zip", "", MenuCmd::FilesZip(slot), true) },
                         separator(),
                         item("Copy", "", MenuCmd::FilesCopy(slot), true),
                         item("Cut", "", MenuCmd::FilesCut(slot), true),
@@ -2473,6 +2538,7 @@ impl Desktop {
             Some(i) => vec![
                 item("Open", "Enter", MenuCmd::Open(i), true),
                 item("Open in NetSurf", "", MenuCmd::OpenInBrowser(i), !hit_dir),
+                if self.icon_group(i).iter().all(|p| crate::archive::is_zip(p)) { item("Extract", "", MenuCmd::Unzip(i), true) } else { item("Compress to zip", "", MenuCmd::Zip(i), true) },
                 separator(),
                 item("Copy", "", MenuCmd::Copy(i), true),
                 item("Cut", "", MenuCmd::Cut(i), true),
@@ -2884,8 +2950,10 @@ impl Desktop {
         crate::linux::ring_alarms();
 
         // ไฟล์เปลี่ยน (สร้าง/ลบ/เปลี่ยนชื่อ จาก terminal, editor, wget ...) = จัดไอคอนบน desktop ใหม่
-        if self.login.is_none() && FS.lock().version() != self.fs_version {
-            self.close_menu(); // เลขไอคอนในเมนูอาจไม่ตรงแล้ว
+        // (ไม่เกิน 4 ครั้งต่อวินาที: ไฟล์ที่กำลังดาวน์โหลดเปลี่ยนตลอดเวลา)
+        let tick = crate::pic::ticks();
+        if self.login.is_none() && tick >= self.sync_due && FS.lock().version() != self.fs_version {
+            self.sync_due = tick + 25;
             self.sync_icons();
         }
 
@@ -2908,7 +2976,15 @@ impl Desktop {
             self.sound = sound;
         }
         let ticks = crate::pic::ticks();
-        if let Some(text) = net::take_events().pop() {
+        let uid = crate::tasks::cred().uid;
+        let downloads = if self.login.is_none() { crate::downloads::active(uid) } else { Vec::new() };
+        let look = |d: &[crate::downloads::Item]| (d.len(), crate::downloads::percent(d));
+        if look(&downloads) != look(&self.downloads) {
+            self.mark(self.target_rect(Target::Downloads));
+            self.downloads = downloads;
+            self.mark(self.target_rect(Target::Downloads));
+        }
+        if let Some(text) = (if self.login.is_none() { crate::downloads::take_news(uid) } else { Vec::new() }).pop().or_else(|| net::take_events().pop()) {
             // pop = เอาตัวท้าย (ข่าวล่าสุด) ข่าวเก่ากว่าที่ค้างไม่ต้องโชว์
             self.show_toast(text);
         } else if matches!(self.toast, Some((_, until)) if ticks >= until) {
@@ -3145,6 +3221,9 @@ impl Desktop {
         let sound = small(net.x, 36);
         let lang = small(sound.x, 42);
         out.extend([(clock, Target::Clock), (net, Target::Net), (sound, Target::Sound), (lang, Target::Language)]);
+        if !self.downloads.is_empty() {
+            out.push((small(lang.x, 62), Target::Downloads));
+        }
         // Dock: แต่ละไอคอนกินลงไปถึงขอบล่างของจอ (ลากเมาส์ลงสุดแล้วคลิกได้เลย ไม่ต้องเล็ง)
         let (dock, icons) = self.dock_layout();
         let at = |i: usize| {
@@ -3271,6 +3350,18 @@ impl Desktop {
                     glow(c, hover);
                     let label = if crate::keyboard::thai_mode() { "ไทย" } else { "ENG" };
                     c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 6, label, TASKBAR_TEXT.now());
+                }
+                Target::Downloads => {
+                    glow(c, hover);
+                    // ลูกศรลงถาด + กี่ %
+                    let (x, y, color) = (r.x + 8, r.y + 7, TASKBAR_TEXT.now());
+                    c.fill_rect(Rect::new(x + 5, y, 2, 7), color);
+                    for i in 0..4 {
+                        c.fill_rect(Rect::new(x + 2 + i, y + 5 + i, 8 - 2 * i, 1), color);
+                    }
+                    c.fill_rect(Rect::new(x, y + 12, 12, 2), color);
+                    let text = crate::downloads::percent(&self.downloads).map_or(String::from("..."), |p| alloc::format!("{}%", p));
+                    c.draw_text(x + 17, r.y + 6, &text, color);
                 }
                 Target::Sound => {
                     glow(c, hover || self.sound_menu_open);
@@ -3683,6 +3774,7 @@ impl Desktop {
     // ทำให้ไอคอนตรงกับไฟล์จริง: ไฟล์ที่หายไปเอาไอคอนออก ไฟล์ใหม่ลงช่องว่าง ไอคอนเดิมอยู่ที่เดิม
     fn sync_icons(&mut self) {
         let bin = crate::fs::join(&self.home, crate::fs::TRASH);
+        let trash_was_full = self.trash_full;
         let (version, entries) = {
             let fs = FS.lock();
             // จำไว้ตอนนี้ ไม่ถามตอนวาด: การวาดเกิดพร้อมกันหลายคอร์ ต้องเห็นคำตอบเดียวกัน
@@ -3691,6 +3783,30 @@ impl Desktop {
             let entries: Vec<crate::fs::Entry> = fs.list_dir(&self.home).into_iter().filter(|e| !crate::fs::is_hidden(&e.name)).collect();
             (fs.version(), entries)
         }; // ปลดล็อก FS ตรงนี้
+        let installed: Vec<(u16, AppInfo)> = apps::installed().into_iter().filter(|a| !a.tools).map(|a| (apps::register(&a), a)).collect();
+        // เนื้อไฟล์เปลี่ยนแต่ชื่อเหมือนเดิมหมด (เช่นกำลังดาวน์โหลด): ไอคอน เมนู และการคลิกที่ค้างอยู่ไม่ต้องยุ่ง
+        // วาดใหม่เฉพาะหน้าต่าง Files (ขนาดไฟล์เปลี่ยน) ไม่ใช่ทั้งจอ
+        let same = entries.len() == self.icons.len() && entries.iter().all(|e| self.icons.iter().any(|i| i.name == e.name && i.is_dir == e.is_dir));
+        if same && self.trash_full == trash_was_full && installed == self.apps {
+            self.fs_version = version;
+            let mut changed = NO_RECT;
+            for win in self.windows.iter_mut().flatten() {
+                match &mut win.app {
+                    App::Files(f) => {
+                        f.refresh();
+                        win.title = f.title();
+                    }
+                    App::Store(s) => s.files_changed(), // ชุดคำสั่งที่ติดตั้งไม่มีไอคอน
+                    _ => continue,
+                }
+                if !win.minimized {
+                    changed = changed.union(win.area());
+                }
+            }
+            self.mark(changed);
+            return;
+        }
+        self.close_menu(); // เลขไอคอนในเมนูอาจไม่ตรงแล้ว
         let names: Vec<&String> = entries.iter().map(|e| &e.name).collect();
         let saved = saved_positions(&self.home);
         self.fs_version = version;
@@ -3720,7 +3836,7 @@ impl Desktop {
         self.selected_icon = selected.and_then(|n| self.find_icon(&n));
         self.renaming = renaming.and_then(|(n, text)| self.find_icon(&n).map(|i| (i, text)));
         self.last_icon_click = None;
-        self.apps = apps::installed().into_iter().filter(|a| !a.tools).map(|a| (apps::register(&a), a)).collect();
+        self.apps = installed;
         for win in self.windows.iter_mut().flatten() {
             if let App::Store(s) = &mut win.app {
                 s.files_changed();
@@ -3989,14 +4105,16 @@ impl Desktop {
             for (from, to) in &jobs {
                 let result = crate::fs::copy_any(from, to).and_then(|n| if cut { crate::fs::remove_tree_any(from).map(|_| n) } else { Ok(n) });
                 if let Err(e) = result {
-                    return alloc::format!("copy {} failed: {}", from, e);
+                    crate::downloads::tell(alloc::format!("Can't {} {}: {}", if cut { "move" } else { "copy" }, crate::fs::base_name(from), e));
+                    return String::new();
                 }
             }
-            String::from("done")
+            crate::downloads::tell(alloc::format!("{} {}", if cut { "Moved" } else { "Copied" }, files::items_text(count)));
+            String::new()
         });
         match spawned {
             Some(task) => {
-                crate::tasks::detach(task); // ไม่มีใครรอผล จบแล้วล้างเอง
+                crate::tasks::release(task); // ไม่มีใครรอผล จบแล้วล้างเอง (detach = สั่งหยุดด้วย: เคยทำให้ก๊อปจากแฟลชไดรฟ์ไม่สำเร็จเงียบ ๆ)
                 let verb = if cut { "Moving" } else { "Copying" };
                 let place = self.place_name(dir);
                 self.show_toast(alloc::format!("{} {} to {}...", verb, files::items_text(count), place));
@@ -4236,6 +4354,13 @@ impl Desktop {
                     self.clipboard = Some((names, matches!(cmd, MenuCmd::Cut(_))));
                 }
             }
+            MenuCmd::Zip(i) => self.compress(self.icon_group(i)),
+            MenuCmd::Unzip(i) => self.unzip(self.icon_group(i)),
+            MenuCmd::FilesZip(slot) | MenuCmd::FilesUnzip(slot) => {
+                let Some(Some(Window { app: App::Files(f), .. })) = self.windows.get(slot) else { return };
+                let paths = f.chosen_paths();
+                if matches!(cmd, MenuCmd::FilesZip(_)) { self.compress(paths) } else { self.unzip(paths) }
+            }
             MenuCmd::Paste => {
                 let home = self.home.clone();
                 self.paste_into(&home);
@@ -4303,6 +4428,11 @@ impl Desktop {
             MenuCmd::Power(StartTarget::ShutDown) => crate::power::off(),
             MenuCmd::Power(StartTarget::LogOut) => self.log_out(),
             MenuCmd::Power(_) => {}
+            MenuCmd::CancelDownload(id) => crate::downloads::cancel(id),
+            MenuCmd::OpenDownloads => {
+                let dir = crate::fs::join(&self.home, crate::downloads::FOLDER);
+                self.open_files(&dir);
+            }
             MenuCmd::About => self.open_settings(Page::About),
             MenuCmd::Restore(slot) => self.place(slot, Placement::Normal),
             MenuCmd::Minimize(slot) => self.minimize(slot),
@@ -4426,6 +4556,8 @@ pub(crate) fn file_icon(name: &str) -> Icon {
         Icon::Music
     } else if name.ends_with(".html") || name.ends_with(".htm") {
         Icon::Page
+    } else if crate::archive::is_zip(name) {
+        Icon::Zip
     } else {
         Icon::File
     }

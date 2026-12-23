@@ -59,6 +59,13 @@ pub fn info_size(info_addr: usize) -> usize {
 // ไล่ดูแท็กทีละอัน เรียก visit(ชนิด, address ของแท็ก, ขนาด) ทุกแท็ก
 // visit คืน true = "เจอที่ต้องการแล้ว หยุดได้"
 // impl FnMut(...) = รับ closure ที่แก้ตัวแปรข้างนอกได้ (Mut) เป็นพารามิเตอร์
+pub fn tags(info_addr: usize, mut visit: impl FnMut(u32, usize, usize)) {
+    for_each_tag(info_addr, |kind, tag, size| {
+        visit(kind, tag, size);
+        false
+    });
+}
+
 fn for_each_tag(info_addr: usize, mut visit: impl FnMut(u32, usize, usize) -> bool) {
     let total_size = info_size(info_addr);
     let mut offset = 8; // ข้าม 8 ไบต์แรก (ขนาดทั้งหมด + ช่องสำรอง)

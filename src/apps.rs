@@ -112,7 +112,7 @@ fn store_address() -> String {
     address
 }
 
-fn download(name: &str) -> Result<Vec<u8>, String> {
+pub fn download(name: &str) -> Result<Vec<u8>, String> {
     let r = crate::http::get_big(&format!("{}{}", store_address(), name), MAX_SIZE)?;
     if r.status != 200 {
         return Err(format!("{} {}", r.status, r.reason));
@@ -127,14 +127,20 @@ fn dir() -> String {
     fs::join(&crate::users::home(), DIR)
 }
 
+// ข้อความนี้เซ็นด้วยกุญแจของเจ้าของ OS จริงไหม
+pub fn signed(text: &[u8], signature: &[u8]) -> bool {
+    let (Ok(key), Ok(signature)) = (ed25519_dalek::VerifyingKey::from_bytes(PUBLIC_KEY), <[u8; 64]>::try_from(signature)) else { return false };
+    key.verify_strict(text, &ed25519_dalek::Signature::from_bytes(&signature)).is_ok()
+}
+
 // รายชื่อแอปในคลัง ผ่านการตรวจลายเซ็นแล้ว
 pub fn catalog() -> Result<Vec<AppInfo>, String> {
     let index = download("index.txt").map_err(|e| format!("Can't reach the store: {}", e))?;
     let signature = download("index.sig").map_err(|e| format!("Can't reach the store: {}", e))?;
     let refused = || String::from("The app list has a wrong signature - not using it");
-    let key = ed25519_dalek::VerifyingKey::from_bytes(PUBLIC_KEY).map_err(|_| refused())?;
-    let signature: [u8; 64] = signature.as_slice().try_into().map_err(|_| refused())?;
-    key.verify_strict(&index, &ed25519_dalek::Signature::from_bytes(&signature)).map_err(|_| refused())?;
+    if !signed(&index, &signature) {
+        return Err(refused());
+    }
     let text = String::from_utf8(index).map_err(|_| refused())?;
 
     // ลายเซ็นของเก่าก็ยังถูกต้อง: คนกลางอาจส่งรายการเก่าที่มีช่องโหว่มาให้ จึงจำเลขรุ่นล่าสุดที่เคยเห็น ไม่รับที่เก่ากว่า
@@ -173,7 +179,7 @@ pub fn install(app: &AppInfo) -> Result<(), String> {
     let (program, info) = paths(&app.id);
     if app.tools {
         let damaged = || String::from("The package is damaged");
-        let data = if data.starts_with(PACKED) { crate::image::inflate_zlib(&data[PACKED.len()..], MAX_UNPACKED).map_err(|_| damaged())? } else { data };
+        let data = unpacked(data).ok_or_else(damaged)?;
         let files = unpack(&data).ok_or_else(damaged)?;
         if let Some(disk) = crate::storage::info() {
             if disk.used + data.len() > disk.capacity {
@@ -215,8 +221,12 @@ pub fn install(app: &AppInfo) -> Result<(), String> {
 
 const PACKED: &[u8] = b"MYPKG2\n"; // ตามด้วยแพ็กเกจแบบ MYPKG1 ที่บีบอัดด้วย zlib (ของใหญ่ โหลดเร็วขึ้นครึ่งหนึ่ง)
 
+pub fn unpacked(data: Vec<u8>) -> Option<Vec<u8>> {
+    if data.starts_with(PACKED) { crate::image::inflate_zlib(&data[PACKED.len()..], MAX_UNPACKED).ok() } else { Some(data) }
+}
+
 // แพ็กเกจหลายไฟล์: "MYPKG1" แล้วบรรทัดละ "ขนาด ชื่อ" จบด้วยบรรทัดว่าง ตามด้วยเนื้อไฟล์ต่อกัน
-fn unpack(data: &[u8]) -> Option<Vec<(&str, &[u8])>> {
+pub fn unpack(data: &[u8]) -> Option<Vec<(&str, &[u8])>> {
     let end = data.windows(2).take(32 * 1024).position(|w| w == b"\n\n")?;
     let mut lines = core::str::from_utf8(&data[..end]).ok()?.lines();
     let mut at = end + 2;

@@ -1193,7 +1193,7 @@ pub fn set_urgent(on: bool) {
 
 // งานเช็กเป็นระยะว่ามีคนสั่งหยุดไหม
 pub fn should_stop() -> bool {
-    with(|s| s.slots[s.current()].stop)
+    with(|s| s.running && s.slots[s.current()].stop) // ก่อนระบบงานเริ่ม (ตอนบูต) ไม่มีใครสั่งหยุดได้
 }
 
 pub fn set_progress(percent: u8) {

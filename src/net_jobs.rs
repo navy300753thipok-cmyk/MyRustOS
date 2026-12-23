@@ -4,8 +4,7 @@
 // ถ้ารอในงาน desktop หน้าจอจะค้าง จึงให้แต่ละคำสั่งเป็น task ของตัวเอง (kill ได้ด้วย)
 // งานคืนผลเป็นข้อความ String ซึ่ง terminal พิมพ์ให้ตอนงานจบ
 
-use crate::fs::FS;
-use crate::http;
+use crate::{downloads, http};
 use crate::net::{self, Ip};
 use crate::tasks;
 use alloc::format;
@@ -59,32 +58,16 @@ pub fn nslookup(name: &str) -> String {
 // wget = ดาวน์โหลดหน้าเว็บ (http หรือ https) มาเก็บเป็นไฟล์
 // dir = โฟลเดอร์ที่จะเก็บ ถ้าผู้ใช้ไม่ได้บอกชื่อไฟล์ (ชื่อที่บอกมาเป็น path เต็มแล้ว)
 pub fn wget(address: &str, file: Option<String>, dir: &str) -> String {
-    let response = match http::get(address) {
-        Ok(r) => r,
-        Err(e) => return format!("wget: {}", e),
-    };
-    // ชื่อไฟล์: ที่ผู้ใช้ให้มา หรือท่อนสุดท้ายของ path หรือ index.html
-    let name = file.unwrap_or_else(|| {
-        let path = response.url.split('?').next().unwrap_or("");
-        let last = path.rsplit('/').next().unwrap_or("");
-        let last: String = last.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_').collect();
-        let base = if last.is_empty() || !last.contains('.') && path.ends_with('/') || last.contains(':') { String::from("index.html") } else { last };
-        let base: String = base.chars().take(24).collect();
-        crate::fs::join(dir, &base)
-    });
-    const LIMIT: usize = 1024 * 1024; // ดิสก์เราเล็ก เก็บไม่เกิน 1 MB
-    let size = response.body.len();
-    let keep = &response.body[..size.min(LIMIT)];
-    if let Err(e) = FS.lock().write(&name, keep, false) {
-        return format!("wget: {}: {}", name, e);
+    let place = |r: &http::Response| file.clone().unwrap_or_else(|| crate::fs::join(dir, &downloads::name_of(r)));
+    match downloads::fetch(address, "", &place, &mut |_, _, _| {}) {
+        Ok(done) => {
+            let r = &done.response;
+            let mut out = format!("HTTP {} {}  {}\n  saved {} bytes to {}", r.status, r.reason, r.url, done.size, done.path);
+            if !r.content_type().is_empty() {
+                let _ = write!(out, "  ({})", r.content_type());
+            }
+            out
+        }
+        Err(e) => format!("wget: {}", e),
     }
-    let mut out = format!("HTTP {} {}  {}\n", response.status, response.reason, response.url);
-    let _ = write!(out, "  saved {} bytes to {}", keep.len(), name);
-    if response.content_type().len() > 0 {
-        let _ = write!(out, "  ({})", response.content_type());
-    }
-    if size > LIMIT || response.truncated {
-        out.push_str("\n  (page was too big, only the first part was saved)");
-    }
-    out
 }

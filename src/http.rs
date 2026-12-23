@@ -327,9 +327,8 @@ impl From<&str> for Failure {
     }
 }
 
-// คำขอ-คำตอบหนึ่งรอบบนสายที่ให้มา จบแล้วถ้าสายยังดีอยู่ คืนเข้า POOL
-fn exchange(mut connection: Connection, key: &str, url: &Url, method: &str, extra_headers: &str,
-            body: Option<&[u8]>, limit: usize) -> Result<Response, Failure> {
+// ส่งคำขอแล้วอ่านหัวของคำตอบ คืน (คำตอบที่ยังไม่มีเนื้อหา, เนื้อหาที่บังเอิญอ่านเกินมาแล้ว, เป็น HTTP/1.1 ไหม)
+fn begin(connection: &mut Connection, url: &Url, method: &str, extra_headers: &str, body: Option<&[u8]>) -> Result<(Response, Vec<u8>, bool), Failure> {
     let host = if url.default_port() { url.host.clone() } else { format!("{}:{}", url.host, url.port) };
     // หัวที่โปรแกรมส่งมาเองแทนค่ามาตรฐานได้ (User-Agent, Accept)
     let has = |name: &str| extra_headers.lines().any(|l| l.len() > name.len() && l[..name.len()].eq_ignore_ascii_case(name) && l.as_bytes()[name.len()] == b':');
@@ -358,7 +357,6 @@ fn exchange(mut connection: Connection, key: &str, url: &Url, method: &str, extr
     if let Some(b) = body {
         connection.write_all(b)?;
     }
-    let head_only = method == "HEAD";
 
     // อ่านจนได้หัวครบ (จบด้วยบรรทัดว่าง \r\n\r\n)
     let mut raw: Vec<u8> = Vec::new();
@@ -391,16 +389,32 @@ fn exchange(mut connection: Connection, key: &str, url: &Url, method: &str, extr
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (String::from(name.trim()), String::from(value.trim())))
         .collect();
-    let mut response = Response { status, reason, url: url.to_string(), headers, body: Vec::new(), truncated: false };
+    let response = Response { status, reason, url: url.to_string(), headers, body: Vec::new(), truncated: false };
+    let rest = raw.split_off(header_end + 4);
+    Ok((response, rest, version == "HTTP/1.1"))
+}
+
+// คำขอ-คำตอบหนึ่งรอบบนสายที่ให้มา จบแล้วถ้าสายยังดีอยู่ คืนเข้า POOL
+fn exchange(mut connection: Connection, key: &str, url: &Url, method: &str, extra_headers: &str,
+            body: Option<&[u8]>, limit: usize) -> Result<Response, Failure> {
+    let head_only = method == "HEAD";
+    let (mut response, mut body, modern) = begin(&mut connection, url, method, extra_headers, body)?; // body = ต้นของเนื้อหาที่อ่านเกินหัวมา
+    let status = response.status;
 
     let chunked = response.header("transfer-encoding").map_or(false, |v| v.to_ascii_lowercase().contains("chunked"));
     let length: Option<usize> = response.header("content-length").and_then(|v| v.parse().ok());
     let no_body = head_only || status == 204 || status == 304 || (100..200).contains(&status);
-    let mut body: Vec<u8> = raw.split_off(header_end + 4); // ส่วนที่อ่านเกินหัวมาแล้ว = ต้นของ body
     // ใช้สายนี้ต่อได้ไหม: HTTP/1.1, เว็บไม่ได้บอกปิด, และรู้ว่าคำตอบจบตรงไหน (ไม่ใช่แบบ "อ่านจนเว็บปิดสาย")
     let close = response.header("connection").map_or(false, |v| v.to_ascii_lowercase().contains("close"));
-    let mut reusable = version == "HTTP/1.1" && !close && (no_body || chunked || length.is_some());
+    let mut reusable = modern && !close && (no_body || chunked || length.is_some());
     let mut ended = false; // เว็บปิดสายระหว่างส่ง body
+
+    // ไฟล์ที่ใหญ่เกินแน่ ๆ และไม่ใช่ของที่แสดงในหน้าเว็บได้: ไม่ต้องโหลดมาทิ้ง (NetSurf จะสั่งดาวน์โหลดลงดิสก์แทน)
+    let shown = ["text/", "image/", "application/xhtml", "application/javascript", "application/json"].iter().any(|t| response.content_type().starts_with(t));
+    if !no_body && !shown && status == 200 && length.is_some_and(|n| n > limit) {
+        response.truncated = true;
+        return Ok(response);
+    }
 
     if !no_body {
         loop {
@@ -434,6 +448,100 @@ fn exchange(mut connection: Connection, key: &str, url: &Url, method: &str, extr
     }
     response.body = if chunked { dechunk(&body).map(|(b, _)| b).unwrap_or(body) } else { body };
     Ok(response)
+}
+
+// ---------- รับทีละก้อน (ดาวน์โหลดไฟล์ใหญ่กว่า RAM ได้) ----------
+
+// take ถูกเรียกครั้งแรกด้วยก้อนว่างเมื่อหัวของคำตอบมาถึง แล้วเรียกซ้ำทุกก้อนของเนื้อหา คืน Err = เลิก
+// สายขาดก่อนครบ = Err (คนเรียกขอส่วนที่เหลือต่อเองได้ด้วยหัว Range)
+pub fn stream(address: &str, headers: &str, take: &mut dyn FnMut(&Response, &[u8]) -> Result<(), String>) -> Result<Response, String> {
+    let mut url = Url::parse(address)?;
+    for _ in 0..=MAX_REDIRECTS {
+        let mut connection = Connection::open(&url)?;
+        let (response, mut piece, _) = begin(&mut connection, &url, "GET", headers, None).map_err(|f| match f {
+            Failure::Stale => String::from("the server closed the connection without an answer"),
+            Failure::Error(e) => e,
+        })?;
+        if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(location) = response.header("location") {
+                let next = url.join(location).ok_or_else(|| format!("redirect to an unsupported address: {}", location))?;
+                url = Url::parse(&next)?;
+                continue;
+            }
+        }
+        take(&response, &[])?;
+        let mut chunks = response.header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")).then(Chunks::default);
+        let mut left: Option<u64> = response.header("content-length").and_then(|v| v.parse().ok()).filter(|_| chunks.is_none());
+        loop {
+            if let Some(c) = &mut chunks {
+                c.feed(&mut piece, &mut |data| take(&response, data))?;
+                if c.finished {
+                    return Ok(response);
+                }
+            } else if !piece.is_empty() {
+                if let Some(n) = &mut left {
+                    piece.truncate((*n).min(piece.len() as u64) as usize);
+                    *n -= piece.len() as u64;
+                }
+                if !piece.is_empty() {
+                    take(&response, &piece)?;
+                }
+                piece.clear();
+            }
+            if left == Some(0) {
+                return Ok(response);
+            }
+            if crate::tasks::should_stop() {
+                return Err(String::from("stopped"));
+            }
+            if connection.read(&mut piece)? == 0 {
+                // ปิดสาย = จบ เฉพาะเมื่อเว็บไม่เคยบอกว่ามีเท่าไร
+                return if left.is_none() && chunks.is_none() { Ok(response) } else { Err(String::from("the connection was lost")) };
+            }
+        }
+    }
+    Err(String::from("too many redirects"))
+}
+
+// ถอด chunked ไปเรื่อย ๆ ตามที่ข้อมูลมาถึง
+#[derive(Default)]
+struct Chunks {
+    left: usize, // ข้อมูลของท่อนนี้ที่ยังไม่มา
+    tail: bool,  // รอ \r\n ท้ายท่อน
+    finished: bool,
+}
+
+impl Chunks {
+    // กินจากต้น input เท่าที่กินได้ ที่เหลือ (บรรทัดที่ยังมาไม่ครบ) คงไว้
+    fn feed(&mut self, input: &mut Vec<u8>, out: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+        let mut at = 0;
+        while at < input.len() && !self.finished {
+            if self.left > 0 {
+                let n = self.left.min(input.len() - at);
+                out(&input[at..at + n])?;
+                at += n;
+                self.left -= n;
+                self.tail = self.left == 0;
+                continue;
+            }
+            let Some(end) = find(&input[at..], b"\r\n") else {
+                if input.len() - at > 4096 {
+                    return Err(String::from("the server sent a broken answer"));
+                }
+                break;
+            };
+            let line = &input[at..at + end];
+            at += end + 2;
+            if core::mem::take(&mut self.tail) && line.is_empty() {
+                continue;
+            }
+            let size = core::str::from_utf8(line).ok().and_then(|l| usize::from_str_radix(l.split(';').next().unwrap_or("").trim(), 16).ok());
+            self.left = size.ok_or("the server sent a broken answer")?;
+            self.finished = self.left == 0;
+        }
+        input.drain(..at);
+        Ok(())
+    }
 }
 
 // หา needle ใน haystack คืนตำแหน่งแรก

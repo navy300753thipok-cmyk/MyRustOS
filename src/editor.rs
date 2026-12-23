@@ -97,6 +97,7 @@ pub struct Editor {
     message: String,
     pub wants_close: bool,
     cred: crate::users::Cred, // เปิดไฟล์ในนามใคร บันทึกก็ในนามคนนั้น (เช่น sudo edit)
+    partial: bool,   // หน้านี้ไม่ใช่เนื้อไฟล์จริงทั้งหมด (ใหญ่ไป ไม่ใช่ข้อความ เปิดไม่ได้): ห้ามบันทึก
     pub saved: bool, // เพิ่งบันทึก ให้ desktop วาดแอป Files ใหม่
     view_cols: usize, // ขนาดที่เห็น (เปลี่ยนตามขนาดหน้าต่าง)
     view_rows: usize,
@@ -108,10 +109,22 @@ impl Editor {
     // เปิดไฟล์ ถ้าไม่มีไฟล์นี้ก็เริ่มด้วยหน้าว่าง (สร้างไฟล์จริงตอนบันทึก)
     pub fn open(name: &str) -> Editor {
         // read_any: ไฟล์ใน RAM หรือบนดิสก์ FAT (/mnt) ก็ได้
+        // ที่เห็นไม่ใช่เนื้อไฟล์จริงทั้งหมด = ห้ามบันทึก ไม่งั้นไฟล์จริง (วิดีโอ ไฟล์ใหญ่) ถูกทับด้วยหน้าว่าง
+        let mut partial = true;
         let (text, message) = match crate::fs::read_any(name) {
             Ok(data) if data.len() > MAX_FILE => (String::new(), String::from("File is too big for the editor (max 1 MB)")),
-            Ok(data) => (String::from_utf8_lossy(&data).into_owned(), String::from("Ctrl+S save  Ctrl+Z undo  Ctrl+Q quit")),
-            Err(crate::fs::FsError::NotFound) => (String::new(), String::from("New file - Ctrl+S to create it")),
+            Ok(data) => match String::from_utf8(data) {
+                Ok(text) if !text.contains('\0') => {
+                    partial = false;
+                    (text, String::from("Ctrl+S save  Ctrl+Z undo  Ctrl+Q quit"))
+                }
+                Ok(text) => (text, String::from("This is not a text file: look only")),
+                Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), String::from("This is not a text file (UTF-8): look only")),
+            },
+            Err(crate::fs::FsError::NotFound) => {
+                partial = false;
+                (String::new(), String::from("New file - Ctrl+S to create it"))
+            }
             Err(e) => (String::new(), alloc::format!("Cannot open: {}", e)),
         };
         // Tab → 4 ช่องว่าง, ตัดอักขระ \r ตัวอื่นเก็บไว้ทั้งหมด (ไทยแสดงได้, ตัวที่ฟอนต์ไม่มีขึ้นเป็น ■ แต่ไม่หาย)
@@ -153,6 +166,7 @@ impl Editor {
             message,
             wants_close: false,
             cred: crate::tasks::cred(),
+            partial,
             saved: false,
             view_cols: VIEW_COLS,
             view_rows: VIEW_ROWS,
@@ -829,6 +843,10 @@ impl Editor {
     }
 
     fn save(&mut self) {
+        if self.partial {
+            self.message = String::from("Not saved: that would destroy the real file");
+            return;
+        }
         // join = ต่อทุกบรรทัดด้วย \n คั่น (ไฟล์ข้อความแบบ Unix จบด้วย \n)
         let mut text = self.lines.join("\n");
         if !text.is_empty() {

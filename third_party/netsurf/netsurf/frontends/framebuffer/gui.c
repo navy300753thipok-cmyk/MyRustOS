@@ -38,6 +38,7 @@
 #include "netsurf/keypress.h"
 #include "netsurf/clipboard.h" /* myos */
 #include "desktop/gui_internal.h" /* myos: guit */
+#include "myos/download_myos.h" /* myos */
 #include "desktop/browser_history.h"
 #include "netsurf/plotters.h"
 #include "netsurf/window.h"
@@ -747,6 +748,8 @@ fb_browser_window_click(fbtk_widget_t *widget, fbtk_callback_info *cbi)
 			 * clear PRESSED state and pass to core */
 			gui_drag.state = GUI_DRAG_NONE;
 			mouse = BROWSER_MOUSE_CLICK_1;
+			if (myos_shift) /* myos: Shift + click on a link = download it */
+				mouse |= BROWSER_MOUSE_MOD_1;
 			break;
 
 		case NSFB_KEY_MOUSE_3:
@@ -1181,6 +1184,7 @@ myos_menu(int action)
 			nsurl_unref(url);
 		}
 		break;
+	case MENU_SAVE_PAGE: myos_save_page(gw->bw); break;
 	case MENU_HISTORY: fb_local_history_present(fbtk, gw->bw); break;
 	case MENU_ADDRESS:
 		if (gw->url != NULL)
@@ -2283,6 +2287,7 @@ main(int argc, char** argv)
 	nsfb_t *nsfb;
 	struct netsurf_table framebuffer_table = {
 		.misc = &framebuffer_misc_table,
+		.download = myos_download_table, /* myos: download_myos.c */
 		.window = &framebuffer_window_table,
 		.clipboard = framebuffer_clipboard_table,
 		.fetch = framebuffer_fetch_table,

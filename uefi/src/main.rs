@@ -156,22 +156,29 @@ fn print(st: *mut SystemTable, text: &str) {
 }
 
 // ทางถอย: ถ้าเครื่องมีปัญหากับการใช้หลายคอร์ กด 1 ตอนบูตเพื่อใช้คอร์เดียว
-fn wants_one_core(st: *mut SystemTable) -> bool {
-    print(st, "Press 1 now to use only one CPU core.\n");
+// แป้นที่กดในวินาทีแรก: 1 = คอร์เดียว, 0 = ไม่ใช้รุ่นที่อัปเดตไว้บนดิสก์
+fn boot_option(st: *mut SystemTable) -> Option<&'static [u8; 16]> {
+    print(st, "Press 1 now to use only one CPU core, 0 to start without updates.\n");
     let stall = boot_fn!(st, STALL, extern "efiapi" fn(usize) -> Status);
     let input = unsafe { (*st).console_in } as *mut TextInput;
     if input.is_null() {
-        return false;
+        return None;
     }
     for _ in 0..20 {
         let mut key = [0u16; 2];
-        if unsafe { ((*input).read_key)(input, &mut key) } == SUCCESS && key[1] == '1' as u16 {
-            print(st, "Using one core.\n");
-            return true;
+        if unsafe { ((*input).read_key)(input, &mut key) } == SUCCESS {
+            if key[1] == '1' as u16 {
+                print(st, "Using one core.\n");
+                return Some(b"cores=1\0\0\0\0\0\0\0\0\0");
+            }
+            if key[1] == '0' as u16 {
+                print(st, "Starting without updates.\n");
+                return Some(b"original\0\0\0\0\0\0\0\0");
+            }
         }
         stall(50_000);
     }
-    false
+    None
 }
 
 fn fail(st: *mut SystemTable, text: &str) -> Status {
@@ -309,7 +316,7 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
         PLAN = Plan { entry, info_address, staging, page_tables: tables, stack_top: stack + 16 * 4096, info_length: 0 };
     }
 
-    let one_core = wants_one_core(st);
+    let option = boot_option(st);
     let rsdp = find_rsdp(st);
 
     // 2) จอ: หา GOP แล้วเลือกโหมด 1920x1080 (ถ้ามี) ไม่งั้นโหมดใหญ่สุดที่ไม่เกิน 1920x1200
@@ -426,13 +433,13 @@ extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
         at += 32;
 
         // แท็ก 1: ตัวเลือกของเคอร์เนล
-        if one_core {
+        if let Some(text) = option {
             put32(at, 1);
-            put32(at + 4, 8 + 8);
-            for (i, b) in b"cores=1\0".iter().enumerate() {
+            put32(at + 4, 8 + 16);
+            for (i, b) in text.iter().enumerate() {
                 put8(at + 8 + i, *b);
             }
-            at += 16;
+            at += 24;
         }
         // แท็ก 15 (หรือ 14 = รุ่นเก่า): สำเนา RSDP
         if let Some((table, length)) = rsdp {

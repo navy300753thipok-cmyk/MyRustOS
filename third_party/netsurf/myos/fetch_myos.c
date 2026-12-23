@@ -32,6 +32,7 @@
 #include "content/urldb.h"
 #include "content/fetch.h"
 #include "content/fetchers.h"
+#include "download_myos.h"
 
 struct myos_fetch {
 	struct fetch *parent;
@@ -219,6 +220,27 @@ static char *read_all(int fd, size_t *out_len)
 	return buf;
 }
 
+/* Content-Disposition: ...; filename*=UTF-8''%E0%B9%84.pdf  -> filename="%E0%B9%84.pdf"
+   (NetSurf knows only the plain form; the kernel turns %XX into letters). NULL = leave the line alone */
+static char *file_name_header(const char *line, size_t n)
+{
+	if (n < 20 || strncasecmp(line, "Content-Disposition:", 20) != 0)
+		return NULL;
+	for (size_t i = 20; i + 10 < n; i++) {
+		if (strncasecmp(line + i, "filename*=", 10) != 0)
+			continue;
+		size_t from = i + 10, end = from;
+		for (; end < n && line[end] != ';' && line[end] != ' ' && line[end] != '"'; end++)
+			if (line[end] == '\'')
+				from = end + 1;
+		char *out = malloc(end - from + 64);
+		if (out != NULL)
+			sprintf(out, "Content-Disposition: attachment; filename=\"%.*s\"", (int)(end - from), line + from);
+		return out;
+	}
+	return NULL;
+}
+
 /* give NetSurf the answer: status, headers, body */
 static void deliver(struct myos_fetch *f, char *answer, size_t len)
 {
@@ -250,11 +272,15 @@ static void deliver(struct myos_fetch *f, char *answer, size_t len)
 		size_t n = (size_t)(eol - line);
 		if (n > 12 && strncasecmp(line, "X-Final-Url:", 12) == 0) {
 			/* ours, not the server's */
+		} else if (n > 12 && strncasecmp(line, "X-Truncated:", 12) == 0) {
+			myos_download_cut(f->url);
 		} else {
+			char *better = file_name_header(line, n);
 			msg.type = FETCH_HEADER;
-			msg.data.header_or_data.buf = (const uint8_t *)line;
-			msg.data.header_or_data.len = n;
+			msg.data.header_or_data.buf = (const uint8_t *)(better != NULL ? better : line);
+			msg.data.header_or_data.len = better != NULL ? strlen(better) : n;
 			send_msg(f, &msg);
+			free(better);
 			if (n > 9 && strncasecmp(line, "Location:", 9) == 0) {
 				const char *v = line + 9;
 				while (*v == ' ' || *v == '\t') v++;
@@ -289,6 +315,8 @@ static void deliver(struct myos_fetch *f, char *answer, size_t len)
 		send_msg(f, &msg);
 	} else {
 		size_t body_len = len - (size_t)(end + 4 - answer);
+		if (body_len == 0 && f->only_2xx == false && strstr(answer, "\r\nX-Truncated: 1") != NULL)
+			body_len = 1; /* the zero byte after the headers: without any data NetSurf would not look at the type */
 		if (body_len > 0) {
 			msg.type = FETCH_DATA;
 			msg.data.header_or_data.buf = (const uint8_t *)end + 4;

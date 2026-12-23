@@ -140,9 +140,12 @@ static int shortcut(unsigned key)
 	case 'a': return MENU_SELECT_ALL;
 	case 'r': return MENU_RELOAD;
 	case 'l': return MENU_ADDRESS;
+	case 's': return MENU_SAVE_PAGE;
 	}
 	return 0;
 }
+
+int myos_shift; /* download_myos.h */
 
 static void translate(const myos_event *ev)
 {
@@ -152,6 +155,7 @@ static void translate(const myos_event *ev)
 		break;
 	case MYOS_EV_DOWN:
 	case MYOS_EV_UP:
+		myos_shift = (ev->mods & MYOS_MOD_SHIFT) != 0;
 		push_move(ev->x, ev->y);
 		push(ev->kind == MYOS_EV_DOWN ? NSFB_EVENT_KEY_DOWN : NSFB_EVENT_KEY_UP,
 		     ev->button == 2 ? NSFB_KEY_MOUSE_3 : NSFB_KEY_MOUSE_1);

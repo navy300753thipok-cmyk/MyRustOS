@@ -926,10 +926,19 @@ fn grouped(text: &str) -> String {
 }
 
 // เปิดดิสก์ที่เข้ารหัสไว้ (ช้าโดยตั้งใจ ~1 วินาที เรียกจากงานเบื้องหลัง) แล้ว with_volume ใช้ได้
-pub fn unlock(password: &str) -> Result<(), &'static str> {
+pub fn unlock(password: &str) -> Result<[u8; 64], &'static str> {
+    let key = {
+        let guard = LOCKED.lock();
+        let locked = guard.as_ref().ok_or("the disk is not locked")?;
+        open_head(&locked.head, password).ok_or("Wrong password, try again")?.1
+    };
+    unlock_with(key).map(|_| key)
+}
+
+// ใช้กุญแจตรง ๆ (รับช่วงจากเคอร์เนลก่อนหน้าที่ผู้ใช้ปลดล็อกไปแล้ว)
+pub fn unlock_with(key: [u8; 64]) -> Result<(), &'static str> {
     let mut guard = LOCKED.lock();
     let locked = guard.as_ref().ok_or("the disk is not locked")?;
-    let (_, key) = open_head(&locked.head, password).ok_or("Wrong password, try again")?;
     *locked.part.lock.lock() = Layer { key: Some(Arc::new(Xts::new(&key))), edge: locked.moving.map_or(0, |m| m.edge) };
     *MOVING.lock() = locked.moving;
     if let Err(why) = open_ext4(locked.part.clone(), &locked.place) {

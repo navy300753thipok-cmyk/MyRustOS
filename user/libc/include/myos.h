@@ -14,7 +14,7 @@ enum {
     SYS_GETUID = 41, SYS_CHMOD = 42, SYS_CHOWN = 43, SYS_STAT_FULL = 44, SYS_USER = 45,
     SYS_AUDIO_OPEN = 46, SYS_AUDIO_WRITE = 47, SYS_AUDIO_CONTROL = 48,
     SYS_FONT = 49, SYS_THEME = 50, /* 0 = dark, 1 = light */
-    SYS_WIN_MENUS = 51, SYS_CLIPBOARD = 52,
+    SYS_WIN_MENUS = 51, SYS_CLIPBOARD = 52, SYS_DOWNLOAD = 53,
 };
 
 static inline long __syscall(long n, long a, long b, long c, long d) {
@@ -109,6 +109,14 @@ static inline int myos_http_async(const char *method, const char *url, const cha
     return (int)__syscall(24, (long)t, (follow_redirects ? 1 : 0) | 2, 0, 0);
 }
 static inline int myos_http_poll(int id) { return (int)__syscall(28, id, 0, 0, 0); }
+
+/* Keep a file in the Downloads folder of the user. With data: written at once. data NULL: the kernel loads the
+   address itself in the background, of any size, and the desktop shows the progress. name "" = from the address */
+static inline int myos_download(const char *url, const char *headers, const char *name, const void *data, size_t size) {
+    unsigned long t[8] = { (unsigned long)url, __builtin_strlen(url), (unsigned long)headers, __builtin_strlen(headers),
+                           (unsigned long)name, __builtin_strlen(name), (unsigned long)data, size };
+    return (int)__syscall(SYS_DOWNLOAD, (long)t, 0, 0, 0);
+}
 
 /* pictures: the kernel's own PNG / JPEG / BMP decoder.
    myos_image_size reads only the header; myos_image_decode fills out (width * height pixels, 0x00RRGGBB)

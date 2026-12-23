@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 const SIZES: [usize; 5] = [18, 28, 44, 56, 88]; // ตัวสุดท้ายเป็นต้นแบบของไอคอนที่กำลังขยายใน Dock
 const EACH: usize = (18 * 18 + 28 * 28 + 44 * 44 + 56 * 56 + 88 * 88) * 4;
-const COUNT: usize = Icon::Clock as usize + 1; // Clock = ตัวสุดท้ายใน enum
+const COUNT: usize = Icon::Zip as usize + 1; // Zip = ตัวสุดท้ายใน enum
 const FIRST: u32 = 0xE800; // ไอคอนภาพแทนด้วยตัวอักษรช่วงนี้ (ช่วง "ใช้ส่วนตัว" ของ Unicode) ส่งผ่าน (Rgb, char) เดิมได้เลย
 
 // ลำดับต้องตรงกับ tools/art/icons.html
@@ -24,7 +24,7 @@ const FIRST: u32 = 0xE800; // ไอคอนภาพแทนด้วยต�
 pub enum Icon {
     Files, Terminal, NetSurf, Editor, Store, Tasks, Settings, Viewer, Music, Program, Trash, TrashFull, Start,
     Network, Sound, Bluetooth, Display, Palette, Keyboard, Storage, Accounts, About, Folder, File, Page,
-    Calculator, Calendar, Clock,
+    Calculator, Calendar, Clock, Zip,
 }
 
 impl Icon {

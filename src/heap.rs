@@ -226,6 +226,20 @@ pub fn block(len: usize) -> Option<alloc::vec::Vec<u8>> {
     }
 }
 
+// แบบเดียวกันแต่ต้องอยู่ใต้ 4 GiB และเริ่มที่ขอบหน้า (takeover.rs)
+pub fn low_block(len: usize) -> Option<alloc::vec::Vec<u8>> {
+    let layout = Layout::array::<u8>(len).ok().filter(|l| l.size() >= PAGE)?;
+    let out = unsafe { HEAP.lock().alloc_low(layout) };
+    if out.is_null() {
+        return None;
+    }
+    // SAFETY: เหมือน block
+    unsafe {
+        core::ptr::write_bytes(out, 0, len);
+        Some(alloc::vec::Vec::from_raw_parts(out, len, len))
+    }
+}
+
 // (ว่างทั้งหมด, ก้อนใหญ่สุด) ของก้อนหลัก
 pub fn room() -> (usize, usize) {
     let h = HEAP.lock();
@@ -284,6 +298,12 @@ pub fn self_test() -> bool {
     let after = stats();
     // buddy เก็บหน้าว่างไว้หนึ่งหน้าต่อขนาด จึงยอมให้ "ใช้อยู่" ต่างได้ไม่กี่หน้า
     after.allocations == before.allocations && after.used <= before.used + 16 * PAGE
+}
+
+// เหมือน is_ram แต่ช่วงนั้นคร่อมหลายรายการที่ติดกันได้ (แผนที่ของ UEFI ซอยละเอียด)
+pub fn all_usable(from: u64, to: u64) -> bool {
+    let regions = REGIONS.lock();
+    regions.0[..regions.1].iter().filter(|r| r.kind == 1).map(|r| (r.base + r.length).min(to).saturating_sub(r.base.max(from))).sum::<u64>() == to - from
 }
 
 // ช่วงนี้เป็น RAM ที่ใช้ได้ทั้งช่วงไหม (ตามแผนที่ของตัวบูต)

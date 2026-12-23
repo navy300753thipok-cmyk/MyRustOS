@@ -1,4 +1,4 @@
-// player.rs — แอป Music: เล่นไฟล์ WAV / FLAC จากระบบไฟล์
+// player.rs — แอป Music: เล่นไฟล์ WAV / FLAC / MP3 จากระบบไฟล์
 //
 // - ถอดรหัสในงานเบื้องหลัง "music" (หนึ่งงานต่อหนึ่งเพลง) หน้าจอจึงไม่กระตุก และเสียงไม่สะดุดเวลาลากหน้าต่าง
 // - หน้าต่างกับงานคุยกันผ่าน Shared: หน้าต่างฝากคำสั่ง (หยุด/เลื่อน) งานบอกว่าถอดถึงไหนแล้ว
@@ -336,14 +336,13 @@ fn clock(ms: u64) -> String {
 // งานเบื้องหลัง: อ่านไฟล์ ถอดรหัส ป้อนตัวผสมเสียง
 fn play_file(path: &str, shared: &Shared) -> Result<(), String> {
     let data = fs::read_any(path).map_err(|_| String::from("Cannot read the file"))?;
-    let kind = if data.starts_with(b"fLaC") { "FLAC" } else { "WAV" };
     let mut song = Song::open(Arc::new(data))?;
     let stream = audio::open("Music", song.rate, 2, 0).ok_or_else(|| String::from("No sound card found"))?;
     shared.stream.store(stream, Ordering::Release);
     let about = About {
         title: song.title.clone(),
         artist: song.artist.clone(),
-        format: format!("{}  {}.{} kHz  {}-bit  {}", kind, song.rate / 1000, song.rate / 100 % 10, song.bits, if song.channels == 1 { "mono" } else { "stereo" }),
+        format: format!("{}  {}.{} kHz  {}", song.format, song.rate / 1000, song.rate / 100 % 10, if song.channels == 1 { "mono" } else { "stereo" }),
         rate: song.rate,
         total: song.total,
     };

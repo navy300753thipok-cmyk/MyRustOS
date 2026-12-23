@@ -342,7 +342,7 @@ impl UserWin {
     }
 
     pub fn mouse(&self, kind: u32, x: i32, y: i32, button: i32) {
-        push(self.id, Event { kind, x, y, button, ..Event::default() });
+        push(self.id, Event { kind, x, y, button, mods: (crate::keyboard::ctrl_held() as u32) | ((crate::keyboard::shift_held() as u32) << 1), ..Event::default() });
     }
 
     pub fn menu(&self, item: u32) {

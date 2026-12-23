@@ -98,6 +98,7 @@ const HELP: &str = "Commands:
   poweroff          turn off the computer
   int3, crash       test CPU exceptions (crash stops the OS!)
   edit FILE         open FILE in the text editor
+  zip NAME.zip FILES, unzip FILE.zip [-d DIR], unzip -l FILE.zip
   view PICTURE      show a PNG/JPEG/BMP picture (Left/Right = next picture)
   calc [EXPR]       calculate, e.g. calc (2+3)*4/3  (no EXPR = open app)
 Background jobs (run while you keep working):
@@ -110,9 +111,10 @@ Background jobs (run while you keep working):
   ps, kill PID, top  list tasks / stop one / open Task Manager
 Disks: df, mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
   swapon, swapoff   the part of memory that is on the disk (/swapfile)
+  osupdate          is there a newer My Rust OS?  sudo osupdate install | remove
   growdisk (use the free space after the end), cryptdisk (is the disk encrypted?)
   quota, repquota, setquota NAME SIZE [FILES]   how much disk a user may use
-Sound: play FILE.wav/.flac, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
+Sound: play FILE.wav/.flac/.mp3, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
 Bluetooth: bluetooth (list devices nearby), bluetooth search
 User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  ./FILE [ARGS]  (Ctrl+C stops)
@@ -126,8 +128,8 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
-    "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "ln", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota",
+    "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "ln", "zip", "unzip", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota", "osupdate",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf",
 ];
@@ -315,7 +317,7 @@ impl Terminal {
     // ข้อความต้อนรับ + prompt แรก
     pub fn start(&mut self) {
         self.color = Color::Yellow;
-        let _ = writeln!(self, "My Rust OS 0.1 - terminal");
+        let _ = writeln!(self, "My Rust OS {} - terminal", crate::update::VERSION);
         self.color = Color::Normal;
         let _ = writeln!(self, "Type 'help' to see the commands.\n");
         self.prompt();
@@ -1509,6 +1511,8 @@ impl Terminal {
             "mv" => self.mv(args),
             "cp" => self.cp(args),
             "ln" => self.ln(args),
+            "zip" => self.zip(args),
+            "unzip" => self.unzip(args),
             "trash" => self.trash(args),
             "files" => {
                 let dir = self.path(args);
@@ -1768,7 +1772,7 @@ impl Terminal {
             }
             "wget" if !args.is_empty() => {
                 let mut words = args.split_whitespace();
-                let address = String::from(words.next().unwrap_or(""));
+                let address = String::from(words.next().unwrap_or("").trim_matches(|c| c == '"' || c == '\''));
                 // ไม่ได้บอกชื่อไฟล์ = ตั้งชื่อเองแล้วเก็บในโฟลเดอร์ปัจจุบัน
                 let file = words.next().map(|f| self.path(f));
                 let dir = self.cwd.clone();
@@ -1780,6 +1784,7 @@ impl Terminal {
             "nslookup" => self.error("usage: nslookup NAME   (e.g. nslookup example.com)"),
             "mount" => self.mount(args),
             "swapon" | "swapoff" => self.swap(command),
+            "osupdate" => self.os_update(args),
             "growdisk" | "cryptdisk" | "quota" | "setquota" | "repquota" => self.disk_command(command, args),
             "df" => match crate::storage::info() {
                 // df = disk free: ใช้ดิสก์ไปเท่าไร
@@ -1798,7 +1803,7 @@ impl Terminal {
             },
             "uname" => {
                 if args == "-a" {
-                    let _ = writeln!(self, "MyRustOS myos 0.1.0 x86_64");
+                    let _ = writeln!(self, "MyRustOS myos {} x86_64", crate::update::VERSION);
                 } else {
                     let _ = writeln!(self, "MyRustOS");
                 }
@@ -2140,6 +2145,54 @@ impl Terminal {
         }
     }
 
+    // zip NAME.zip FILES... = บีบ  unzip FILE.zip [-d DIR] = แตก  unzip -l FILE.zip = ดูรายชื่อ
+    fn zip(&mut self, args: &str) {
+        let words = crate::linux::split_words(args);
+        let [out, files @ ..] = &words[..] else { return self.error("usage: zip NAME.zip FILES...") };
+        if files.is_empty() {
+            return self.error("usage: zip NAME.zip FILES...");
+        }
+        let mut out = self.path(out);
+        if !crate::archive::is_zip(&out) {
+            out.push_str(".zip");
+        }
+        if FS.lock().exists(&out) {
+            return self.error("zip: that file already exists");
+        }
+        let files: Vec<String> = files.iter().map(|f| self.path(f)).collect();
+        if let Some(missing) = files.iter().find(|f| !FS.lock().exists(f)) {
+            let missing = missing.clone();
+            return self.fs_error("zip", &missing, crate::fs::FsError::NotFound);
+        }
+        self.files_changed = true;
+        self.start_job(&alloc::format!("zip {}", args), move || match crate::archive::create(&files, &out) {
+            Ok(n) => alloc::format!("{} files in {}", n, crate::fs::base_name(&out)),
+            Err(e) => alloc::format!("zip: {}", e),
+        });
+    }
+
+    fn unzip(&mut self, args: &str) {
+        let mut words = crate::linux::split_words(args);
+        let list = words.iter().position(|w| w == "-l").map(|i| words.remove(i)).is_some();
+        let dir = match words.iter().position(|w| w == "-d") {
+            Some(i) if i + 1 < words.len() => {
+                words.remove(i);
+                self.path(&words.remove(i))
+            }
+            _ => self.cwd.clone(),
+        };
+        let [file] = &words[..] else { return self.error("usage: unzip FILE.zip [-d DIR]   |   unzip -l FILE.zip") };
+        let file = self.path(file);
+        if !list && !FS.lock().is_dir(&dir) {
+            return self.error("unzip: no such folder");
+        }
+        self.files_changed = true;
+        self.start_job(&alloc::format!("unzip {}", args), move || {
+            let done = if list { crate::archive::listing(&file) } else { crate::archive::extract(&file, &dir).map(|(to, n)| alloc::format!("{} files in {}", n, crate::fs::base_name(&to))) };
+            done.unwrap_or_else(|e| alloc::format!("unzip: {}", e))
+        });
+    }
+
     // ln -s TARGET NAME = ทางลัด (จำแค่ path), ln FILE NAME = ชื่อที่สองของไฟล์เดิม (hard link)
     fn ln(&mut self, args: &str) {
         let soft = args.split_whitespace().any(|w| w == "-s");
@@ -2339,6 +2392,27 @@ impl Terminal {
             (false, true) if crate::swap::stop() => "swap is off (/swapfile can be deleted now)",
             (false, true) => "not enough memory to take everything back",
         }));
+    }
+
+    fn os_update(&mut self, args: &str) {
+        use crate::update::{self, Stage};
+        let _ = writeln!(self, "this is My Rust OS {}", update::VERSION);
+        let root = tasks::cred().is_root();
+        match args {
+            "" => self.start_job("osupdate", || match update::check() {
+                Stage::Found(info) => alloc::format!("{}\n  {}\n  sudo osupdate install", update::text(&Stage::Found(info.clone())), info.notes.join("\n  ")),
+                stage => update::text(&stage),
+            }),
+            "install" | "remove" if !root => self.error("osupdate: only root can do that (use sudo)"),
+            "install" => self.start_job("osupdate install", || update::text(&update::install())),
+            "remove" => match update::remove() {
+                Ok(()) => {
+                    let _ = writeln!(self, "removed; restart to use the version you boot from");
+                }
+                Err(e) => self.error(&alloc::format!("osupdate: {}", e)),
+            },
+            _ => self.error("usage: osupdate [install | remove]"),
+        }
     }
 
     // growdisk, cryptdisk, quota, repquota, setquota NAME SIZE [FILES]

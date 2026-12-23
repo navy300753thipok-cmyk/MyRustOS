@@ -956,6 +956,21 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             let Some(text) = user_slice(b, c.min(4096)) else { return -EINVAL };
             crate::usergfx::set_menus(pid, a as u32, &String::from_utf8_lossy(text))
         }
+        // download(ตาราง): ดูที่ downloads.rs
+        53 => {
+            let Some(raw) = user_slice(a, 64) else { return -EINVAL };
+            let v: Vec<u64> = raw.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+            let text = |i: usize, most: u64| if v[i + 1] == 0 { Some(String::new()) } else { user_slice(v[i], v[i + 1].min(most)).map(|b| String::from_utf8_lossy(b).into_owned()) };
+            let (Some(url), Some(headers), Some(name)) = (text(0, 8192), text(2, 65536), text(4, 1024)) else { return -EINVAL };
+            let data = match v[6] {
+                0 => None,
+                at => match user_slice(at, v[7].min(crate::fs::MAX_WHOLE as u64)) {
+                    Some(b) => Some(b.to_vec()),
+                    None => return -EINVAL,
+                },
+            };
+            crate::downloads::request(url, headers, name, data)
+        }
         // clipboard(buffer, bytes, 0 = อ่าน / 1 = เขียน): อ่านคืนความยาวทั้งหมด ก๊อปให้เมื่อ buffer พอ
         52 if c == 1 => {
             let Some(text) = user_slice(a, b.min(1 << 20)) else { return -EINVAL };
@@ -1094,6 +1109,9 @@ fn http_answer(method: &str, url: &str, headers: &str, body: Option<&[u8]>, foll
             data.extend_from_slice(format!("HTTP/1.1 {} {}\r\nX-Final-Url: {}\r\n", r.status, r.reason, r.url).as_bytes());
             for (name, value) in &r.headers {
                 data.extend_from_slice(format!("{}: {}\r\n", name, value).as_bytes());
+            }
+            if r.truncated {
+                data.extend_from_slice(b"X-Truncated: 1\r\n"); // มาไม่ครบ: ไฟล์แบบนี้ให้โหลดลงดิสก์ด้วย system call 53
             }
             data.extend_from_slice(b"\r\n");
             data.extend_from_slice(&r.body);

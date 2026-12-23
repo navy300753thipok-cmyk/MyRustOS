@@ -130,6 +130,7 @@ pub struct Settings {
     hot: Option<usize>,   // การ์ดที่เมาส์ชี้ (BACK = ปุ่มย้อนกลับ)
     sound: audio::Info,
     bluetooth: bluetooth::Info,
+    stage: crate::update::Stage, // การอัปเดตที่วาดอยู่ (หน้า About)
     up: u64, // วินาทีที่เปิดเครื่องมา (หน้า About)
     width: i32,
     height: i32,
@@ -148,6 +149,7 @@ impl Settings {
             form: None,
             waiting: None,
             message: None,
+            stage: crate::update::stage(),
             sample: String::new(),
             wallpaper: wallpaper::load(),
             search: String::new(),
@@ -197,6 +199,11 @@ impl Settings {
         let up = now / crate::pic::TIMER_HZ;
         let clock = core::mem::replace(&mut self.up, up) != up && self.page == Page::About;
         let mut network = (self.network.update(now) && self.page == Page::Network) || clock;
+        if self.page == Page::About && now % 10 < 2 {
+            let stage = crate::update::stage();
+            network |= stage != self.stage;
+            self.stage = stage;
+        }
         if self.page == Page::Sound && now % 10 < 2 {
             let sound = audio::info();
             network |= sound != self.sound;
@@ -480,6 +487,11 @@ impl Settings {
         match self.page {
             Page::Network => self.network.click(x - SIDE_W, y, now),
             Page::Sound => self.click_sound(x, y),
+            Page::About => {
+                if self.update_button(self.body()).contains(x, y) {
+                    self.click_update();
+                }
+            }
             Page::Display => {
                 if let Some(i) = (0..display::MODES.len()).find(|&i| self.mode_rect(i).contains(x, y)) {
                     let (w, h) = display::MODES[i];
@@ -604,6 +616,40 @@ impl Settings {
                 self.message = None;
             }
             None => {}
+        }
+    }
+
+    fn update_button(&self, b: Rect) -> Rect {
+        Rect::new(b.right() - 158, b.y + 60, 158, 30)
+    }
+
+    // ปุ่มเดียวเปลี่ยนหน้าที่ตามขั้น (None = กดไม่ได้ตอนนี้)
+    fn update_label(&self) -> Option<&'static str> {
+        use crate::update::Stage;
+        match &self.stage {
+            Stage::Busy(_) => None,
+            Stage::Found(_) => self.is_admin.then_some("Download and install"),
+            Stage::Ready(_) => Some("Restart now"),
+            _ => Some("Check for updates"),
+        }
+    }
+
+    fn click_update(&mut self) {
+        use crate::update::{self, Stage};
+        if self.update_label().is_none() {
+            return;
+        }
+        let install = match &self.stage {
+            Stage::Ready(_) => return crate::power::restart(),
+            Stage::Found(_) => true,
+            _ => false,
+        };
+        let work = move || {
+            if install { update::install() } else { update::check() };
+            String::new()
+        };
+        if let Some(task) = tasks::spawn("update", false, work) {
+            tasks::release(task);
         }
     }
 
@@ -978,7 +1024,7 @@ impl Settings {
     fn draw_about(&self, c: &mut Canvas, b: Rect) {
         c.fill_circle(b.x + 28, b.y + 76, 26, Rgb(222, 99, 52));
         c.draw_text_scaled(b.x + 20, b.y + 60, "R", WHITE, 2);
-        c.draw_text(b.x + 72, b.y + 58, "My Rust OS 0.1", TEXT.now());
+        c.draw_text(b.x + 72, b.y + 58, &format!("My Rust OS {}", crate::update::VERSION), TEXT.now());
         c.draw_text(b.x + 72, b.y + 78, "A Unix-like hobby OS written in Rust", DIM.now());
         let heap = crate::heap::stats();
         let up = self.up;
@@ -993,6 +1039,20 @@ impl Settings {
             ("Up time", format!("{}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60)),
             ("Fonts", String::from("Inter, Noto Sans Thai (OFL; Terminal: licenses)")),
         ];
+        // อัปเดต: ปุ่มขวาบน ข้อความกับรายการของใหม่อยู่ล่างสุด
+        let r = self.update_button(b);
+        match self.update_label() {
+            Some(label) => button(c, r, label, matches!(self.stage, crate::update::Stage::Found(_) | crate::update::Stage::Ready(_))),
+            None => button(c, r, "Working...", false),
+        }
+        let status = crate::update::text(&self.stage);
+        let color = if matches!(self.stage, crate::update::Stage::Failed(_)) { BAD.now() } else { TEXT.now() };
+        c.draw_text(b.x, b.y + 350, &status, color);
+        if let crate::update::Stage::Found(info) = &self.stage {
+            for (i, note) in info.notes.iter().take(5).enumerate() {
+                c.draw_text(b.x + 12, b.y + 374 + i as i32 * 20, &format!("- {}", note), DIM.now());
+            }
+        }
         for (i, (label, text)) in lines.iter().enumerate() {
             let y = b.y + 128 + i as i32 * 26;
             c.draw_text(b.x, y, label, DIM.now());

@@ -424,6 +424,11 @@ pub fn sync() {
     }
 }
 
+// บันทึกเดี๋ยวนี้ และบอกว่าลงดิสก์จริงไหม
+pub fn save_now() -> bool {
+    save()
+}
+
 fn save() -> bool {
     let _saving = SAVING.lock();
     crate::vm::collect_written(); // สิ่งที่โปรแกรมเขียนผ่าน mmap ตั้งแต่ครั้งก่อน
@@ -2080,6 +2085,11 @@ pub fn open_disk() {
         }
         Mounted::Locked => {
             serial_println!("disk: encrypted, waiting for the password");
+            if let Some(key) = crate::takeover::take_secret() {
+                if crate::storage::unlock_with(key).is_ok() && matches!(crate::storage::with_volume(|v| FS.lock().attach(v)), Some(Ok(()))) {
+                    return;
+                }
+            }
             FS.lock().reset(); // ว่างเปล่าไปก่อน หน้าล็อกอินถามรหัสดิสก์แล้วเรียก open_locked
         }
         Mounted::Unusable(why) => {
@@ -2090,11 +2100,11 @@ pub fn open_disk() {
 }
 
 // ปลดล็อกดิสก์ที่เข้ารหัสไว้ แล้วโหลดไฟล์ (ช้า เรียกจากงานเบื้องหลัง)
-pub fn open_locked(password: &str) -> Result<(), &'static str> {
-    crate::storage::unlock(password)?;
+pub fn open_locked(password: &str) -> Result<[u8; 64], &'static str> {
+    let key = crate::storage::unlock(password)?;
     let _saving = SAVING.lock();
     match crate::storage::with_volume(|v| FS.lock().attach(v)) {
-        Some(Ok(())) => Ok(()),
+        Some(Ok(())) => Ok(key),
         other => {
             serial_println!("disk: can't read the files: {:?}", other);
             crate::storage::give_up("the disk is damaged, run e2fsck on it in Linux");

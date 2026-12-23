@@ -99,6 +99,11 @@ impl Device {
 // หาอุปกรณ์ทุกตัวตาม "ประเภท" (class, subclass, prog-if) เช่น 01/06/01 = ดิสก์ AHCI, 0C/03/30 = USB xHCI
 // ใช้กับอุปกรณ์มาตรฐานที่ทุกยี่ห้อคุยภาษาเดียวกัน (ไม่ต้องรู้รุ่น)
 pub fn find_class(class: u8, subclass: u8, prog_if: u8) -> alloc::vec::Vec<Device> {
+    let wanted = (class as u32) << 16 | (subclass as u32) << 8 | prog_if as u32;
+    all().into_iter().filter(|d| d.read32(0x08) >> 8 == wanted).collect()
+}
+
+pub fn all() -> alloc::vec::Vec<Device> {
     let mut found = alloc::vec::Vec::new();
     for bus in 0..=255u8 {
         for slot in 0..32u8 {
@@ -110,11 +115,7 @@ pub fn find_class(class: u8, subclass: u8, prog_if: u8) -> alloc::vec::Vec<Devic
                     }
                     continue;
                 }
-                // offset 0x08: บิต 24-31 = class, 16-23 = subclass, 8-15 = prog-if
-                let code = d.read32(0x08);
-                if (code >> 24) as u8 == class && (code >> 16) as u8 == subclass && (code >> 8) as u8 == prog_if {
-                    found.push(d);
-                }
+                found.push(d); // offset 0x08: บิต 24-31 = class, 16-23 = subclass, 8-15 = prog-if
                 // function 0 ที่ไม่ใช่อุปกรณ์หลาย function (บิต 7 ของ header type) ไม่ต้องดู function อื่น
                 if function == 0 && (d.read32(0x0C) >> 16) & 0x80 == 0 {
                     break;

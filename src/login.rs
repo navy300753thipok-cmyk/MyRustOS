@@ -164,7 +164,8 @@ impl Login {
                 let _root = crate::tasks::AsUser::root();
                 // ปลดล็อกแล้วยังไม่ใช่การล็อกอิน: update สร้างหน้าใหม่จากบัญชีบนดิสก์
                 *result.lock() = Some(Err(match crate::fs::open_locked(&password) {
-                    Ok(()) => {
+                    Ok(key) => {
+                        crate::update::boot(Some(key)); // มีรุ่นใหม่กว่าอยู่บนดิสก์ที่เพิ่งเปิดได้ = ส่งเครื่องต่อให้มัน
                         users::prepare();
                         crate::net::reload_settings();
                         String::new()
