@@ -128,6 +128,7 @@ extern "C" fn ap_entry(cpu: usize) -> ! {
     gdt::load_cpu(cpu);
     interrupts::load();
     crate::paging::setup_pat(); // ต้องเหมือนคอร์แรก
+    crate::avx::init_cpu(false);
     crate::vm::init_cpu();
     apic::enable(false);
     tasks::join(cpu); // กลายเป็นงาน idle ของคอร์นี้

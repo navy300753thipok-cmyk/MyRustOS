@@ -355,6 +355,10 @@ pub fn jump(cr3: u64, entry: u64, stack_top: u64) -> ! {
             // FPU ของโปรแกรมเริ่มสะอาดแบบที่ C คาดไว้: fninit = x87 ความละเอียด 64 บิต ปิด exception ทุกตัว
             // (ค่าตอนเปิดเครื่องเปิด exception ไว้ คำสั่ง x87 แรกที่ปัดเศษจะค้าง), MXCSR 0x1F80 = ค่ามาตรฐานของ SSE
             "fninit",
+            "cmp byte ptr [rip + use_xsave], 0",
+            "je 2f",
+            "vzeroall",       // ค่าใน ymm ของเคอร์เนลก็ห้ามรั่ว
+            "2:",
             "push 0x1F80",
             "ldmxcsr [rsp]",
             "add rsp, 8",
@@ -424,7 +428,7 @@ pub fn trap_fault(frame: &mut InterruptFrame, fx: *mut u8, address: u64) -> bool
     unsafe {
         let saved = at as *mut KernelFault;
         (*saved).context.frame = *frame;
-        core::ptr::copy_nonoverlapping(fx, (&raw mut (*saved).context.fx) as *mut u8, 512);
+        core::ptr::copy_nonoverlapping(fx, (&raw mut (*saved).context.fx) as *mut u8, crate::avx::AREA);
         (*saved).address = address;
         (*saved).error = error;
     }
@@ -1374,14 +1378,22 @@ fn return_to_user(context: &Context) -> ! {
     unsafe {
         core::arch::asm!(
             "cli",
-            "fxrstor [{fx}]",
-            "mov rsp, {frame}",
+            "cmp byte ptr [rip + use_xsave], 0",
+            "je 2f",
+            "xor edx, edx",
+            "mov eax, 7",
+            "xrstor [rcx]",
+            "jmp 3f",
+            "2:",
+            "fxrstor [rcx]",
+            "3:",
+            "mov rsp, rsi",
             "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
             "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax",
             "add rsp, 16",
             "iretq",
-            fx = in(reg) context.fx.as_ptr(),
-            frame = in(reg) &context.frame as *const InterruptFrame,
+            in("rcx") context.fx.as_ptr(),
+            in("rsi") &context.frame as *const InterruptFrame,
             options(noreturn)
         );
     }

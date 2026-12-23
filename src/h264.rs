@@ -10,9 +10,11 @@
 //
 // ทำได้: Constrained Baseline, Main, High แบบ 8 บิต 4:2:0 ภาพเต็มเฟรม | ไม่ทำ: interlaced, 10 บิต, 4:4:4, FMO/ASO
 
+use crate::h264_simd as simd;
 use crate::h264_tables::*;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -477,6 +479,7 @@ struct Mb {
     skip: bool,
     direct: bool, // B_Direct_16x16 หรือ B_Skip
     t8: bool,
+    whole: bool, // ทั้งช่องเลื่อนเท่ากัน
     qp: i8,
     qpc: [i8; 2],
     cbp: u8,       // บิต 0-3 luma, 4-5 สี
@@ -846,6 +849,7 @@ impl Decoder {
             coef: [0; 384],
             implicit: if pps.bi_mode == 2 { implicit } else { Vec::new() },
             scale,
+            fast: simd::ON.load(Ordering::Relaxed),
         };
         w.run(first, now.w * now.h, init)
     }
@@ -1135,6 +1139,7 @@ struct Worker<'a> {
     coef: [i32; 384],
     implicit: Vec<i32>,
     scale: Vec<Option<i32>>,
+    fast: bool, // ใช้ AVX2
 }
 
 impl Worker<'_> {
@@ -1179,6 +1184,7 @@ impl Worker<'_> {
                     self.direct(15);
                 } else {
                     self.skip_motion();
+                    self.m.whole = true;
                 }
                 self.predict_inter();
             } else {
@@ -1403,6 +1409,7 @@ impl Worker<'_> {
             let (w, h) = [(4, 4), (4, 2), (2, 4)][shape as usize];
             let parts = [(0, 0, a), (if shape == 2 { 2 } else { 0 }, if shape == 1 { 2 } else { 0 }, b)];
             let parts = &parts[..if shape == 0 { 1 } else { 2 }];
+            self.m.whole = shape == 0;
             for l in 0..2 {
                 for &(x, y, lists) in parts {
                     let r = if lists >> l & 1 == 0 { -1 } else { self.ref_index(l, x, y)? };
@@ -1727,7 +1734,8 @@ impl Worker<'_> {
             let first = motion(s, x, y);
             (0..n * n).all(|i| motion(s, x + i % n, y + i / n) == first)
         };
-        if same(self, 0, 0, 4) {
+        if self.m.whole || same(self, 0, 0, 4) {
+            self.m.whole = true;
             let (r, mv) = motion(self, 0, 0);
             self.block(0, 0, 16, r, mv);
             return;
@@ -1751,52 +1759,49 @@ impl Worker<'_> {
         let (px, py) = (self.x * 16 + x, self.y * 16 + y);
         let s = self.s;
         let pic = |l: usize| &*s.refs[l][r[l] as usize].pic;
-        let mut one = [0u8; 256];
         let mut two = [0u8; 256];
+        let fast = self.fast;
         for plane in 0..3 {
             let (n, px, py) = if plane == 0 { (n, px, py) } else { (n / 2, px / 2, py / 2) };
-            let fetch = |l: usize, out: &mut [u8; 256]| {
+            let (to, stride) = match plane {
+                0 => (&mut self.pic.y, self.pic.w),
+                1 => (&mut self.pic.u, self.pic.w / 2),
+                _ => (&mut self.pic.v, self.pic.w / 2),
+            };
+            let one = &mut to[py * stride + px..];
+            let fetch = |l: usize, out: &mut [u8], os: usize| {
                 let p = pic(l);
                 match plane {
-                    0 => luma(&p.y, p.w, p.h, px as i32 * 4 + mv[l][0] as i32, py as i32 * 4 + mv[l][1] as i32, n, out),
-                    1 => chroma(&p.u, p.w / 2, p.h / 2, px as i32 * 8 + mv[l][0] as i32, py as i32 * 8 + mv[l][1] as i32, n, out),
-                    _ => chroma(&p.v, p.w / 2, p.h / 2, px as i32 * 8 + mv[l][0] as i32, py as i32 * 8 + mv[l][1] as i32, n, out),
+                    0 => luma(&p.y, p.w, p.h, px as i32 * 4 + mv[l][0] as i32, py as i32 * 4 + mv[l][1] as i32, n, out, os, fast),
+                    1 => chroma(&p.u, p.w / 2, p.h / 2, px as i32 * 8 + mv[l][0] as i32, py as i32 * 8 + mv[l][1] as i32, n, out, os, fast),
+                    _ => chroma(&p.v, p.w / 2, p.h / 2, px as i32 * 8 + mv[l][0] as i32, py as i32 * 8 + mv[l][1] as i32, n, out, os, fast),
                 }
             };
             let both = r[0] >= 0 && r[1] >= 0;
             let list = if r[0] >= 0 { 0 } else { 1 };
-            fetch(list, &mut one);
+            fetch(list, one, stride);
             if both {
-                fetch(1, &mut two);
+                fetch(1, &mut two, n);
                 let implicit = self.implicit.get(r[0] as usize * s.refs[1].len() + r[1] as usize).filter(|&&w| w != 32);
                 if let Some(e) = &s.weights {
                     let (a, b) = (e.w[0][r[0] as usize][plane], e.w[1][r[1] as usize][plane]);
-                    mix(&mut one, &two, n, a.0, b.0, e.log[plane.min(1)], (a.1 + b.1 + 1) >> 1);
+                    mix(one, stride, &two, n, a.0, b.0, e.log[plane.min(1)], (a.1 + b.1 + 1) >> 1);
                 } else if let Some(&w) = implicit {
-                    mix(&mut one, &two, n, 64 - w, w, 5, 0);
+                    mix(one, stride, &two, n, 64 - w, w, 5, 0);
                 } else {
-                    for (a, b) in one[..n * n].iter_mut().zip(&two[..n * n]) {
-                        *a = ((*a as u16 + *b as u16 + 1) >> 1) as u8;
-                    }
+                    average(one, stride, &two, n, fast);
                 }
             } else if let Some(e) = &s.weights {
                 let (w, o) = e.w[list][r[list] as usize][plane];
                 let log = e.log[plane.min(1)];
                 if (w, o) != (1 << log, 0) {
                     let round = if log > 0 { 1 << (log - 1) } else { 0 };
-                    for a in &mut one[..n * n] {
-                        *a = (((*a as i32 * w + round) >> log) + o).clamp(0, 255) as u8;
+                    for row in one.chunks_mut(stride).take(n) {
+                        for a in &mut row[..n] {
+                            *a = (((*a as i32 * w + round) >> log) + o).clamp(0, 255) as u8;
+                        }
                     }
                 }
-            }
-            let (to, stride) = match plane {
-                0 => (&mut self.pic.y, self.pic.w),
-                1 => (&mut self.pic.u, self.pic.w / 2),
-                _ => (&mut self.pic.v, self.pic.w / 2),
-            };
-            for (row, from) in one[..n * n].chunks_exact(n).enumerate() {
-                let p = (py + row) * stride + px;
-                to[p..p + n].copy_from_slice(from);
             }
         }
     }
@@ -2587,37 +2592,48 @@ fn window<'a>(from: &'a [u8], stride: usize, rows: usize, x: i32, y: i32, w: usi
 }
 
 // ตำแหน่งละเอียด 1/4 จุด: ครึ่งจุดใช้ตัวกรอง 6 จุด (1 -5 20 20 -5 1) เศษหนึ่งส่วนสี่ = เฉลี่ยสองค่าข้าง ๆ
-fn luma(from: &[u8], stride: usize, rows: usize, x: i32, y: i32, n: usize, out: &mut [u8; 256]) {
+fn luma(from: &[u8], stride: usize, rows: usize, x: i32, y: i32, n: usize, out: &mut [u8], os: usize, fast: bool) {
     let (fx, fy) = ((x & 3) as usize, (y & 3) as usize);
     let mut room = [0u8; 21 * 24];
     let (p, s) = window(from, stride, rows, (x >> 2) - 2, (y >> 2) - 2, n + 5, n + 5, &mut room);
-    let whole = |dx: usize, dy: usize, out: &mut [u8; 256]| {
+    let whole = |dx: usize, dy: usize, out: &mut [u8], os: usize| {
         for j in 0..n {
-            out[j * n..j * n + n].copy_from_slice(&p[(j + 2 + dy) * s + 2 + dx..][..n]);
+            out[j * os..j * os + n].copy_from_slice(&p[(j + 2 + dy) * s + 2 + dx..][..n]);
         }
     };
     if fx == 0 && fy == 0 {
-        whole(0, 0, out);
+        whole(0, 0, out, os);
         return;
     }
     let six = |a: i32, b: i32, c: i32, d: i32, e: i32, f: i32| a - 5 * b + 20 * c + 20 * d - 5 * e + f;
-    let across = |dy: usize, out: &mut [u8; 256]| {
+    let across = |dy: usize, out: &mut [u8], os: usize| {
+        if fast {
+            // SAFETY: ON เป็นจริงเมื่อ CPU มี AVX2
+            return unsafe { simd::across(p, s, dy, n, out, os) };
+        }
         for j in 0..n {
             let r = &p[(j + 2 + dy) * s..][..n + 5];
-            for (o, r) in out[j * n..j * n + n].iter_mut().zip(r.windows(6)) {
+            for (o, r) in out[j * os..j * os + n].iter_mut().zip(r.windows(6)) {
                 *o = clip((six(r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32, r[4] as i32, r[5] as i32) + 16) >> 5);
             }
         }
     };
-    let down = |dx: usize, out: &mut [u8; 256]| {
+    let down = |dx: usize, out: &mut [u8], os: usize| {
+        if fast {
+            // SAFETY: ON เป็นจริงเมื่อ CPU มี AVX2
+            return unsafe { simd::down(p, s, dx, n, out, os) };
+        }
         for j in 0..n {
             let r: [&[u8]; 6] = core::array::from_fn(|k| &p[(j + k) * s + 2 + dx..][..n]);
             for i in 0..n {
-                out[j * n + i] = clip((six(r[0][i] as i32, r[1][i] as i32, r[2][i] as i32, r[3][i] as i32, r[4][i] as i32, r[5][i] as i32) + 16) >> 5);
+                out[j * os + i] = clip((six(r[0][i] as i32, r[1][i] as i32, r[2][i] as i32, r[3][i] as i32, r[4][i] as i32, r[5][i] as i32) + 16) >> 5);
             }
         }
     };
-    let middle = |out: &mut [u8; 256]| {
+    let middle = |out: &mut [u8], os: usize| {
+        if fast {
+            return unsafe { simd::middle(p, s, n, out, os) };
+        }
         let mut t = [0i16; 21 * 16];
         for j in 0..n + 5 {
             let r = &p[j * s..][..n + 5];
@@ -2628,63 +2644,78 @@ fn luma(from: &[u8], stride: usize, rows: usize, x: i32, y: i32, n: usize, out: 
         for j in 0..n {
             let r: [&[i16]; 6] = core::array::from_fn(|k| &t[(j + k) * 16..][..n]);
             for i in 0..n {
-                out[j * n + i] = clip((six(r[0][i] as i32, r[1][i] as i32, r[2][i] as i32, r[3][i] as i32, r[4][i] as i32, r[5][i] as i32) + 512) >> 10);
+                out[j * os + i] = clip((six(r[0][i] as i32, r[1][i] as i32, r[2][i] as i32, r[3][i] as i32, r[4][i] as i32, r[5][i] as i32) + 512) >> 10);
             }
         }
     };
     let mut other = [0u8; 256];
     match (fx, fy) {
-        (2, 0) => return across(0, out),
-        (0, 2) => return down(0, out),
-        (2, 2) => return middle(out),
+        (2, 0) => return across(0, out, os),
+        (0, 2) => return down(0, out, os),
+        (2, 2) => return middle(out, os),
         (_, 0) => {
-            across(0, out);
-            whole(fx / 3, 0, &mut other);
+            across(0, out, os);
+            whole(fx / 3, 0, &mut other, n);
         }
         (0, _) => {
-            down(0, out);
-            whole(0, fy / 3, &mut other);
+            down(0, out, os);
+            whole(0, fy / 3, &mut other, n);
         }
         (2, _) => {
-            middle(out);
-            across(fy / 3, &mut other);
+            middle(out, os);
+            across(fy / 3, &mut other, n);
         }
         (_, 2) => {
-            middle(out);
-            down(fx / 3, &mut other);
+            middle(out, os);
+            down(fx / 3, &mut other, n);
         }
         _ => {
-            across(fy / 3, out);
-            down(fx / 3, &mut other);
+            across(fy / 3, out, os);
+            down(fx / 3, &mut other, n);
         }
     }
-    for (a, b) in out[..n * n].iter_mut().zip(&other[..n * n]) {
-        *a = ((*a as u16 + *b as u16 + 1) >> 1) as u8;
-    }
+    average(out, os, &other, n, fast);
 }
 
-fn chroma(from: &[u8], stride: usize, rows: usize, x: i32, y: i32, n: usize, out: &mut [u8; 256]) {
+fn chroma(from: &[u8], stride: usize, rows: usize, x: i32, y: i32, n: usize, out: &mut [u8], os: usize, fast: bool) {
     let (fx, fy) = ((x & 7) as u32, (y & 7) as u32);
     let mut room = [0u8; 21 * 24];
     let (p, s) = window(from, stride, rows, x >> 3, y >> 3, n + 1, n + 1, &mut room);
+    if fast {
+        return unsafe { simd::chroma(p, s, fx as i32, fy as i32, n, out, os) };
+    }
     let (a, b, c, d) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
     for j in 0..n {
         let (r, q) = (&p[j * s..][..n + 1], &p[(j + 1) * s..][..n + 1]);
         for i in 0..n {
-            out[j * n + i] = ((a * r[i] as u32 + b * r[i + 1] as u32 + c * q[i] as u32 + d * q[i + 1] as u32 + 32) >> 6) as u8;
+            out[j * os + i] = ((a * r[i] as u32 + b * r[i + 1] as u32 + c * q[i] as u32 + d * q[i + 1] as u32 + 32) >> 6) as u8;
         }
     }
 }
 
-fn mix(one: &mut [u8; 256], two: &[u8; 256], n: usize, w0: i32, w1: i32, log: u32, add: i32) {
-    for (a, b) in one[..n * n].iter_mut().zip(&two[..n * n]) {
-        *a = clip(((*a as i32 * w0 + *b as i32 * w1 + (1 << log)) >> (log + 1)) + add);
+fn average(a: &mut [u8], sa: usize, b: &[u8; 256], n: usize, fast: bool) {
+    if fast {
+        return unsafe { simd::average(a, sa, b, n, n) };
+    }
+    for (a, b) in a.chunks_mut(sa).zip(b.chunks_exact(n)).take(n) {
+        for (a, b) in a.iter_mut().zip(b) {
+            *a = ((*a as u16 + *b as u16 + 1) >> 1) as u8;
+        }
+    }
+}
+
+fn mix(one: &mut [u8], stride: usize, two: &[u8; 256], n: usize, w0: i32, w1: i32, log: u32, add: i32) {
+    for (a, b) in one.chunks_mut(stride).zip(two.chunks_exact(n)).take(n) {
+        for (a, b) in a.iter_mut().zip(b) {
+            *a = clip(((*a as i32 * w0 + *b as i32 * w1 + (1 << log)) >> (log + 1)) + add);
+        }
     }
 }
 
 // ---------- ลบรอยต่อ ----------
 
 fn deblock(now: &mut Current) {
+    let fast = simd::ON.load(Ordering::Relaxed);
     let mw = now.w;
     let pic = &mut now.pic;
     for at in 0..now.mbs.len() {
@@ -2701,7 +2732,8 @@ fn deblock(now: &mut Current) {
             let (edge, other) = if vertical { (x > 0, at.wrapping_sub(1)) } else { (y > 0, at.wrapping_sub(mw)) };
             let outer = edge && now.mbs[other].slice != 0 && (s.filter == 0 || now.mbs[other].slice == m.slice);
             for e in 0..4 {
-                if (e == 0 && !outer) || (e % 2 == 1 && m.t8) {
+                // ทั้งช่องเลื่อนเท่ากันและไม่มีส่วนต่าง: ข้างในไม่มีรอยต่อ
+                if (e == 0 && !outer) || (e % 2 == 1 && m.t8) || (e > 0 && m.whole && m.cbp & 15 == 0) {
                     continue;
                 }
                 let o = if e == 0 { &now.mbs[other] } else { m };
@@ -2742,7 +2774,11 @@ fn deblock(now: &mut Current) {
                 let (at, along, over) = if vertical { (base + e * 4, stride, 1) } else { (base + e * 4 * stride, 1, stride) };
                 let (a, b, tc) = limits(m.qp as i32, o.qp as i32);
                 if a > 0 && b > 0 {
-                    filter_luma(&mut pic.y, at, along, over, a, b, tc, &strength);
+                    match (fast, vertical) {
+                        (true, true) => unsafe { simd::luma_upright(&mut pic.y, at, stride, a, b, tc, &strength) },
+                        (true, false) => unsafe { simd::luma_level(&mut pic.y, at, stride, a, b, tc, &strength) },
+                        _ => filter_luma(&mut pic.y, at, along, over, a, b, tc, &strength),
+                    }
                 }
                 if e % 2 == 0 {
                     let base = y * 8 * half + x * 8;
@@ -2750,7 +2786,11 @@ fn deblock(now: &mut Current) {
                     for (c, plane) in [&mut pic.u, &mut pic.v].into_iter().enumerate() {
                         let (a, b, tc) = limits(m.qpc[c] as i32, o.qpc[c] as i32);
                         if a > 0 && b > 0 {
-                            filter_chroma(plane, at, along, over, a, b, tc, &strength);
+                            match (fast, vertical) {
+                                (true, true) => unsafe { simd::chroma_upright(plane, at, half, a, b, tc, &strength) },
+                                (true, false) => unsafe { simd::chroma_level(plane, at, half, a, b, tc, &strength) },
+                                _ => filter_chroma(plane, at, along, over, a, b, tc, &strength),
+                            }
                         }
                     }
                 }

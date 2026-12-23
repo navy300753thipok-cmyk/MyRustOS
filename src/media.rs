@@ -15,6 +15,7 @@ use crate::fs::{self, Handle};
 use crate::h264::{self, Picture};
 use crate::mp4::{box_head, Codec, Movie};
 use crate::pic::ticks;
+use crate::yuv::paint;
 use crate::spin::SpinLock;
 use crate::tasks;
 use alloc::collections::BTreeMap;
@@ -922,73 +923,6 @@ pub struct Feed {
 pub fn fit((w, h): (usize, usize), (bw, bh): (usize, usize)) -> (usize, usize) {
     let (w, h, bw, bh) = (w.max(1), h.max(1), bw.max(1), bh.max(1));
     if w * bh > h * bw { (bw, (h * bw / w).max(1)) } else { ((w * bh / h).max(1), bh) }
-}
-
-// YUV → RGB พร้อมย่อขยายแบบเฉลี่ยจุดข้าง ๆ
-pub fn paint(p: &Picture, w: usize, h: usize, out: &mut Vec<u32>) {
-    let (sw, sh) = p.size();
-    out.clear();
-    out.resize(w * h, 0);
-    if sw < 2 || sh < 2 {
-        return;
-    }
-    // ตำแหน่งต้นทางของแต่ละจุด: (ช่อง, เศษ 0..256)
-    let steps = |n: usize, from: usize, first: usize| -> Vec<(u32, u32)> {
-        (0..n)
-            .map(|i| {
-                let at = ((2 * i as i64 + 1) * from as i64 * 128 / n as i64 - 128).clamp(0, (from as i64 - 1) * 256);
-                let whole = (at >> 8).min(from as i64 - 2).max(0);
-                (first as u32 + whole as u32, (at - whole * 256) as u32)
-            })
-            .collect()
-    };
-    let (xs, ys) = (steps(w, sw, p.crop[0]), steps(h, sh, p.crop[2]));
-    let (cxs, cys) = (steps(w, sw / 2, p.crop[0] / 2), steps(h, sh / 2, p.crop[2] / 2));
-    // ภาพคมชัดสูงใช้สูตรสี BT.709 ภาพเล็กใช้ BT.601
-    let (rv, gu, gv, bu) = if sh >= 720 { (459, 55, 136, 541) } else { (409, 100, 208, 516) };
-    let half = p.w / 2;
-    let (mut row, mut cu, mut cv) = (alloc::vec![0u8; p.w], alloc::vec![0u8; half], alloc::vec![0u8; half]);
-    let (mut ly, mut lu, mut lv) = (alloc::vec![0i32; w], alloc::vec![0i32; w], alloc::vec![0i32; w]);
-    let blend = |plane: &[u8], stride: usize, (y, f): (u32, u32), out: &mut [u8]| {
-        let a = &plane[y as usize * stride..][..stride];
-        if f == 0 {
-            out.copy_from_slice(a);
-            return;
-        }
-        let b = &plane[(y as usize + 1) * stride..][..stride];
-        for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
-            *o = ((*a as u32 * (256 - f) + *b as u32 * f + 128) >> 8) as u8;
-        }
-    };
-    let spread = |from: &[u8], at: &[(u32, u32)], out: &mut [i32]| {
-        for (o, &(x, f)) in out.iter_mut().zip(at) {
-            let (a, b) = (from[x as usize] as u32, from[x as usize + 1] as u32);
-            *o = ((a * (256 - f) + b * f + 128) >> 8) as i32;
-        }
-    };
-    let mut colors = None;
-    for (y, line) in out.chunks_exact_mut(w).enumerate() {
-        blend(&p.y, p.w, ys[y], &mut row);
-        if w == sw {
-            ly.iter_mut().zip(&row[p.crop[0]..]).for_each(|(o, v)| *o = *v as i32);
-        } else {
-            spread(&row, &xs, &mut ly);
-        }
-        if colors != Some(cys[y]) {
-            colors = Some(cys[y]);
-            blend(&p.u, half, cys[y], &mut cu);
-            blend(&p.v, half, cys[y], &mut cv);
-            spread(&cu, &cxs, &mut lu);
-            spread(&cv, &cxs, &mut lv);
-        }
-        for (((o, y), u), v) in line.iter_mut().zip(&ly).zip(&lu).zip(&lv) {
-            let (y, u, v) = ((*y - 16) * 298 + 128, *u - 128, *v - 128);
-            let r = ((y + rv * v) >> 8).clamp(0, 255) as u32;
-            let g = ((y - gu * u - gv * v) >> 8).clamp(0, 255) as u32;
-            let b = ((y + bu * u) >> 8).clamp(0, 255) as u32;
-            *o = r << 16 | g << 8 | b;
-        }
-    }
 }
 
 // ---------- ของโปรแกรม (NetSurf): system call 55 ----------

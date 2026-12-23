@@ -7,8 +7,12 @@ mod aac_tables;
 #[path = "../../../src/h264.rs"]
 #[allow(dead_code)]
 mod h264;
+#[path = "../../../src/h264_simd.rs"]
+mod h264_simd;
 #[path = "../../../src/h264_tables.rs"]
 mod h264_tables;
+#[path = "../../../src/yuv.rs"]
+mod yuv;
 #[path = "../../../src/mp4.rs"]
 #[allow(dead_code)]
 mod mp4;
@@ -44,6 +48,8 @@ fn sound(data: &[u8], m: &mp4::Movie) -> Option<(aac::Config, Vec<i16>, usize)> 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let data = std::fs::read(&a[2]).unwrap();
+    // SLOW=1 = ตัวธรรมดา ไม่ใช้ AVX2
+    h264_simd::ON.store(std::env::var("SLOW").is_err() && std::arch::is_x86_feature_detected!("avx2"), std::sync::atomic::Ordering::Relaxed);
     match a[1].as_str() {
         "aac" => {
             let m = open(&data).expect("mp4");
@@ -115,6 +121,28 @@ fn main() {
             println!("{}: {}x{}, {} pictures ({} in the other file), {} differ, {} broken, {:.0} pictures/s {:?}", a[2].rsplit('/').next().unwrap(), w, h, pics.len(), r.len() / size, wrong, d.broken, t.samples.len() as f64 / took, first);
             if std::env::var("DUMP").is_ok() { if let Some((i, ..)) = first { std::fs::write("bad.yuv", &pics[i].1).unwrap(); } }
         }
+        // แปลงสี: AVX2 กับตัวธรรมดาต้องตรงกัน และจับเวลา
+        "paint" => {
+            let m = open(&data).expect("mp4");
+            let t = m.tracks.iter().find(|t| t.video).expect("video");
+            let mp4::Codec::H264 { config, .. } = &t.codec else { panic!() };
+            let mut d = h264::Decoder::new(config).unwrap();
+            let on = |v: bool| h264_simd::ON.store(v, std::sync::atomic::Ordering::Relaxed);
+            let pics: Vec<_> = t.samples.iter().take(40).filter_map(|s| d.decode(&data[s.at as usize..][..s.size as usize])).collect();
+            for (w, h) in [d.size().unwrap(), (640, 360), (1901, 1069), (333, 77), (17, 9)] {
+                let (mut a, mut b, mut wrong, mut time) = (vec![], vec![], 0, [0.0; 2]);
+                for p in &pics {
+                    let s = std::time::Instant::now();
+                    on(true); yuv::paint(p, w, h, &mut a);
+                    time[0] += s.elapsed().as_secs_f64();
+                    let s = std::time::Instant::now();
+                    on(false); yuv::paint(p, w, h, &mut b);
+                    time[1] += s.elapsed().as_secs_f64();
+                    wrong += (a != b) as usize;
+                }
+                println!("{:4}x{:<4} {:.2} ms with AVX2, {:.2} ms without, {} of {} differ", w, h, time[0] * 1000.0 / pics.len() as f64, time[1] * 1000.0 / pics.len() as f64, wrong, pics.len());
+            }
+        }
         // ไฟล์เสียหาย: ห้าม panic ห้ามค้าง
         "fuzz264" => {
             let m = open(&data).expect("mp4");
@@ -122,7 +150,7 @@ fn main() {
             let mp4::Codec::H264 { config, .. } = &t.codec else { panic!() };
             let mut seed = a.get(4).map_or(1, |s| s.parse().unwrap());
             let mut r = || { seed = u32::wrapping_mul(seed, 1664525).wrapping_add(1013904223); (seed >> 8) as usize };
-            let (mut pics, mut broken) = (0, 0);
+            let (mut pics, mut broken, mut sum) = (0, 0, 14695981039346656037u64);
             for _ in 0..a[3].parse().unwrap() {
                 let mut c = config.clone();
                 if r() % 3 == 0 { let i = r() % c.len(); c[i] ^= 1 << (r() % 8); }
@@ -132,11 +160,15 @@ fn main() {
                     let mut b = data[s.at as usize..][..s.size as usize].to_vec();
                     for _ in 0..r() % 6 { let i = if r() % 2 == 0 { 4 + r() % 40 } else { r() } % b.len(); b[i] = r() as u8; }
                     if r() % 9 == 0 { b.truncate(r() % b.len()); }
-                    pics += d.decode(&b).is_some() as usize;
+                    if let Some(p) = d.decode(&b) {
+                        pics += 1;
+                        // ผลรวมของทุกจุด: SLOW=1 ต้องได้เลขเดียวกัน
+                        for c in p.y.chunks_exact(8).chain(p.u.chunks_exact(8)).chain(p.v.chunks_exact(8)) { sum = (sum ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(1099511628211); }
+                    }
                 }
                 broken += d.broken;
             }
-            println!("fuzz: {} pictures, {} broken parts, no panic", pics, broken);
+            println!("fuzz: {} pictures, {} broken parts, no panic, sum {:016x}", pics, broken, sum);
         }
         "fuzz" => {
             let mut seed = 1u32;

@@ -85,6 +85,37 @@ static void mapper(void *arg) {
     __atomic_add_fetch(&same_pid, 1, __ATOMIC_SEQ_CST);
 }
 
+/* wide registers: every thread keeps its own numbers in all 16 while the others do the same, through system calls,
+   page faults and signals whose handler wipes them */
+static int wide_ok, wide_hits;
+static void wipe(int n) { __asm__ volatile("vzeroall" ::: "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"); __atomic_add_fetch(&wide_hits, 1, __ATOMIC_SEQ_CST); }
+static void wide(void *arg) {
+    u64 in[64], out[64];
+    long pid = S0(39), me = S0(186);
+    for (int round = 0; round < 1500; round++) {
+        for (int i = 0; i < 64; i++) in[i] = ((u64)arg << 48) + ((u64)round << 16) + i;
+        long number = round % 50 == 7 ? 234 : 39, a = pid, b = me, c = 12; /* tgkill or getpid */
+        u64 *fresh = round % 100 == 3 ? (u64 *)S6(9, 0, 4096, 3, 0x22, -1, 0) : &in[0];
+        u64 keep = *(fresh == in ? in : &in[1]);
+        __asm__ volatile(
+            "vmovdqu 0(%[in]), %%ymm0\n vmovdqu 32(%[in]), %%ymm1\n vmovdqu 64(%[in]), %%ymm2\n vmovdqu 96(%[in]), %%ymm3\n"
+            "vmovdqu 128(%[in]), %%ymm4\n vmovdqu 160(%[in]), %%ymm5\n vmovdqu 192(%[in]), %%ymm6\n vmovdqu 224(%[in]), %%ymm7\n"
+            "vmovdqu 256(%[in]), %%ymm8\n vmovdqu 288(%[in]), %%ymm9\n vmovdqu 320(%[in]), %%ymm10\n vmovdqu 352(%[in]), %%ymm11\n"
+            "vmovdqu 384(%[in]), %%ymm12\n vmovdqu 416(%[in]), %%ymm13\n vmovdqu 448(%[in]), %%ymm14\n vmovdqu 480(%[in]), %%ymm15\n"
+            "movq %[keep], (%[fresh])\n syscall\n movl $3000, %%ecx\n 5: pause\n decl %%ecx\n jnz 5b\n"
+            "vmovdqu %%ymm0, 0(%[out])\n vmovdqu %%ymm1, 32(%[out])\n vmovdqu %%ymm2, 64(%[out])\n vmovdqu %%ymm3, 96(%[out])\n"
+            "vmovdqu %%ymm4, 128(%[out])\n vmovdqu %%ymm5, 160(%[out])\n vmovdqu %%ymm6, 192(%[out])\n vmovdqu %%ymm7, 224(%[out])\n"
+            "vmovdqu %%ymm8, 256(%[out])\n vmovdqu %%ymm9, 288(%[out])\n vmovdqu %%ymm10, 320(%[out])\n vmovdqu %%ymm11, 352(%[out])\n"
+            "vmovdqu %%ymm12, 384(%[out])\n vmovdqu %%ymm13, 416(%[out])\n vmovdqu %%ymm14, 448(%[out])\n vmovdqu %%ymm15, 480(%[out])\n vzeroupper\n"
+            : "+a"(number), "+D"(a), "+S"(b), "+d"(c)
+            : [in] "r"(in), [out] "r"(out), [fresh] "r"(fresh), [keep] "r"(keep)
+            : "rcx", "r11", "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+        for (int i = 0; i < 64; i++) if (in[i] != out[i]) return;
+        if (fresh != in) S2(11, fresh, 4096);
+    }
+    __atomic_add_fetch(&wide_ok, 1, __ATOMIC_SEQ_CST);
+}
+
 static void thread_tests(void) {
     static Thread t[8];
     u64 nap[2] = {0, 50000000};
@@ -97,6 +128,14 @@ static void thread_tests(void) {
     for (int i = 0; i < 8; i++) begin(&t[i], mapper, (void *)(long)(i + 1));
     for (int i = 0; i < 8; i++) join(&t[i]);
     check("8 threads use mmap and munmap at once", same_pid == 8, same_pid);
+    u32 ax = 1, bx, cx, dx;
+    __asm__ volatile("cpuid" : "+a"(ax), "=b"(bx), "=c"(cx), "=d"(dx));
+    if (cx >> 27 & cx >> 28 & 1) {
+        handle(12, (void *)here((char *)wipe), 0);
+        for (int i = 0; i < 8; i++) begin(&t[i], wide, (void *)(long)(i + 1));
+        for (int i = 0; i < 8; i++) join(&t[i]);
+        check("AVX registers belong to one thread, also in signals and page faults", wide_ok == 8 && wide_hits == 240, wide_ok * 1000 + wide_hits);
+    } else say("skip  AVX: this computer does not have it\n");
     shared_page = (u32 *)S6(9, 0, 4096, 3, 0x22, -1, 0);
     begin(&t[0], reader, 0);
     u32 round = 1;

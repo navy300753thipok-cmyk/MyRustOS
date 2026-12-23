@@ -700,7 +700,7 @@ pub fn interrupt(pid: u32) -> bool {
 }
 
 const EINTR_RAW: u64 = -EINTR as u64;
-const FRAME: u64 = 8 + 40 + 256 + 128 + 128 + 512; // ที่อยู่กลับ, หัว ucontext, รีจิสเตอร์, mask, siginfo, FPU
+const FRAME: u64 = 8 + 40 + 256 + 128 + 128 + crate::avx::AREA as u64; // ที่อยู่กลับ, หัว ucontext, รีจิสเตอร์, mask, siginfo, FPU
 
 // ก่อนกลับไปหาโปรแกรม: มี signal รออยู่ไหม
 fn deliver(context: &mut Context, number: u64) {
@@ -824,9 +824,8 @@ fn signal_return(context: &mut Context) {
     if !in_user(f.rip, 1) {
         leave(SIGSEGV);
     }
-    context.fx.copy_from_slice(&b[560..1072]);
-    context.fx[26] = 0; // บิตบนของ MXCSR ต้องเป็นศูนย์
-    context.fx[27] = 0;
+    context.fx.copy_from_slice(&b[560..560 + crate::avx::AREA]);
+    crate::avx::sanitize(&mut context.fx);
     let mask = u64_at(&b, 304).unwrap_or(0);
     thread(|t| t.blocked = mask & !bit(SIGKILL));
 }

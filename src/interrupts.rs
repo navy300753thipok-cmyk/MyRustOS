@@ -117,15 +117,41 @@ isr_common:
     push r14
     push r15
     mov rbp, rsp            // rbp = ชี้ไปที่ข้อมูลที่บันทึกไว้ (InterruptFrame)
-    // บันทึกรีจิสเตอร์ SSE/FPU (512 ไบต์) เพราะโค้ด Rust ใน handler อาจใช้รีจิสเตอร์ xmm
-    sub rsp, 512
-    and rsp, -16            // fxsave ต้องการ address หาร 16 ลงตัว
+    // บันทึกรีจิสเตอร์ FPU/SSE/AVX (avx.rs) เพราะโค้ด Rust ใน handler อาจใช้รีจิสเตอร์ xmm
+    sub rsp, 832
+    and rsp, -64            // xsave ต้องการ address หาร 64 ลงตัว
+    cmp byte ptr [rip + use_xsave], 0
+    je .Lsave_old
+    xor eax, eax            // หัว 64 ไบต์ต้องสะอาดก่อน: xsave ไม่ได้เขียนทุกช่อง
+    mov [rsp + 512], rax
+    mov [rsp + 520], rax
+    mov [rsp + 528], rax
+    mov [rsp + 536], rax
+    mov [rsp + 544], rax
+    mov [rsp + 552], rax
+    mov [rsp + 560], rax
+    mov [rsp + 568], rax
+    xor edx, edx
+    mov eax, 7
+    xsave [rsp]
+    vzeroupper              // โค้ด SSE ของ handler จะได้ไม่ช้าเพราะครึ่งบนค้างอยู่
+    jmp .Lsaved
+.Lsave_old:
     fxsave [rsp]
+.Lsaved:
     mov rdi, rbp            // พารามิเตอร์ตัวแรกของฟังก์ชัน Rust = pointer ไปที่ InterruptFrame
-    mov rsi, rsp            // พารามิเตอร์ตัวที่สอง = pointer ไปที่รีจิสเตอร์ FPU ที่ fxsave ไว้ (scheduler ก๊อปตอนสลับงาน)
+    mov rsi, rsp            // พารามิเตอร์ตัวที่สอง = pointer ไปที่รีจิสเตอร์ FPU ที่เก็บไว้ (scheduler ก๊อปตอนสลับงาน)
     cld                     // ABI ของ C/Rust ต้องการ direction flag = 0
     call interrupt_dispatch
+    cmp byte ptr [rip + use_xsave], 0
+    je .Lrestore_old
+    xor edx, edx
+    mov eax, 7
+    xrstor [rsp]
+    jmp .Lrestored
+.Lrestore_old:
     fxrstor [rsp]
+.Lrestored:
     mov rsp, rbp
     pop r15
     pop r14

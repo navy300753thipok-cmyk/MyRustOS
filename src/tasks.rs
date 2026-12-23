@@ -85,12 +85,12 @@ impl State {
     }
 }
 
-// สถานะ CPU ทั้งหมดของงานหนึ่ง: รีจิสเตอร์ FPU/SSE (512 ไบต์ ต้องอยู่ address หาร 16 ลงตัว) + รีจิสเตอร์ทั่วไป
-// align(16) = บอก Rust ให้วาง struct นี้ที่ address หาร 16 ลงตัวเสมอ
-#[repr(C, align(16))]
+// สถานะ CPU ทั้งหมดของงานหนึ่ง: รีจิสเตอร์ FPU/SSE/AVX (ดู avx.rs ต้องอยู่ address หาร 64 ลงตัว) + รีจิสเตอร์ทั่วไป
+// align(64) = บอก Rust ให้วาง struct นี้ที่ address หาร 64 ลงตัวเสมอ
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
 pub struct Context {
-    pub fx: [u8; 512],
+    pub fx: [u8; crate::avx::AREA],
     pub frame: InterruptFrame,
 }
 
@@ -327,8 +327,7 @@ fn free_stack(stack: *mut u8) {
 // พอ scheduler "กลับ" เข้างานนี้ด้วย iretq ก็จะเริ่มรันที่ entry ด้วย stack ของมันเอง
 fn new_context(entry: u64, stack: *mut u8, argument: u64) -> Context {
     let mut context: Context = unsafe { core::mem::zeroed() };
-    // FPU/SSE เริ่มต้น: ก๊อปของงานปัจจุบันมาใช้ (ค่าตั้งค่าเหมือนกัน)
-    unsafe { asm!("fxsave [{}]", in(reg) context.fx.as_mut_ptr(), options(nostack)) };
+    context.fx = crate::avx::clean();
     let frame = &mut context.frame;
     frame.rip = entry;
     frame.cs = crate::gdt::CODE_SELECTOR as u64;
@@ -569,8 +568,7 @@ pub enum ThreadError {
 pub fn spawn_thread(new: NewThread) -> Result<u32, ThreadError> {
     // สถานะเริ่มต้น = เหมือนถูก interrupt ตอนกำลังจะทำคำสั่งแรกใน ring 3 (scheduler พาเข้า ring 3 ด้วย iretq เอง)
     let mut context: Context = unsafe { core::mem::zeroed() };
-    context.fx[0..2].copy_from_slice(&0x037Fu16.to_le_bytes()); // x87 สะอาด (เท่ากับ fninit)
-    context.fx[24..28].copy_from_slice(&0x1F80u32.to_le_bytes()); // MXCSR มาตรฐาน
+    context.fx = crate::avx::clean();
     context.frame.rip = new.entry;
     context.frame.rflags = 0x202;
     context.frame.rsp = new.stack;
@@ -1061,7 +1059,7 @@ pub fn begin_syscall(frame: &InterruptFrame, fx: *mut u8) -> Option<u64> {
             return None;
         }
         slot.user_context.frame = *frame;
-        unsafe { core::ptr::copy_nonoverlapping(fx, slot.user_context.fx.as_mut_ptr(), 512) };
+        unsafe { core::ptr::copy_nonoverlapping(fx, slot.user_context.fx.as_mut_ptr(), crate::avx::AREA) };
         Some(slot.stack as u64 + STACK_SIZE as u64)
     })
 }
@@ -1494,10 +1492,10 @@ fn switch_to(s: &mut Scheduler, cpu: usize, next: usize, frame: &mut InterruptFr
     let old = &mut s.slots[me].context;
     old.frame = *frame;
     unsafe {
-        core::ptr::copy_nonoverlapping(fx, old.fx.as_mut_ptr(), 512);
+        core::ptr::copy_nonoverlapping(fx, old.fx.as_mut_ptr(), crate::avx::AREA);
         let new = &s.slots[next].context;
         *frame = new.frame;
-        core::ptr::copy_nonoverlapping(new.fx.as_ptr(), fx, 512);
+        core::ptr::copy_nonoverlapping(new.fx.as_ptr(), fx, crate::avx::AREA);
     }
     s.cores[cpu].current = next;
     if next != DESKTOP && next < MAX_TASKS && !s.slots[next].realtime {

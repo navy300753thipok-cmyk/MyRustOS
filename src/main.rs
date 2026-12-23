@@ -86,8 +86,10 @@ mod archive;
 mod aac;
 mod aac_tables;
 mod h264;
+mod h264_simd;
 mod h264_tables;
 mod video;
+mod yuv;
 mod media;
 mod mp3;
 mod mp4;
@@ -106,6 +108,7 @@ mod ps2;
 mod rtc;
 mod sound;
 mod audio;
+mod avx;
 mod bluetooth;
 mod bt_crypto;
 mod bt_hid;
@@ -192,6 +195,9 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     gdt::init();
     interrupts::init();
     vm::init_cpu();
+    avx::init_cpu(true);
+    h264_simd::ON.store(avx::avx2(), core::sync::atomic::Ordering::Relaxed);
+    serial_println!("cpu: AVX {}, AVX2 {}", if avx::on() { "on" } else { "off" }, if avx::avx2() { "yes" } else { "no" });
     pic::init();
     serial_println!("interrupts: GDT, IDT, PIC and timer ready");
 
