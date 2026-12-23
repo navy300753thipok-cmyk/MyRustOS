@@ -114,7 +114,7 @@ Disks: df, mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow wr
   osupdate          is there a newer My Rust OS?  sudo osupdate install | remove
   growdisk (use the free space after the end), cryptdisk (is the disk encrypted?)
   quota, repquota, setquota NAME SIZE [FILES]   how much disk a user may use
-Sound: play FILE.wav/.flac/.mp3, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
+Sound: play FILE.wav/.flac/.mp3/.m4a, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
 Bluetooth: bluetooth (list devices), bluetooth search | connect NAME | disconnect NAME | remove NAME
 User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  ./FILE [ARGS]  (Ctrl+C stops)

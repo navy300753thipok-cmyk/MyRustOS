@@ -1,5 +1,12 @@
 // ทดสอบ src/mp3.rs บน Windows: mp3test decode IN.mp3 OUT.pcm (สเตอริโอ 16 บิต) | seek IN.mp3 | fuzz IN.mp3 จำนวน
 extern crate alloc;
+#[path = "../../../src/aac.rs"]
+mod aac;
+#[path = "../../../src/aac_tables.rs"]
+mod aac_tables;
+#[path = "../../../src/mp4.rs"]
+#[allow(dead_code)]
+mod mp4;
 #[path = "../../../src/mp3.rs"]
 mod mp3;
 #[path = "../../../src/music.rs"]

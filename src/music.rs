@@ -1,4 +1,4 @@
-// music.rs — ถอดรหัสไฟล์เพลง: WAV (ข้อมูลดิบ), MP3 (mp3.rs) และ FLAC (บีบอัดแบบไม่เสียคุณภาพ) เขียนเองทั้งหมด
+// music.rs — ถอดรหัสไฟล์เพลง: WAV (ข้อมูลดิบ), MP3 (mp3.rs), AAC (aac.rs) และ FLAC (บีบอัดแบบไม่เสียคุณภาพ) เขียนเองทั้งหมด
 //
 // แนวคิด FLAC:
 // - เสียงจุดถัดไปมักใกล้เคียงกับที่ "เดา" ได้จากจุดก่อน ๆ (linear prediction) จึงเก็บแค่ส่วนที่เดาผิด (residual)
@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 pub fn is_music_name(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.ends_with(".wav") || n.ends_with(".flac") || n.ends_with(".mp3")
+    n.ends_with(".wav") || n.ends_with(".flac") || n.ends_with(".mp3") || n.ends_with(".m4a") || n.ends_with(".aac")
 }
 
 pub struct Song {
@@ -32,6 +32,7 @@ pub struct Song {
 enum Kind {
     Wav { start: usize, end: usize, float: bool },
     Flac { first: usize, pos: usize, fixed_block: u32, skip: usize },
+    Aac { frames: Vec<(u32, u32)>, frame: usize, start: usize, skip: usize, decoder: Box<crate::aac::Decoder> },
     Mp3 { frames: Vec<u32>, frame: usize, start: usize, skip: usize, decoder: Box<crate::mp3::Decoder> }, // start = จุดเปล่าที่ต้องข้ามตอนเริ่มเพลง
 }
 
@@ -53,13 +54,59 @@ impl Song {
             Song::open_wav(data)
         } else if data.len() > 42 && &data[..4] == b"fLaC" {
             Song::open_flac(data)
+        } else if data.len() > 16 && &data[4..8] == b"ftyp" {
+            Song::open_mp4(data)
+        } else if crate::aac::adts(&data).is_some_and(|(_, _, size)| data.get(size..).is_some_and(|b| crate::aac::adts(b).is_some())) {
+            Song::open_adts(data)
         } else {
             Song::open_mp3(data)
         }
     }
 
+    // เสียงในไฟล์ MP4 (.m4a หรือเสียงของวิดีโอ)
+    fn open_mp4(data: Arc<Vec<u8>>) -> Result<Song, &'static str> {
+        use crate::mp4::{box_head, Codec, Movie};
+        let (mut at, mut movie) = (0usize, None::<Movie>);
+        while let Some((name, head, size)) = data.get(at..).and_then(box_head) {
+            let end = if size == 0 { data.len() } else { at.saturating_add(size as usize).min(data.len()) };
+            let body = data.get(at + head..end).unwrap_or(&[]);
+            match (&name, &mut movie) {
+                (b"moov", _) => movie = Movie::read(body),
+                (b"moof", Some(m)) => m.add_fragment(body, at as u64),
+                _ => {}
+            }
+            at = end;
+        }
+        let m = movie.ok_or("damaged MP4 file")?;
+        let sound = m.tracks.iter().find(|t| !t.video).ok_or("no sound in this file")?;
+        let Codec::Aac { config } = &sound.codec else { return Err("this kind of sound is not supported") };
+        let config = crate::aac::Config::read(config).ok_or("this kind of AAC is not supported")?;
+        let frames = sound.samples.iter().filter(|s| s.at < u32::MAX as u64).map(|s| (s.at as u32, s.size)).collect();
+        let mut song = Song::aac(data, config, frames, (sound.start * config.rate as u64 / sound.scale as u64) as usize);
+        (song.title, song.artist) = (text(&m.title), text(&m.artist));
+        Ok(song)
+    }
+
+    fn open_adts(data: Arc<Vec<u8>>) -> Result<Song, &'static str> {
+        let (mut frames, mut at, mut config) = (Vec::new(), 0, None);
+        while let Some((c, head, size)) = data.get(at..).and_then(crate::aac::adts) {
+            config.get_or_insert(c);
+            frames.push(((at + head) as u32, (size - head) as u32));
+            at += size;
+        }
+        Ok(Song::aac(data, config.ok_or("damaged AAC file")?, frames, 0))
+    }
+
+    fn aac(data: Arc<Vec<u8>>, c: crate::aac::Config, frames: Vec<(u32, u32)>, start: usize) -> Song {
+        let bytes: u64 = frames.iter().map(|f| f.1 as u64).sum();
+        let total = (frames.len() as u64 * 1024).saturating_sub(start as u64);
+        let format = alloc::format!("AAC  {} kbps", bytes * 8 * c.rate as u64 / (frames.len().max(1) as u64 * 1024 * 1000));
+        let kind = Kind::Aac { frames, frame: 0, start, skip: start, decoder: Box::new(crate::aac::Decoder::new(c)) };
+        Song { data, kind, rate: c.rate, channels: c.channels, bits: 0, total, title: String::new(), artist: String::new(), format, at: 0 }
+    }
+
     fn open_mp3(data: Arc<Vec<u8>>) -> Result<Song, &'static str> {
-        let i = crate::mp3::scan(&data).ok_or("not a WAV, FLAC or MP3 file")?;
+        let i = crate::mp3::scan(&data).ok_or("not a WAV, FLAC, MP3 or AAC file")?;
         // อัตราเฉลี่ยทั้งเพลง (ไฟล์แบบ VBR แต่ละเฟรมไม่เท่ากัน)
         let kbps = (data.len() as u64 * 8 * i.header.rate as u64 / (i.total.max(1) * 1000) + 4) / 8 * 8;
         let kind = Kind::Mp3 { frames: i.frames, frame: 0, start: i.skip, skip: i.skip, decoder: Box::new(crate::mp3::Decoder::new()) };
@@ -211,6 +258,22 @@ impl Song {
                     }
                 }
             }
+            Kind::Aac { frames, frame, skip, decoder, .. } => {
+                let mut wave = Vec::new();
+                while let Some(&(at, size)) = frames.get(*frame) {
+                    *frame += 1;
+                    wave.clear();
+                    decoder.frame(data.get(at as usize..).and_then(|b| b.get(..size as usize)).unwrap_or(&[]), &mut wave);
+                    let from = (*skip).min(1024);
+                    *skip -= from;
+                    if from < 1024 {
+                        out.extend_from_slice(&wave[from * 2..]);
+                        self.at += 1024 - from as u64;
+                        return true;
+                    }
+                }
+                false
+            }
             Kind::Wav { start, end, float } => {
                 let width = self.bits as usize / 8;
                 let frame = width * self.channels;
@@ -291,6 +354,13 @@ impl Song {
             }
             *pos = best.0;
             *skip = (target - best.1) as usize;
+        }
+        if let Kind::Aac { frames, frame, start, skip, decoder } = &mut self.kind {
+            // คลื่นทับกับเฟรมก่อน: ถอดเฟรมก่อนหน้าด้วยแล้วทิ้ง
+            let sample = target as usize + *start;
+            *frame = (sample / 1024).saturating_sub(1).min(frames.len());
+            *skip = sample - *frame * 1024;
+            decoder.reset();
         }
         if let Kind::Mp3 { frames, frame, start, skip, decoder } = &mut self.kind {
             // เริ่มถอดก่อนถึงจุดนั้นสักหน่อย: เฟรมหนึ่งใช้ข้อมูลที่ค้างจากเฟรมก่อน ๆ (ไม่เกิน 511 ไบต์) และคลื่นทับกับเฟรมก่อน
