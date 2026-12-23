@@ -106,7 +106,7 @@ fn read_address(socket: &Socket, address: u64, length: u64) -> Result<(Ip, u16),
         return Err(-EINVAL);
     }
     let b = user_slice(address, length.min(28)).ok_or(-EFAULT)?;
-    match u16_at(b, 0) {
+    match u16_at(&b, 0) {
         Some(10) if socket.six && b.len() >= 24 => Ok((Ip::from_v6(b[8..24].try_into().unwrap()), u16::from_be_bytes([b[2], b[3]]))),
         Some(10) if socket.six => Err(-EINVAL),
         Some(2) if socket.six => Err(-EINVAL),
@@ -138,7 +138,7 @@ fn write_address(six: bool, address: u64, length_at: u64, name: (Ip, u16)) -> i6
     if address == 0 {
         return 0;
     }
-    let Some(room) = user_slice(length_at, 4).and_then(|b| u32_at(b, 0)) else { return -EFAULT };
+    let Some(room) = user_slice(length_at, 4).and_then(|b| u32_at(&b, 0)) else { return -EFAULT };
     let b = address_bytes(six, name);
     if put(address, &b[..(room as usize).min(b.len())]) < 0 { -EFAULT } else { put(length_at, &(b.len() as u32).to_le_bytes()) }
 }
@@ -247,7 +247,7 @@ fn accept(fd: u64, address: u64, length_at: u64, flags: u64) -> Result<i64, i64>
 
 fn connect(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
     let socket = socket_of(fd)?;
-    if socket.datagram && user_slice(address, 2).and_then(|b| u16_at(b, 0)) == Some(0) {
+    if socket.datagram && user_slice(address, 2).and_then(|b| u16_at(&b, 0)) == Some(0) {
         *socket.peer.lock() = None; // AF_UNSPEC = เลิกผูกกับปลายทาง
         return Ok(0);
     }
@@ -460,7 +460,7 @@ fn message(fd: u64, address: u64, flags: u64, sending: bool) -> Result<i64, i64>
             if data.len() as u64 + n > 1 << 20 {
                 break;
             }
-            data.extend_from_slice(if n == 0 { &[] } else { user_slice(at, n).ok_or(-EFAULT)? });
+            data.extend_from_slice(&user_slice(at, n).ok_or(-EFAULT)?);
         }
         let to = if name == 0 || name_length == 0 { None } else { Some(read_address(&socket, name, name_length)?) };
         return Ok(send_bytes(fd, &socket, &data, flags, to));
@@ -522,7 +522,7 @@ fn shutdown(fd: u64, how: u64) -> Result<i64, i64> {
 fn name_of(fd: u64, address: u64, length_at: u64, peer: bool) -> Result<i64, i64> {
     if let Some(Object::Pair { .. }) = object(fd) {
         // socketpair ไม่มีชื่อ ตอบแค่ชนิด (AF_UNIX = 1): Python ถามอย่างนี้เพื่อดูว่า fd นี้เป็น socket แบบไหน
-        let room = user_slice(length_at, 4).and_then(|b| u32_at(b, 0)).ok_or(-EFAULT)?;
+        let room = user_slice(length_at, 4).and_then(|b| u32_at(&b, 0)).ok_or(-EFAULT)?;
         if put(address, &1u16.to_le_bytes()[..room.min(2) as usize]) < 0 {
             return Err(-EFAULT);
         }
@@ -557,7 +557,7 @@ fn set_option(fd: u64, level: u64, option: u64, value: u64, length: u64) -> Resu
     if level == 1 && matches!(option, 20 | 21) && length >= 16 {
         // SO_RCVTIMEO / SO_SNDTIMEO: struct timeval
         let b = user_slice(value, 16).ok_or(-EFAULT)?;
-        let (s, us) = (u64_at(b, 0).unwrap_or(0), u64_at(b, 8).unwrap_or(0));
+        let (s, us) = (u64_at(&b, 0).unwrap_or(0), u64_at(&b, 8).unwrap_or(0));
         let t = s.saturating_mul(TIMER_HZ).saturating_add(us.saturating_mul(TIMER_HZ).div_ceil(1_000_000));
         socket.timeouts.lock()[(option - 20) as usize] = t;
     }
@@ -566,7 +566,7 @@ fn set_option(fd: u64, level: u64, option: u64, value: u64, length: u64) -> Resu
         if !matches!(&*socket.link.lock(), Link::New) || socket.local.lock().is_some() {
             return Err(-EINVAL);
         }
-        let on = user_slice(value, length.min(4)).and_then(|b| u32_at(b, 0)).ok_or(-EINVAL)? != 0;
+        let on = user_slice(value, length.min(4)).and_then(|b| u32_at(&b, 0)).ok_or(-EINVAL)? != 0;
         socket.only_six.store(on, Ordering::Relaxed);
     }
     Ok(0) // ที่เหลือเป็นการปรับจูน (REUSEADDR, NODELAY, KEEPALIVE...): ของเราเป็นแบบนั้นอยู่แล้ว หรือไม่มีผล
@@ -587,7 +587,7 @@ fn get_option(fd: u64, level: u64, option: u64, value: u64, length_at: u64) -> R
         (6, 2) => 1460,
         _ => 0,
     };
-    let room = user_slice(length_at, 4).and_then(|b| u32_at(b, 0)).ok_or(-EFAULT)?;
+    let room = user_slice(length_at, 4).and_then(|b| u32_at(&b, 0)).ok_or(-EFAULT)?;
     let n = room.min(4);
     if put(value, &answer.to_le_bytes()[..n as usize]) < 0 {
         return Err(-EFAULT);
@@ -717,7 +717,7 @@ fn masked(mask: u64, work: impl FnOnce() -> i64) -> i64 {
     if mask == 0 {
         return work();
     }
-    let Some(new) = user_slice(mask, 8).and_then(|b| u64_at(b, 0)) else { return -EFAULT };
+    let Some(new) = user_slice(mask, 8).and_then(|b| u64_at(&b, 0)) else { return -EFAULT };
     thread(|t| t.before_suspend = Some(core::mem::replace(&mut t.blocked, new & !bit(SIGKILL))));
     let result = work();
     if result != -EINTR {
@@ -737,7 +737,7 @@ fn poll(address: u64, count: u64, end: u64) -> i64 {
     };
     let ready = wait_for_any(&mut list, end);
     if ready >= 0 {
-        let Some(table) = user_slice(address, count * 8) else { return -EFAULT };
+        let Some(mut table) = user_slice(address, count * 8) else { return -EFAULT };
         for (entry, item) in table.chunks_exact_mut(8).zip(&list) {
             entry[6..8].copy_from_slice(&item.2.to_le_bytes());
         }
@@ -828,7 +828,7 @@ fn epoll_control(epoll: u64, operation: u64, fd: u64, event: u64) -> i64 {
     } else {
         // struct epoll_event บน x86-64 ยาว 12 ไบต์: events, data
         let Some(b) = user_slice(event, 12) else { return -EFAULT };
-        Some(Watch { fd: fd as i32, events: u32_at(b, 0).unwrap_or(0), data: u64_at(b, 4).unwrap_or(0) })
+        Some(Watch { fd: fd as i32, events: u32_at(&b, 0).unwrap_or(0), data: u64_at(&b, 4).unwrap_or(0) })
     };
     let result = {
         let mut list = list.lock();
@@ -938,7 +938,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Op
             return Ok(u64::MAX);
         }
         let b = user_slice(at, 16).ok_or(-EFAULT)?;
-        let (s, part) = (u64_at(b, 0).unwrap_or(0), u64_at(b, 8).unwrap_or(0));
+        let (s, part) = (u64_at(&b, 0).unwrap_or(0), u64_at(&b, 8).unwrap_or(0));
         Ok(ticks().saturating_add(s.saturating_mul(TIMER_HZ)).saturating_add(part.saturating_mul(TIMER_HZ).div_ceil(unit)))
     };
     Some(match number {
@@ -950,7 +950,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Op
         23 => until(e, 1_000_000).map_or_else(|e| e, |end| select(a, [b, c, d], end)),
         270 => match (until(e, 1_000_000_000), f) {
             (Ok(end), 0) => select(a, [b, c, d], end),
-            (Ok(end), pair) => match user_slice(pair, 8).and_then(|p| u64_at(p, 0)) {
+            (Ok(end), pair) => match user_slice(pair, 8).and_then(|p| u64_at(&p, 0)) {
                 Some(mask) => masked(mask, || select(a, [b, c, d], end)),
                 None => -EFAULT,
             },

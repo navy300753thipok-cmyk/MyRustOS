@@ -73,17 +73,17 @@ fn somewhere(base: u64, pages: u64) -> u64 {
 const MAX_FDS: usize = 256;
 
 // ช่วงหน่วยความจำของโปรแกรมไว้อ่าน None = มีส่วนที่ใช้ไม่ได้ (ตอบ EFAULT)
-fn user_slice<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
+fn user_slice(address: u64, length: u64) -> Option<vm::UserBytes> {
     if length == 0 {
-        return Some(&mut []);
+        return Some(vm::UserBytes::empty());
     }
     if vm::fault_in(address, length, false).is_ok() { process::user_slice(address, length) } else { None }
 }
 
 // ช่วงที่เคอร์เนลจะเขียน: โปรแกรมต้องเขียนเองได้ด้วย
-fn user_room<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
+fn user_room(address: u64, length: u64) -> Option<vm::UserBytes> {
     if length == 0 {
-        return Some(&mut []);
+        return Some(vm::UserBytes::empty());
     }
     if vm::fault_in(address, length, true).is_ok() { process::user_slice(address, length) } else { None }
 }
@@ -838,7 +838,7 @@ fn signal_action(signal: u64, new: u64, old: u64) -> i64 {
         0 => None,
         _ => match user_slice(new, 32) {
             Some(b) => {
-                let v = |i: usize| u64_at(b, i * 8).unwrap_or(0);
+                let v = |i: usize| u64_at(&b, i * 8).unwrap_or(0);
                 Some(Action { handler: v(0), flags: v(1), restorer: v(2), mask: v(3) })
             }
             None => return -EFAULT,
@@ -861,7 +861,7 @@ fn signal_mask(how: u64, new: u64, old: u64) -> i64 {
     let value = match new {
         0 => None,
         _ => match user_slice(new, 8) {
-            Some(b) => u64_at(b, 0),
+            Some(b) => u64_at(&b, 0),
             None => return -EFAULT,
         },
     };
@@ -1016,7 +1016,7 @@ fn text_list(mut address: u64) -> Result<Vec<String>, i64> {
     let mut out: Vec<String> = Vec::new();
     let mut total = 0;
     while address != 0 {
-        let pointer = u64_at(user_slice(address, 8).ok_or(-EFAULT)?, 0).unwrap_or(0);
+        let pointer = u64_at(&user_slice(address, 8).ok_or(-EFAULT)?, 0).unwrap_or(0);
         if pointer == 0 {
             break;
         }
@@ -1423,7 +1423,7 @@ fn text_at(address: u64) -> Result<String, i64> {
                 out.extend_from_slice(&part[..end]);
                 return String::from_utf8(out).map_err(|_| -EINVAL);
             }
-            None => out.extend_from_slice(part),
+            None => out.extend_from_slice(&part),
         }
         at += n;
     }
@@ -1432,7 +1432,7 @@ fn text_at(address: u64) -> Result<String, i64> {
 
 fn put(address: u64, bytes: &[u8]) -> i64 {
     match user_room(address, bytes.len() as u64) {
-        Some(out) => {
+        Some(mut out) => {
             out.copy_from_slice(bytes);
             0
         }
@@ -1637,7 +1637,7 @@ fn stopped() -> ! {
 fn read(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
     let Some(object) = object(fd) else { return -EBADF };
     let length = length.min(16 << 20); // อ่านได้น้อยกว่าที่ขอเป็นเรื่องปกติของ Unix
-    let Some(out) = user_room(address, length) else { return -EFAULT };
+    let Some(mut out) = user_room(address, length) else { return -EFAULT };
     if out.is_empty() {
         return 0;
     }
@@ -1664,7 +1664,7 @@ fn read(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
             loop {
                 let seen = tasks::event_count();
                 let flags = line_flags();
-                let got = if flags & 2 != 0 { process::try_line(id, out, flags & 8 != 0) } else { process::try_keys(id, out) };
+                let got = if flags & 2 != 0 { process::try_line(id, &mut out, flags & 8 != 0) } else { process::try_keys(id, &mut out) };
                 if let Some(n) = got {
                     return n;
                 }
@@ -1685,9 +1685,9 @@ fn read(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
                 // pread: ไม่ใช้ตำแหน่งร่วม หลาย thread อ่านพร้อมกันได้
                 let handle = f.handle.clone();
                 drop(f);
-                return handle.read(at as usize, out).map_or_else(errno, |n| n as i64);
+                return handle.read(at as usize, &mut out).map_or_else(errno, |n| n as i64);
             }
-            match f.handle.read(f.pos, out) {
+            match f.handle.read(f.pos, &mut out) {
                 Ok(n) => {
                     f.pos += n;
                     n as i64
@@ -1702,7 +1702,7 @@ fn read(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
             out.len() as i64
         }
         Object::Random => {
-            crate::random::fill(out);
+            crate::random::fill(&mut out);
             out.len() as i64
         }
         Object::PipeRead(pipe) | Object::Pair { input: pipe, .. } => loop {
@@ -1748,7 +1748,7 @@ fn write(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
     let Some(bytes) = user_slice(address, length.min(16 << 20)) else { return -EFAULT };
     match object {
         Object::Terminal => {
-            print(bytes);
+            print(&bytes);
             bytes.len() as i64
         }
         Object::File(file) => {
@@ -1760,9 +1760,9 @@ fn write(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
             if at.is_some() {
                 let handle = f.handle.clone();
                 drop(f);
-                return handle.write(from, bytes).map_or_else(errno, |(n, _)| n as i64);
+                return handle.write(from, &bytes).map_or_else(errno, |(n, _)| n as i64);
             }
-            match f.handle.write(from, bytes) {
+            match f.handle.write(from, &bytes) {
                 Ok((n, end)) => {
                     f.pos = end;
                     n as i64
@@ -1776,7 +1776,7 @@ fn write(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
             socket::send_bytes(fd, &s, &data, 0, None)
         }
         Object::Event(e) => {
-            let Some(v) = u64_at(bytes, 0) else { return -EINVAL };
+            let Some(v) = u64_at(&bytes, 0) else { return -EINVAL };
             {
                 let mut e = e.lock();
                 e.0 = e.0.saturating_add(v).min(u64::MAX - 1);
@@ -2057,7 +2057,7 @@ fn control(fd: u64, request: u64, argument: u64) -> i64 {
     match (object(fd), request) {
         (None, _) => -EBADF,
         // FIONBIO: ไม่ต้องรอเวลาอ่าน/เขียน
-        (Some(_), 0x5421) => match user_slice(argument, 4).and_then(|b| u32_at(b, 0)) {
+        (Some(_), 0x5421) => match user_slice(argument, 4).and_then(|b| u32_at(&b, 0)) {
             Some(on) => {
                 state(|s| s.fds[fd as usize].as_mut().map(|f| f.flags = f.flags & !0x800 | if on != 0 { 0x800 } else { 0 }));
                 0
@@ -2068,7 +2068,7 @@ fn control(fd: u64, request: u64, argument: u64) -> i64 {
         (Some(Object::Socket(_)), 0x8933 | 0x8910) => {
             let Some(b) = user_slice(argument, 20) else { return -EFAULT };
             let name = b[..16].split(|c| *c == 0).next().unwrap_or(&[]);
-            let index = u32_at(b, 16).unwrap_or(0);
+            let index = u32_at(&b, 16).unwrap_or(0);
             match (request, name, index) {
                 (0x8933, b"lo", _) => put(argument + 16, &1u32.to_le_bytes()),
                 (0x8933, b"eth0", _) => put(argument + 16, &2u32.to_le_bytes()),
@@ -2102,7 +2102,7 @@ fn control(fd: u64, request: u64, argument: u64) -> i64 {
             let group = terminal(|t| t.foreground);
             put(argument, &group.to_le_bytes())
         }
-        (Some(Object::Terminal), 0x5410) => match user_slice(argument, 4).and_then(|b| u32_at(b, 0)) {
+        (Some(Object::Terminal), 0x5410) => match user_slice(argument, 4).and_then(|b| u32_at(&b, 0)) {
             Some(group) => {
                 terminal(|t| t.foreground = group);
                 0
@@ -2367,7 +2367,7 @@ fn clock(id: u64) -> Option<(u64, u64)> {
 
 fn read_time(address: u64) -> Result<u64, i64> {
     let raw = user_slice(address, 16).ok_or(-EFAULT)?;
-    let (s, n) = (u64_at(raw, 0).unwrap_or(0), u64_at(raw, 8).unwrap_or(0));
+    let (s, n) = (u64_at(&raw, 0).unwrap_or(0), u64_at(&raw, 8).unwrap_or(0));
     if n >= 1_000_000_000 {
         return Err(-EINVAL);
     }
@@ -2422,7 +2422,7 @@ fn futex(address: u64, operation: u64, value: u64, timeout: u64, third: u64) -> 
         1 | 10 => tasks::futex_wake(key, value as usize) as i64,
         3 | 4 => {
             // requeue: ปลุก value ตัว ที่เหลือย้ายไปรอที่อื่น เราปลุกไปเลยทั้งสองกลุ่ม (ตื่นเกินได้ ทุกคนเช็กเงื่อนไขซ้ำเอง)
-            if operation & 0x7F == 4 && user_slice(address, 4).and_then(|b| u32_at(b, 0)) != Some(third as u32) {
+            if operation & 0x7F == 4 && user_slice(address, 4).and_then(|b| u32_at(&b, 0)) != Some(third as u32) {
                 return -EAGAIN;
             }
             tasks::futex_wake(key, (value as usize).saturating_add(timeout as u32 as usize)) as i64
@@ -2471,7 +2471,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             // sigaltstack: stack สำรองไว้รับ signal (ที่อยู่, ธง, ขนาด) ธง 2 = ไม่ใช้
             let new = if a == 0 { None } else {
                 let Some(raw) = user_slice(a, 24) else { return -EFAULT };
-                let v = |i: usize| u64_at(raw, i * 8).unwrap_or(0);
+                let v = |i: usize| u64_at(&raw, i * 8).unwrap_or(0);
                 Some(if v(1) & 2 != 0 { (0, 0) } else { (v(0), v(2)) })
             };
             let old = thread(|t| new.map_or(t.alt, |n| core::mem::replace(&mut t.alt, n)));
@@ -2480,7 +2480,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         34 | 130 => {
             // pause / rt_sigsuspend: หลับจนมี signal (130 เปลี่ยน mask ชั่วคราวให้ด้วย)
             if number == 130 {
-                let Some(mask) = user_slice(a, 8).and_then(|b| u64_at(b, 0)) else { return -EFAULT };
+                let Some(mask) = user_slice(a, 8).and_then(|b| u64_at(&b, 0)) else { return -EFAULT };
                 thread(|t| t.before_suspend = Some(core::mem::replace(&mut t.blocked, mask & !bit(SIGKILL))));
             }
             loop {
@@ -2548,7 +2548,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         235 => set_times(HERE, a, b, 0, 1_000_000),
         132 => {
             // utime(path, {atime, mtime}) เป็นวินาทีล้วน
-            let times = if b == 0 { None } else { user_slice(b, 16).map(|t| (u64_at(t, 0).unwrap_or(0) as u32, u64_at(t, 8).unwrap_or(0) as u32)) };
+            let times = if b == 0 { None } else { user_slice(b, 16).map(|t| (u64_at(&t, 0).unwrap_or(0) as u32, u64_at(&t, 8).unwrap_or(0) as u32)) };
             let now = crate::tls::unix_now() as u32;
             let (atime, mtime) = times.unwrap_or((now, now));
             path(HERE, a, &|p| simple(FS.lock().set_times(p, Some(atime), Some(mtime), true)))
@@ -2586,7 +2586,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
                 None
             } else {
                 let Some(raw) = user_slice(b, 32) else { return -EFAULT };
-                let v = |i: usize| u64_at(raw, i * 8).unwrap_or(0);
+                let v = |i: usize| u64_at(&raw, i * 8).unwrap_or(0);
                 let time = |s: u64, us: u64| s.saturating_mul(TIMER_HZ).saturating_add(us.saturating_mul(TIMER_HZ).div_ceil(1_000_000)).min(1 << 40);
                 Some((time(v(2), v(3)), time(v(0), v(1))))
             };
@@ -2780,8 +2780,8 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             _ => -EINVAL,
         },
         318 => match user_room(a, b.min(1 << 20)) {
-            Some(out) => {
-                crate::random::fill(out);
+            Some(mut out) => {
+                crate::random::fill(&mut out);
                 out.len() as i64
             }
             None => -EFAULT,
@@ -2919,7 +2919,7 @@ fn set_times(folder: u64, name: u64, times: u64, flags: u64, unit: u64) -> i64 {
     if times != 0 {
         let Some(raw) = user_slice(times, 32) else { return -EFAULT };
         for (i, slot) in set.iter_mut().enumerate() {
-            let (seconds, part) = (u64_at(raw, i * 16).unwrap_or(0), u64_at(raw, i * 16 + 8).unwrap_or(0));
+            let (seconds, part) = (u64_at(&raw, i * 16).unwrap_or(0), u64_at(&raw, i * 16 + 8).unwrap_or(0));
             *slot = match part {
                 0x3FFF_FFFF if unit == 1_000_000_000 => Some(now),
                 0x3FFF_FFFE if unit == 1_000_000_000 => None,

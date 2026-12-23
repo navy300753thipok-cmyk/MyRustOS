@@ -194,10 +194,11 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     // ตั้งตาราง interrupt (ยังไม่เปิดรับ: เปิดหลังตั้งค่าเมาส์เสร็จใน start_interrupts)
     gdt::init();
     interrupts::init();
+    gdt::guard_boot_stacks();
     vm::init_cpu();
     avx::init_cpu(true);
     h264_simd::ON.store(avx::avx2(), core::sync::atomic::Ordering::Relaxed);
-    serial_println!("cpu: AVX {}, AVX2 {}", if avx::on() { "on" } else { "off" }, if avx::avx2() { "yes" } else { "no" });
+    serial_println!("cpu: AVX {}, AVX2 {}, SMAP {}", if avx::on() { "on" } else { "off" }, if avx::avx2() { "yes" } else { "no" }, if vm::smap() { "on" } else { "off" });
     pic::init();
     serial_println!("interrupts: GDT, IDT, PIC and timer ready");
 

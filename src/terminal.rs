@@ -1570,6 +1570,15 @@ impl Terminal {
                 let count = crate::interrupts::BREAKPOINTS.load(core::sync::atomic::Ordering::Relaxed);
                 let _ = writeln!(self, "breakpoint handled, came back safely (count {})", count);
             }
+            // งานเบื้องหลังที่ใช้ stack จนล้น: ต้องจบแค่งานนั้น ระบบอยู่ต่อ
+            "crash" if args == "stack" => {
+                #[inline(never)]
+                fn deeper(n: u64) -> u64 {
+                    let room = core::hint::black_box([n; 64]);
+                    if n == u64::MAX { 0 } else { deeper(n + 1) + room[(n % 64) as usize] }
+                }
+                self.start_job("crash stack", || alloc::format!("{} (should not get here)", deeper(0)));
+            }
             "crash" => {
                 // อ่าน address ที่ไม่ได้ map ไว้ (เกิน 4 GiB) → page fault (exception 14) → จอแดง
                 // read_volatile = บังคับให้อ่านจริง ไม่ให้คอมไพเลอร์ตัดทิ้ง

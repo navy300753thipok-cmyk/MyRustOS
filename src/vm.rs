@@ -1104,6 +1104,13 @@ pub fn init_cpu() {
             cr4 |= 1 << 20;
             core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
         }
+        // SMAP: เคอร์เนลแตะแรมของโปรแกรมไม่ได้ ยกเว้นช่วงที่ตั้งใจเปิดประตู (UserBytes)
+        if __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & 1 << 20 != 0 {
+            let mut cr4: u64;
+            core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("mov cr4, {}", in(reg) cr4 | 1 << 21, options(nostack, preserves_flags));
+            (&raw mut use_smap).write_volatile(1);
+        }
         if __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).edx & 1 << 20 != 0 {
             crate::apic::write_msr(0xC000_0080, crate::apic::read_msr(0xC000_0080) | 1 << 11); // EFER.NXE
             NX.store(true, Ordering::Relaxed);
@@ -1111,7 +1118,83 @@ pub fn init_cpu() {
     }
 }
 
+// ก่อนส่งเครื่องให้เคอร์เนลรุ่นอื่น (takeover.rs): รุ่นเก่าไม่รู้จักประตู จะแตะแรมของโปรแกรมไม่ได้เลย
+pub fn smap_off() {
+    unsafe {
+        (&raw mut use_smap).write_volatile(0);
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov cr4, {}", in(reg) cr4 & !(1 << 21), options(nostack, preserves_flags));
+    }
+}
+
 // ---------- เคอร์เนลใช้หน่วยความจำของโปรแกรม ----------
+
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+static mut use_smap: u8 = 0; // interrupts.rs อ่านใน assembly
+
+pub fn smap() -> bool {
+    unsafe { (&raw const use_smap).read_volatile() != 0 }
+}
+
+pub const DOOR: u64 = 1 << 18; // บิต AC ใน rflags: 1 = ประตูเปิด (คำสั่ง stac/clac เปิด/ปิด)
+
+// แรมของโปรแกรมที่เคอร์เนลกำลังใช้: ใช้เหมือน &mut [u8] ธรรมดา
+// แนวคิด: ประตูเปิดตั้งแต่ได้ค่านี้มาจนตัวแปรหมดอายุ (Drop) โค้ดส่วนอื่นที่แตะแรมของโปรแกรมโดยไม่ได้ขอ = page fault ทันที
+// ประตูเป็นบิตใน rflags ซึ่งเก็บแยกทุกงาน งานอื่นที่ได้ CPU ระหว่างนี้จึงยังปิดอยู่
+// ถือพร้อมกันได้หลายก้อน จึงต้องนับ (ช่องนับอยู่ท้าย stack ของงาน ดู tasks::stack_word)
+pub struct UserBytes {
+    at: *mut u8,
+    len: usize,
+}
+
+impl UserBytes {
+    pub fn empty() -> UserBytes {
+        // SAFETY: ยาว 0 ไม่มีไบต์ให้แตะ (pointer ต้องไม่เป็น null ตามกฎของ slice)
+        unsafe { UserBytes::new(1, 0) }
+    }
+
+    // SAFETY: คนเรียกตรวจแล้วว่าทั้งช่วงเป็นของโปรแกรมที่กำลังรัน
+    pub unsafe fn new(address: u64, length: u64) -> UserBytes {
+        *tasks::stack_word() += 1;
+        if smap() {
+            core::arch::asm!("stac", options(nostack));
+        }
+        UserBytes { at: address as *mut u8, len: length as usize }
+    }
+}
+
+// เริ่มงานใหม่จากโปรแกรม: ครั้งก่อนอาจจบกลางทาง (exec, exit) โดยตัวนับยังไม่กลับเป็น 0
+pub fn shut_door() {
+    unsafe { *tasks::stack_word() = 0 }; // บิต AC ปิดมาแล้วจาก rflags ที่ process.rs ตั้ง
+}
+
+impl Drop for UserBytes {
+    fn drop(&mut self) {
+        unsafe {
+            let count = tasks::stack_word();
+            *count -= 1;
+            if *count == 0 && smap() {
+                core::arch::asm!("clac", options(nostack));
+            }
+        }
+    }
+}
+
+// Deref = ให้ค่านี้ใช้แทน [u8] ได้เลย เช่น bytes.len(), &bytes[..4]
+impl core::ops::Deref for UserBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.at, self.len) }
+    }
+}
+
+impl core::ops::DerefMut for UserBytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.at, self.len) }
+    }
+}
 
 // ช่วงที่อยู่นี้อยู่ในพื้นที่ของโปรแกรมไหม (ไม่ได้เช็กว่ามีของจริง)
 pub fn in_user(address: u64, length: u64) -> bool {

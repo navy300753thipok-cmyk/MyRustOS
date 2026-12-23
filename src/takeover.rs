@@ -229,6 +229,7 @@ fn go(plan: Plan) -> ! {
             crate::apic::halt_others();
             crate::apic::stop_timer();
         }
+        crate::vm::smap_off();
         crate::avx::off(); // รุ่นถัดไปเปิดเองถ้ารู้จัก
         outb(0x21, 0xFF);
         outb(0xA1, 0xFF);

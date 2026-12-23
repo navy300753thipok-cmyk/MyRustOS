@@ -116,6 +116,10 @@ isr_common:
     push r13
     push r14
     push r15
+    cmp byte ptr [rip + use_smap], 0
+    je .Lno_smap
+    clac                    // โปรแกรมหรือโค้ดที่ถูกขัดอาจเปิดประตูไปแรมของโปรแกรมไว้ handler ไม่ได้ขอ (vm.rs, SMAP)
+.Lno_smap:
     mov rbp, rsp            // rbp = ชี้ไปที่ข้อมูลที่บันทึกไว้ (InterruptFrame)
     // บันทึกรีจิสเตอร์ FPU/SSE/AVX (avx.rs) เพราะโค้ด Rust ใน handler อาจใช้รีจิสเตอร์ xmm
     sub rsp, 832
@@ -461,8 +465,13 @@ pub fn trace_stack(rsp: u64) {
     }
     let end = &raw const __kernel_end as u64;
     let mut shown = 0;
+    // stack ล้น: rsp อยู่ในหน้ากันชนซึ่งอ่านไม่ได้ เริ่มดูจากหน้าถัดไป
+    let rsp = if crate::paging::is_guard(rsp) { (rsp | 0xFFF) + 1 } else { rsp & !7 };
     for i in 0..512u64 {
         let at = rsp + i * 8;
+        if at % 4096 == 0 && crate::paging::is_guard(at) {
+            break; // เลยยอดไปถึง stack ของคนอื่นแล้ว
+        }
         if at % 4096 == 0 && i > 0 && shown == 0 || shown >= 24 {
             break;
         }
@@ -488,6 +497,7 @@ fn exception(frame: &mut InterruptFrame, fx: *mut u8) {
         trace_program(frame);
         // ถ้าเกิดในงานเบื้องหลัง: ปิดแค่งานนั้น ระบบทำต่อได้ (format_args! = จัดข้อความโดยไม่ใช้ heap)
         let rip = frame.rip;
+        let name = if crate::paging::is_guard(address) { "Stack overflow" } else { name };
         if crate::tasks::crash_current(frame, fx, format_args!("{} at {:#x} (rip {:#x})", name, address, rip)) {
             return;
         }

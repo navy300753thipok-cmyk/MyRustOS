@@ -38,6 +38,8 @@ mb_end:
 p4_table: .skip 4096
 p3_table: .skip 4096
 p2_tables: .skip 4096 * 4           # 4 ตาราง ตารางละ 1 GiB รวม 4 GiB
+.global boot_stack_guard
+boot_stack_guard: .skip 4096        # หน้ากันชน (main.rs เอาออกจากตารางหน้า)
 stack_bottom: .skip 65536             # stack 64 KiB
 stack_top:
 

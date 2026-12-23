@@ -36,12 +36,12 @@ const TSS_SELECTOR: u16 = 0x10; // ช่องที่ 2-3 (TSS ใช้ส�
 pub const USER_DATA_SELECTOR: u16 = 0x20 | 3;
 pub const USER_CODE_SELECTOR: u16 = 0x28 | 3;
 
-// stack สำหรับ interrupt: array ไบต์ธรรมดา จัดตำแหน่งให้ address หาร 16 ลงตัว (CPU และ ABI ต้องการ)
-#[repr(C, align(16))]
+// stack สำหรับ interrupt: array ไบต์ธรรมดา เริ่มที่ขอบหน้า เพราะหน้าล่างสุดเป็นหน้ากันชน (paging.rs)
+#[repr(C, align(4096))]
 struct Stack<const N: usize>([u8; N]);
 
-static mut INTERRUPT_STACK: Stack<{ 64 * 1024 }> = Stack([0; 64 * 1024]);
-static mut DOUBLE_FAULT_STACK: Stack<{ 16 * 1024 }> = Stack([0; 16 * 1024]);
+static mut INTERRUPT_STACK: Stack<{ 68 * 1024 }> = Stack([0; 68 * 1024]);
+static mut DOUBLE_FAULT_STACK: Stack<{ 20 * 1024 }> = Stack([0; 20 * 1024]);
 
 // รูปแบบ TSS ตามสเปก Intel (104 ไบต์ เรียงชิดกันไม่มีช่องว่าง จึงใช้ packed)
 #[repr(C, packed(4))]
@@ -91,9 +91,19 @@ fn describe_tss(cpu: usize, interrupt_top: u64, double_fault_top: u64) -> (u64, 
     }
 }
 
+// หน้ากันชนของ stack ที่มีมาตั้งแต่บูต (heap ต้องพร้อมแล้ว: ต้องจองตารางหน้าเพิ่ม)
+pub fn guard_boot_stacks() {
+    extern "C" {
+        static boot_stack_guard: u8;
+    }
+    for page in [&raw const boot_stack_guard as u64, &raw const INTERRUPT_STACK as u64, &raw const DOUBLE_FAULT_STACK as u64] {
+        crate::paging::set_guard(page, true);
+    }
+}
+
 // คอร์แรกเตรียม TSS + stack ให้คอร์ใหม่ก่อนปลุก (คอร์ใหม่ยังขอ heap เองไม่ได้)
 pub fn prepare_cpu(cpu: usize) {
-    let top = |size: usize| (alloc::vec![0u8; size].leak().as_ptr() as u64 + size as u64) & !15;
+    let top = crate::paging::permanent_stack;
     let (low, high) = describe_tss(cpu, top(64 * 1024), top(16 * 1024));
     let slot = (EXTRA_TSS / 8) as usize + 2 * (cpu - 1);
     unsafe {
@@ -119,8 +129,8 @@ pub struct TablePointer {
 pub fn init() {
     unsafe {
         // address ของปลายบนสุด stack (stack โตลงล่าง จึงเริ่มจากปลายบน)
-        let interrupt_top = &raw const INTERRUPT_STACK as u64 + 64 * 1024;
-        let double_fault_top = &raw const DOUBLE_FAULT_STACK as u64 + 16 * 1024;
+        let interrupt_top = &raw const INTERRUPT_STACK as u64 + 68 * 1024;
+        let double_fault_top = &raw const DOUBLE_FAULT_STACK as u64 + 20 * 1024;
         let (tss_low, tss_high) = describe_tss(0, interrupt_top, double_fault_top);
 
         // descriptor ของโค้ด 64 บิต: present, ring 0, executable, readable, long mode

@@ -24,7 +24,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub use crate::vm::{in_user, USER_BASE};
-use crate::vm::{self, AddressSpace, Fault, Region, Space, EXEC, READ, WRITE};
+use crate::vm::{self, AddressSpace, Fault, Region, Space, UserBytes, EXEC, READ, WRITE};
 
 const OWN_SIZE: u64 = 0x4000_0000; // โปรแกรมของเราเอง (ไม่ใช่ Linux) วางทุกอย่างใน 1 GiB แรก stack อยู่ท้ายช่วง
 const OWN_END: u64 = USER_BASE + OWN_SIZE;
@@ -419,12 +419,16 @@ pub fn trap_fault(frame: &mut InterruptFrame, fx: *mut u8, address: u64) -> bool
     }
     // เคอร์เนลเองกำลังอ่าน/เขียนให้โปรแกรมอยู่: จดสถานะไว้บน stack ของงาน (ใต้ที่ใช้อยู่ เว้น 128 ไบต์ที่คอมไพเลอร์ใช้ได้โดยไม่บอก)
     // แก้เสร็จแล้วกลับมาทำคำสั่งเดิมซ้ำ  interrupt ปิดอยู่ = โค้ดตรงนั้นรอใครไม่ได้ ถือเป็นบั๊กของเคอร์เนล
-    if frame.rflags & 0x200 == 0 || !tasks::current_is_user() {
+    // ประตูปิดอยู่ (SMAP) = เคอร์เนลแตะแรมของโปรแกรมโดยไม่ได้ตั้งใจ ก็เป็นบั๊กเหมือนกัน
+    if frame.rflags & 0x200 == 0 || !tasks::current_is_user() || (vm::smap() && frame.rflags & vm::DOOR == 0) {
         return false;
     }
     let size = core::mem::size_of::<KernelFault>() as u64;
     let at = (frame.rsp - 128 - size) & !63;
-    // SAFETY: stack ของงานนี้ยังเหลือที่ (512 KB) และไม่มีใครใช้ส่วนที่ต่ำกว่า rsp - 128
+    if crate::paging::is_guard(at) {
+        return false; // stack เต็มแล้ว ไม่มีที่จด
+    }
+    // SAFETY: เช็กแล้วว่ายังไม่ถึงหน้ากันชน และไม่มีใครใช้ส่วนที่ต่ำกว่า rsp - 128
     unsafe {
         let saved = at as *mut KernelFault;
         (*saved).context.frame = *frame;
@@ -435,6 +439,7 @@ pub fn trap_fault(frame: &mut InterruptFrame, fx: *mut u8, address: u64) -> bool
     frame.rip = kernel_fault_entry as *const () as u64;
     frame.rdi = at;
     frame.rsp = at - 8;
+    frame.rflags &= !vm::DOOR; // ระหว่างหา RAM มาใส่ไม่ต้องใช้ประตู กลับไปแล้วเปิดเองตาม rflags ที่จดไว้
     true
 }
 
@@ -451,6 +456,7 @@ extern "C" fn kernel_fault_entry(saved: &KernelFault) -> ! {
 }
 
 extern "C" fn user_fault_entry() -> ! {
+    vm::shut_door();
     let mut context = tasks::user_context();
     let (address, error) = (context.frame.error_code, context.frame.vector);
     let Some(space) = tasks::current_space() else { tasks::end(Exit::Crashed, None) };
@@ -487,6 +493,7 @@ fn enter_kernel(frame: &mut InterruptFrame, fx: *mut u8, entry: extern "C" fn() 
 }
 
 extern "C" fn syscall_entry() -> ! {
+    vm::shut_door();
     let mut context = tasks::user_context();
     // เข้ามาทางไหน = พูดภาษาไหน: int 0x80 = โปรแกรมของเรา, คำสั่ง syscall = โปรแกรม Linux
     if context.frame.vector == crate::interrupts::LINUX_VECTOR {
@@ -503,7 +510,7 @@ extern "C" fn syscall_entry() -> ! {
 
 // ช่วงที่โปรแกรมส่งมาต้องอยู่ในพื้นที่ของ user ทั้งหมด (ไม่งั้นโปรแกรมหลอกให้เคอร์เนลอ่าน/เขียนหน่วยความจำของเคอร์เนลได้)
 // ที่อยู่ในพื้นที่แต่ไม่มีอะไร = ปิดโปรแกรมตรงนี้ ก่อนที่เคอร์เนลจะถือกุญแจใด ๆ
-pub fn user_slice<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
+pub fn user_slice(address: u64, length: u64) -> Option<UserBytes> {
     if length > 64 << 20 || !in_user(address, length) {
         return None;
     }
@@ -513,7 +520,7 @@ pub fn user_slice<'a>(address: u64, length: u64) -> Option<&'a mut [u8]> {
         Err(_) => tasks::end(Exit::Crashed, Some(alloc::format!("Page fault: the program gave the system a bad address ({:#x})", address))),
     }
     // SAFETY: อยู่ในพื้นที่ของโปรแกรมทั้งช่วง หน้าที่หายไปทีหลังได้กลับมาเองทาง page fault (trap_fault)
-    Some(unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length as usize) })
+    Some(unsafe { UserBytes::new(address, length) })
 }
 
 fn path_of(pid: u32, raw: &[u8]) -> Option<String> {
@@ -542,7 +549,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             b as i64
         }
         2 => {
-            let Some(buffer) = user_slice(a, b) else { return -1 };
+            let Some(mut buffer) = user_slice(a, b) else { return -1 };
             let mut pipes = PIPES.lock();
             let Some(p) = pipes.iter_mut().find(|p| p.pid == pid) else { return 0 };
             let mut n = 0;
@@ -560,7 +567,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         4 => pid as i64,
         5 => (crate::pic::ticks() * 1000 / crate::pic::TIMER_HZ) as i64,
         6 => {
-            let (Some(name), Some(buffer)) = (user_slice(a, b).and_then(|p| path_of(pid, p)), user_slice(c, d)) else { return -1 };
+            let (Some(name), Some(mut buffer)) = (user_slice(a, b).and_then(|p| path_of(pid, &p)), user_slice(c, d)) else { return -1 };
             match crate::fs::read_any(&name) {
                 Ok(data) => {
                     let n = data.len().min(buffer.len());
@@ -571,13 +578,13 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             }
         }
         7 => {
-            let (Some(name), Some(data)) = (user_slice(a, b).and_then(|p| path_of(pid, p)), user_slice(c, d)) else { return -1 };
+            let (Some(name), Some(data)) = (user_slice(a, b).and_then(|p| path_of(pid, &p)), user_slice(c, d)) else { return -1 };
             let data = data.to_vec();
             if crate::fs::write_any(&name, &data).is_ok() { 0 } else { -1 }
         }
         8 => brk(pid, a),
         9 => {
-            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, p)) else { return -EINVAL };
+            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, &p)) else { return -EINVAL };
             open(pid, path, c)
         }
         10 => {
@@ -589,14 +596,14 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             }
         }
         11 => {
-            let Some(buffer) = user_slice(b, c) else { return -EINVAL };
+            let Some(mut buffer) = user_slice(b, c) else { return -EINVAL };
             if a == 0 {
-                return read_line(pid, buffer);
+                return read_line(pid, &mut buffer);
             }
             // หยิบไฟล์ออกมาก่อน: อ่านดิสก์อาจนาน ห้ามถือกุญแจ PROCS รอ
             let open = with_proc(pid, |p| p.files.get(a as usize).and_then(|f| f.as_ref()).filter(|f| f.readable).map(|f| (f.handle.clone(), f.pos))).flatten();
             let Some((handle, pos)) = open else { return -EBADF };
-            match handle.read(pos, buffer) {
+            match handle.read(pos, &mut buffer) {
                 Ok(n) => {
                     set_position(pid, a, pos + n);
                     n as i64
@@ -611,7 +618,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             }
             let open = with_proc(pid, |p| p.files.get(a as usize).and_then(|f| f.as_ref()).filter(|f| f.writable).map(|f| (f.handle.clone(), if f.append { None } else { Some(f.pos) }))).flatten();
             let Some((handle, pos)) = open else { return -EBADF };
-            match handle.write(pos, bytes) {
+            match handle.write(pos, &bytes) {
                 Ok((n, end)) => {
                     set_position(pid, a, end);
                     n as i64
@@ -640,14 +647,14 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         .unwrap_or(-EBADF),
         14 => crate::tls::unix_now() as i64, // แบบเร็ว (ไม่อ่าน RTC ทุกครั้ง)
         15 => {
-            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, p)) else { return -EINVAL };
+            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, &p)) else { return -EINVAL };
             match crate::fs::remove_any(&path) {
                 Ok(()) => 0,
                 Err(e) => errno(e),
             }
         }
         16 => {
-            let (Some(old), Some(new)) = (user_slice(a, b).and_then(|p| path_of(pid, p)), user_slice(c, d).and_then(|p| path_of(pid, p))) else {
+            let (Some(old), Some(new)) = (user_slice(a, b).and_then(|p| path_of(pid, &p)), user_slice(c, d).and_then(|p| path_of(pid, &p))) else {
                 return -EINVAL;
             };
             match crate::fs::rename_any(&old, &new) {
@@ -657,7 +664,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         }
         17 => {
             // บรรทัดคำสั่ง: ก๊อปลง buffer คืนความยาวเต็ม (buffer เล็กไป = libc ขอใหม่)
-            let Some(buffer) = user_slice(a, b) else { return -EINVAL };
+            let Some(mut buffer) = user_slice(a, b) else { return -EINVAL };
             let args = with_proc(pid, |p| p.args.clone()).unwrap_or_default();
             let n = args.len().min(buffer.len());
             buffer[..n].copy_from_slice(&args.as_bytes()[..n]);
@@ -666,7 +673,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         // ---------- หน้าต่าง (usergfx.rs) ----------
         18 => {
             // d = ความยาวชื่อ (32 บิตล่าง) + บิต 32 = ขนาดตายตัว
-            let title = user_slice(c, (d & 0xFFFF_FFFF).min(200)).map(|t| String::from_utf8_lossy(t).into_owned()).unwrap_or_default();
+            let title = user_slice(c, (d & 0xFFFF_FFFF).min(200)).map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
             crate::usergfx::create(pid, a as i32, b as i32, &title, d >> 32 & 1 != 0)
         }
         19 => {
@@ -683,7 +690,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         }
         20 => {
             // รอเหตุการณ์ได้ไม่เกิน d ms (0 = ไม่รอ) ระหว่างรอหลับทีละ tick ไม่กิน CPU
-            let Some(out) = user_slice(b, core::mem::size_of::<crate::usergfx::Event>() as u64) else { return -EINVAL };
+            let Some(mut out) = user_slice(b, core::mem::size_of::<crate::usergfx::Event>() as u64) else { return -EINVAL };
             // ปัดขึ้นเป็น tick ถัดไป: ขอรอ 1-9 ms ต้องได้หลับจริง 1 tick (ปัดลงเป็น 0 = โปรแกรมวนถามรัว ๆ กิน CPU เต็ม)
             let wake = crate::pic::ticks() + (c * crate::pic::TIMER_HZ).div_ceil(1000);
             loop {
@@ -708,14 +715,14 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         21 => crate::usergfx::close(pid, a as u32),
         22 => crate::usergfx::resize(pid, a as u32, b as i32, c as i32),
         23 => {
-            let title = user_slice(b, c.min(200)).map(|t| String::from_utf8_lossy(t).into_owned()).unwrap_or_default();
+            let title = user_slice(b, c.min(200)).map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
             crate::usergfx::set_title(pid, a as u32, &title)
         }
         24 => http_request(a, b),
         // 29 image_size(data, len) = ความกว้าง | ความสูง << 32 (อ่านแค่ส่วนหัว)
         29 => {
             let Some(data) = user_slice(a, b) else { return -EINVAL };
-            match crate::image::dimensions(data) {
+            match crate::image::dimensions(&data) {
                 Some((w, h)) if w > 0 && h > 0 => (w as i64) | ((h as i64) << 32),
                 _ => -EINVAL,
             }
@@ -726,7 +733,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             let Some(data) = user_slice(a, b) else { return -EINVAL };
             // บิตบนสุดของ out_len = ขอความใสด้วย (ไบต์บนสุดของพิกเซล = 255 - ความทึบ)
             let (d, clear) = (d & !(1 << 63), d >> 63 != 0);
-            let image = match crate::image::decode_as(data, clear) {
+            let image = match crate::image::decode_as(&data, clear) {
                 Ok(image) => image,
                 Err(_) => return -EINVAL,
             };
@@ -734,7 +741,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             if bytes > d || c % 4 != 0 {
                 return -ERANGE;
             }
-            let Some(out) = user_slice(c, bytes) else { return -EINVAL };
+            let Some(mut out) = user_slice(c, bytes) else { return -EINVAL };
             for (chunk, pixel) in out.chunks_exact_mut(4).zip(image.pixels.iter()) {
                 chunk.copy_from_slice(&pixel.to_le_bytes());
             }
@@ -745,8 +752,8 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         // ---------- ข้อมูลไฟล์/โฟลเดอร์ (stat, mkdir, opendir ของ libc) ----------
         25 => {
             // stat: เขียน (ขนาด u64, เป็นโฟลเดอร์ u64) ลง c
-            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, p)) else { return -EINVAL };
-            let Some(out) = user_slice(c, 16) else { return -EINVAL };
+            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, &p)) else { return -EINVAL };
+            let Some(mut out) = user_slice(c, 16) else { return -EINVAL };
             let (size, dir) = if path.is_empty() {
                 (0usize, true)
             } else {
@@ -762,7 +769,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             0
         }
         26 => {
-            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, p)) else { return -EINVAL };
+            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, &p)) else { return -EINVAL };
             match crate::fs::mkdir_any(&path) {
                 Ok(()) => 0,
                 Err(e) => errno(e),
@@ -770,7 +777,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         }
         27 => {
             // รายชื่อในโฟลเดอร์: "d" หรือ "f" + ชื่อ + \0 ต่อกันไป คืนจำนวนไบต์ (ที่ไม่พอ = -ERANGE)
-            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, p)) else { return -EINVAL };
+            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, &p)) else { return -EINVAL };
             {
                 let fs = crate::fs::FS.lock();
                 if !path.is_empty() && !fs.is_dir(&path) {
@@ -787,7 +794,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
                 data.extend_from_slice(e.name.as_bytes());
                 data.push(0);
             }
-            let Some(out) = user_slice(c, d) else { return -EINVAL };
+            let Some(mut out) = user_slice(c, d) else { return -EINVAL };
             if data.len() > out.len() {
                 return -ERANGE;
             }
@@ -806,7 +813,9 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             }
             let new = tasks::NewThread { entry: v(0), stack: v(1), argument: v(2), fs_base: v(3), clear_tid: v(4) };
             // ใส่ค่าที่ไม่ใช่ 0 ก่อนสร้าง: thread อาจจบ (เขียน 0) ก่อนที่เราจะได้หมายเลขกลับมา
-            unsafe { (v(4) as *mut u32).write_volatile(1) };
+            if !vm::poke(v(4), 1) {
+                return -EINVAL;
+            }
             match tasks::spawn_thread(new) {
                 Ok(id) => id as i64,
                 Err(tasks::ThreadError::Full) => -EAGAIN,
@@ -855,7 +864,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         }
         42 | 43 => {
             // 42 chmod(path, len, mode), 43 chown(path, len, uid | gid << 32) ค่า u32::MAX = ไม่เปลี่ยน
-            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, p)) else { return -EINVAL };
+            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, &p)) else { return -EINVAL };
             let mut fs = crate::fs::FS.lock();
             let result = if number == 42 {
                 fs.chmod(&path, c as u16)
@@ -869,8 +878,8 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         }
         44 => {
             // stat แบบเต็ม: เขียน u64 5 ช่องลง c = ขนาด, เป็นโฟลเดอร์, mode, uid, gid
-            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, p)) else { return -EINVAL };
-            let Some(out) = user_slice(c, 40) else { return -EINVAL };
+            let Some(path) = user_slice(a, b).and_then(|p| path_of(pid, &p)) else { return -EINVAL };
+            let Some(mut out) = user_slice(c, 40) else { return -EINVAL };
             let found = crate::fs::FS.lock().stat(&path);
             match found {
                 Ok(e) => {
@@ -885,7 +894,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         }
         45 => {
             // ชื่อผู้ใช้ + \0 + บ้าน (/home/ชื่อ) ให้ getenv("USER") / getenv("HOME") ของ libc
-            let Some(out) = user_slice(a, b) else { return -EINVAL };
+            let Some(mut out) = user_slice(a, b) else { return -EINVAL };
             let Some(user) = crate::users::by_uid(tasks::cred().uid) else { return -ENOENT };
             let text = format!("{}\0/{}", user.name, user.home);
             if text.len() > out.len() {
@@ -952,7 +961,7 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             }
             let font = crate::letters::data();
             if b as usize >= font.len() {
-                let Some(out) = user_slice(a, font.len() as u64) else { return -EINVAL };
+                let Some(mut out) = user_slice(a, font.len() as u64) else { return -EINVAL };
                 out.copy_from_slice(font);
             }
             font.len() as i64
@@ -961,13 +970,13 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         50 => crate::theme::light() as i64,
         51 => {
             let Some(text) = user_slice(b, c.min(4096)) else { return -EINVAL };
-            crate::usergfx::set_menus(pid, a as u32, &String::from_utf8_lossy(text))
+            crate::usergfx::set_menus(pid, a as u32, &String::from_utf8_lossy(&text))
         }
         // download(ตาราง): ดูที่ downloads.rs
         53 => {
             let Some(raw) = user_slice(a, 64) else { return -EINVAL };
             let v: Vec<u64> = raw.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
-            let text = |i: usize, most: u64| if v[i + 1] == 0 { Some(String::new()) } else { user_slice(v[i], v[i + 1].min(most)).map(|b| String::from_utf8_lossy(b).into_owned()) };
+            let text = |i: usize, most: u64| if v[i + 1] == 0 { Some(String::new()) } else { user_slice(v[i], v[i + 1].min(most)).map(|b| String::from_utf8_lossy(&b).into_owned()) };
             let (Some(url), Some(headers), Some(name)) = (text(0, 8192), text(2, 65536), text(4, 1024)) else { return -EINVAL };
             let data = match v[6] {
                 0 => None,
@@ -980,8 +989,8 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         }
         // random(buffer, bytes): เลขสุ่มที่เดาไม่ได้ (random.rs) เช่น crypto.getRandomValues ของเว็บ
         54 => {
-            let Some(out) = user_slice(a, b.min(1 << 20)) else { return -EINVAL };
-            crate::random::fill(out);
+            let Some(mut out) = user_slice(a, b.min(1 << 20)) else { return -EINVAL };
+            crate::random::fill(&mut out);
             0
         }
         // media(งาน | เลขวิดีโอ << 8, ...): วิดีโอในหน้าเว็บ (media.rs)
@@ -989,13 +998,13 @@ fn handle(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         // clipboard(buffer, bytes, 0 = อ่าน / 1 = เขียน): อ่านคืนความยาวทั้งหมด ก๊อปให้เมื่อ buffer พอ
         52 if c == 1 => {
             let Some(text) = user_slice(a, b.min(1 << 20)) else { return -EINVAL };
-            crate::clipboard::set(&String::from_utf8_lossy(text));
+            crate::clipboard::set(&String::from_utf8_lossy(&text));
             0
         }
         52 => {
             let text = crate::clipboard::get();
             if b as usize >= text.len() && !text.is_empty() {
-                let Some(out) = user_slice(a, text.len() as u64) else { return -EINVAL };
+                let Some(mut out) = user_slice(a, text.len() as u64) else { return -EINVAL };
                 out.copy_from_slice(text.as_bytes());
             }
             text.len() as i64
@@ -1013,7 +1022,7 @@ fn media_call(pid: u32, what: u64, id: u32, b: u64, c: u64, d: u64) -> i64 {
             Media::open_live(pid)
         } else {
             let Some(v) = table(b, 4) else { return -EINVAL };
-            let text = |at: u64, n: u64| if n == 0 { Some(String::new()) } else { user_slice(at, n.min(16384)).map(|b| String::from_utf8_lossy(b).into_owned()) };
+            let text = |at: u64, n: u64| if n == 0 { Some(String::new()) } else { user_slice(at, n.min(16384)).map(|b| String::from_utf8_lossy(&b).into_owned()) };
             let (Some(url), Some(headers)) = (text(v[0], v[1]), text(v[2], v[3])) else { return -EINVAL };
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 return -EINVAL;
@@ -1045,7 +1054,7 @@ fn media_call(pid: u32, what: u64, id: u32, b: u64, c: u64, d: u64) -> i64 {
         }
         6 => {
             let status = m.status();
-            let Some(out) = user_slice(b, 80) else { return -EINVAL };
+            let Some(mut out) = user_slice(b, 80) else { return -EINVAL };
             for (o, v) in out.chunks_exact_mut(8).zip(status) {
                 o.copy_from_slice(&v.to_le_bytes());
             }
@@ -1058,7 +1067,7 @@ fn media_call(pid: u32, what: u64, id: u32, b: u64, c: u64, d: u64) -> i64 {
             if bytes > c {
                 return -ERANGE;
             }
-            let Some(out) = user_slice(b, bytes) else { return -EINVAL };
+            let Some(mut out) = user_slice(b, bytes) else { return -EINVAL };
             for (o, p) in out.chunks_exact_mut(4).zip(&s.pixels) {
                 o.copy_from_slice(&p.to_le_bytes());
             }
@@ -1071,7 +1080,7 @@ fn media_call(pid: u32, what: u64, id: u32, b: u64, c: u64, d: u64) -> i64 {
                 return -EINVAL;
             }
             let Some(data) = user_slice(v[1], v[2]) else { return -EINVAL };
-            media::append(id, pid, v[0] as usize, data, v[3] as i64, v[4] as i64, v[5] as i64) as i64
+            media::append(id, pid, v[0] as usize, &data, v[3] as i64, v[4] as i64, v[5] as i64) as i64
         }
         9 => {
             m.remove(b as usize, c as i64, d as i64);
@@ -1082,7 +1091,7 @@ fn media_call(pid: u32, what: u64, id: u32, b: u64, c: u64, d: u64) -> i64 {
             let ranges = m.buffered(b as usize);
             let n = ranges.len().min(d.min(256) as usize);
             if n > 0 {
-                let Some(out) = user_slice(c, n as u64 * 16) else { return -EINVAL };
+                let Some(mut out) = user_slice(c, n as u64 * 16) else { return -EINVAL };
                 for (o, r) in out.chunks_exact_mut(16).zip(&ranges) {
                     o[..8].copy_from_slice(&r.0.to_le_bytes());
                     o[8..].copy_from_slice(&r.1.to_le_bytes());
@@ -1106,7 +1115,7 @@ fn media_call(pid: u32, what: u64, id: u32, b: u64, c: u64, d: u64) -> i64 {
         14 => {
             let Some(Err(why)) = m.about() else { return 0 };
             let n = why.len().min(c as usize);
-            let Some(out) = user_slice(b, n as u64) else { return -EINVAL };
+            let Some(mut out) = user_slice(b, n as u64) else { return -EINVAL };
             out.copy_from_slice(&why.as_bytes()[..n]);
             n as i64
         }

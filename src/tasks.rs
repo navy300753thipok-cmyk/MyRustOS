@@ -43,7 +43,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 pub const MAX_TASKS: usize = 128;
 pub const MAX_THREADS: usize = 64; // thread ต่อโปรแกรม (stack เคอร์เนลตัวละ 512 KiB)
-// 512 KiB ต่องาน: งานเข้ารหัส HTTPS (rustls) ใช้ stack เยอะ และเราไม่มี guard page ถ้าล้นจะทับ heap เงียบ ๆ
+// 512 KiB ต่องาน: งานเข้ารหัส HTTPS (rustls) ใช้ stack เยอะ ล้นแล้วชนหน้ากันชน = จบแค่งานนั้นพร้อมบอกสาเหตุ
 pub const STACK_SIZE: usize = 512 * 1024;
 pub const YIELD_VECTOR: u64 = 0x30;
 const DESKTOP: usize = 0;
@@ -313,14 +313,38 @@ pub fn init() {
     });
 }
 
+// เริ่มที่ address หาร 512 KiB ลงตัว: จาก rsp ตรงไหนก็หาต้น stack ได้ (ดู stack_word)
+const STACK_LAYOUT: Layout = match Layout::from_size_align(STACK_SIZE, STACK_SIZE) {
+    Ok(l) => l,
+    Err(_) => panic!(),
+};
+
+// หน้าล่างสุดเป็นหน้ากันชน ใช้ได้จริงจึงเป็น 508 KiB
+fn try_stack() -> Option<*mut u8> {
+    let stack = unsafe { alloc::alloc::alloc(STACK_LAYOUT) };
+    if stack.is_null() {
+        return None;
+    }
+    unsafe { (stack.add(4096) as *mut u64).write_volatile(0) };
+    crate::paging::set_guard(stack as u64, true);
+    Some(stack)
+}
+
+// ช่องเลขท้าย stack ของงานที่กำลังทำ (เหนือหน้ากันชน): ของส่วนตัวของงานที่หาได้จาก rsp โดยไม่ต้องล็อกตารางงาน
+// ใช้ได้เฉพาะงานที่ stack มาจาก try_stack (ทุกงานยกเว้น desktop) ในโค้ดปกติ ไม่ใช่ใน interrupt
+pub fn stack_word() -> *mut u64 {
+    let rsp: usize;
+    unsafe { asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+    ((rsp & !(STACK_SIZE - 1)) + 4096) as *mut u64
+}
+
 fn alloc_stack() -> *mut u8 {
-    let stack = unsafe { alloc::alloc::alloc(Layout::from_size_align(STACK_SIZE, 16).unwrap()) };
-    assert!(!stack.is_null(), "out of memory for a task stack");
-    stack
+    try_stack().expect("out of memory for a task stack")
 }
 
 fn free_stack(stack: *mut u8) {
-    unsafe { alloc::alloc::dealloc(stack, Layout::from_size_align(STACK_SIZE, 16).unwrap()) };
+    crate::paging::set_guard(stack as u64, false); // heap จะเขียนลงหน้านี้
+    unsafe { alloc::alloc::dealloc(stack, STACK_LAYOUT) };
 }
 
 // สร้างสถานะเริ่มต้นให้งานใหม่ เหมือนงานนั้นเพิ่งถูก interrupt ตรงบรรทัดแรกของ entry
@@ -581,14 +605,10 @@ pub fn spawn_thread(new: NewThread) -> Result<u32, ThreadError> {
 pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id: [u64; 2]) -> Result<u32, ThreadError> {
     // thread ที่จบแล้วยังกินช่องจนกว่าจะมีคนล้าง โปรแกรมที่สร้าง thread รัว ๆ รอ desktop ล้างให้ไม่ทัน
     reap();
-    let layout = Layout::from_size_align(STACK_SIZE, 16).unwrap();
     if crate::heap::free_bytes() < crate::process::KERNEL_RESERVE + STACK_SIZE {
         return Err(ThreadError::NoMemory);
     }
-    let stack = unsafe { alloc::alloc::alloc(layout) };
-    if stack.is_null() {
-        return Err(ThreadError::NoMemory);
-    }
+    let stack = try_stack().ok_or(ThreadError::NoMemory)?;
     context.frame.cs = crate::gdt::USER_CODE_SELECTOR as u64;
     context.frame.ss = crate::gdt::USER_DATA_SELECTOR as u64;
     let now = crate::pic::ticks();
@@ -646,14 +666,10 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
 
 // โปรแกรมใหม่ที่เริ่มจากสถานะที่ให้มา (fork ของ Linux): มีหน่วยความจำและหมายเลขของตัวเอง ไม่ใช่ thread
 pub fn spawn_process(mut context: Context, space: Arc<crate::vm::Space>, fs_base: u64) -> Result<u32, ThreadError> {
-    let layout = Layout::from_size_align(STACK_SIZE, 16).unwrap();
     if crate::heap::free_bytes() < crate::process::KERNEL_RESERVE + STACK_SIZE {
         return Err(ThreadError::NoMemory);
     }
-    let stack = unsafe { alloc::alloc::alloc(layout) };
-    if stack.is_null() {
-        return Err(ThreadError::NoMemory);
-    }
+    let stack = try_stack().ok_or(ThreadError::NoMemory)?;
     context.frame.cs = crate::gdt::USER_CODE_SELECTOR as u64;
     context.frame.ss = crate::gdt::USER_DATA_SELECTOR as u64;
     let now = crate::pic::ticks();
@@ -1498,6 +1514,9 @@ fn switch_to(s: &mut Scheduler, cpu: usize, next: usize, frame: &mut InterruptFr
         core::ptr::copy_nonoverlapping(new.fx.as_ptr(), fx, crate::avx::AREA);
     }
     s.cores[cpu].current = next;
+    if !s.slots[next].stack.is_null() {
+        crate::paging::forget(s.slots[next].stack as u64); // หน้ากันชนของมันอาจเพิ่งถูกตั้งจากคอร์อื่น
+    }
     if next != DESKTOP && next < MAX_TASKS && !s.slots[next].realtime {
         // งาน realtime ไม่นับเป็นคิว ไม่งั้นงานช่องถัดจากมันได้ CPU ซ้ำทุกรอบ
         s.last = next;

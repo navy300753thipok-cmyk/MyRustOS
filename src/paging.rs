@@ -83,6 +83,74 @@ pub fn map_device(address: u64, size: u64) {
     unsafe { core::arch::asm!("mov rax, cr3", "mov cr3, rax", out("rax") _) };
 }
 
+// ---------- หน้ากันชนใต้ stack ----------
+// stack โตลงล่าง ถ้าโตเกินที่จองไว้จะเขียนทับของคนอื่นเงียบ ๆ แล้วไปพังที่อื่นแบบหาสาเหตุไม่เจอ
+// จึงเอาหน้าล่างสุดของทุก stack ออกจากตารางหน้า: ล้นเมื่อไร CPU แจ้ง page fault ตรงจุดที่ล้นพอดี
+// RAM ของเคอร์เนล map เป็นหน้าใหญ่ 2 MiB จะเอาออกแค่ 4 KiB ต้องแตกหน้าใหญ่เป็นตาราง P1 (512 หน้าเล็ก) ก่อน
+// ตาราง P1 ไม่คืน: stack อันต่อไปมักได้ RAM ที่เดิม
+
+const GUARD: u64 = 1 << 9; // บิตที่ CPU ไม่ใช้ ให้เราจำว่า "หน้านี้หายไปเพราะเป็นหน้ากันชน"
+
+// ช่องของหน้า 4 KiB ในตารางของเคอร์เนล (split = แตกหน้าใหญ่ให้ถ้าจำเป็น) None = ไม่มีตารางถึงชั้นนั้น
+unsafe fn small_entry(address: u64, split: bool) -> Option<*mut u64> {
+    let mut table = cr3() as *mut u64;
+    for shift in [39, 30] {
+        let entry = *table.add((address >> shift) as usize & 0x1FF);
+        if entry & PRESENT == 0 || entry & HUGE != 0 {
+            return None;
+        }
+        table = (entry & ADDRESS) as *mut u64;
+    }
+    let slot = table.add((address >> 21) as usize & 0x1FF);
+    let entry = slot.read_volatile();
+    if entry & HUGE != 0 {
+        if !split {
+            return None;
+        }
+        // เนื้อเหมือนเดิมทุกหน้า คอร์อื่นที่ยังจำแบบหน้าใหญ่อยู่จึงใช้ต่อได้ ไม่ต้องไปบอก
+        let small = alloc::boxed::Box::leak(zeroed_box::<Table>());
+        for (i, e) in small.0.iter_mut().enumerate() {
+            *e = (entry & ADDRESS & !0x1F_FFFF) + i as u64 * 4096 | entry & (WRITABLE | WRITE_THROUGH | NO_CACHE | PRESENT);
+        }
+        slot.write_volatile(small.0.as_ptr() as u64 | PRESENT | WRITABLE);
+    } else if entry & PRESENT == 0 {
+        return None;
+    }
+    Some(((slot.read_volatile() & ADDRESS) as *mut u64).add((address >> 12) as usize & 0x1FF))
+}
+
+// เอาหน้านี้ออก/ใส่กลับ (หน้าของ RAM ที่คนเรียกเป็นเจ้าของ)
+// คอร์อื่นอาจยังจำหน้าเดิมได้: ใครจะใช้ stack นี้ต้องเรียก forget ก่อน (scheduler ทำให้ทุกครั้งที่สลับงาน)
+pub fn set_guard(page: u64, on: bool) {
+    let _guard = LOCK.lock();
+    unsafe {
+        if let Some(entry) = small_entry(page, true) {
+            entry.write_volatile(page & ADDRESS | if on { GUARD } else { PRESENT | WRITABLE });
+        }
+    }
+    forget(page);
+}
+
+// ให้คอร์นี้ลืมสิ่งที่จำไว้เกี่ยวกับหน้านี้ (TLB)
+#[inline]
+pub fn forget(page: u64) {
+    unsafe { core::arch::asm!("invlpg [{}]", in(reg) page, options(nostack, preserves_flags)) };
+}
+
+// ที่อยู่นี้อยู่ในหน้ากันชนไหม (ใช้ใน interrupt ได้: ไม่ถือกุญแจ แค่อ่าน)
+pub fn is_guard(address: u64) -> bool {
+    unsafe { small_entry(address, false).is_some_and(|e| e.read_volatile() & (PRESENT | GUARD) == GUARD) }
+}
+
+// stack ที่อยู่ตลอดไปจาก heap พร้อมหน้ากันชน คืนยอด (คอร์ใหม่ใช้ตอนเริ่มและตอนรับ interrupt)
+pub fn permanent_stack(size: usize) -> u64 {
+    let layout = core::alloc::Layout::from_size_align(size + 4096, 4096).unwrap();
+    let base = unsafe { alloc::alloc::alloc_zeroed(layout) } as u64;
+    assert!(base != 0, "out of memory for a stack");
+    set_guard(base, true);
+    base + size as u64 + 4096
+}
+
 // ---------- write-combining สำหรับหน่วยความจำจอ ----------
 // หน่วยความจำของอุปกรณ์ปกติเป็นแบบ "ห้าม cache": CPU ต้องส่งทุกคำสั่งเขียนออกไปทีละชิ้นแล้วรอ ช้ามาก
 // write-combining (WC) = ให้ CPU สะสมการเขียนที่ติดกันไว้จนเต็ม 64 ไบต์แล้วส่งทีเดียว เหมาะกับจอเพราะเราแค่เขียน ไม่อ่าน

@@ -75,8 +75,7 @@ pub fn start(ids: Vec<u32>) -> String {
 }
 
 fn start_one(cpu: usize, id: u32, page: usize) -> bool {
-    let stack = alloc::vec![0u8; AP_STACK].leak(); // อยู่ตลอดไป
-    let stack_top = (stack.as_ptr() as usize + AP_STACK) & !15;
+    let stack_top = crate::paging::permanent_stack(AP_STACK);
     gdt::prepare_cpu(cpu);
     tasks::set_apic_id(cpu, id);
     let (cr0, cr3, cr4): (u64, u64, u64);
@@ -93,7 +92,7 @@ fn start_one(cpu: usize, id: u32, page: usize) -> bool {
         put32(&raw const ap_cr4, (cr4 as u32 & !(1 << 17)) | 1 << 5); // ห้ามเปิด PCID ก่อนเข้า long mode, ต้องเปิด PAE
         put32(&raw const ap_cr0, cr0 as u32);
         put32(&raw const ap_efer, apic::read_msr(0xC000_0080) as u32 & !(1 << 10)); // บิต 10 (LMA) CPU ตั้งเอง
-        put64(&raw const ap_stack, stack_top as u64);
+        put64(&raw const ap_stack, stack_top);
         put64(&raw const ap_cpu, cpu as u64);
         put64(&raw const ap_entry_address, ap_entry as *const () as u64);
     }
