@@ -4,6 +4,11 @@ extern crate alloc;
 mod aac;
 #[path = "../../../src/aac_tables.rs"]
 mod aac_tables;
+#[path = "../../../src/h264.rs"]
+#[allow(dead_code)]
+mod h264;
+#[path = "../../../src/h264_tables.rs"]
+mod h264_tables;
 #[path = "../../../src/mp4.rs"]
 #[allow(dead_code)]
 mod mp4;
@@ -73,6 +78,65 @@ fn main() {
                 println!();
             }
             println!("{}: {} Hz {} ch, {} frames, {} bad, shift {}, difference to Windows {:.1} dB, worst {}, {:.0}x real time, start {}", a[2], c.rate, c.channels, out.len() / 2, bad, best, db, worst, out.len() as f64 / 2.0 / c.rate as f64 / took, m.tracks[0].start);
+        }
+        // ภาพทุกภาพต้องตรงกับตัวถอดของ Windows ทุกจุด
+        "h264" => {
+            let m = open(&data).expect("mp4");
+            let t = m.tracks.iter().find(|t| t.video).expect("video");
+            let mp4::Codec::H264 { config, .. } = &t.codec else { panic!("{:?}", t.codec) };
+            let mut d = h264::Decoder::new(config).expect("config");
+            let (w, h) = d.size().unwrap();
+            let mut pics = vec![];
+            let mut took = 0.0;
+            let quick = a.len() < 4;
+            for s in &t.samples {
+                let start = std::time::Instant::now();
+                let p = d.decode(&data[s.at as usize..][..s.size as usize]);
+                took += start.elapsed().as_secs_f64();
+                if let Some(p) = p {
+                    if quick { continue; }
+                    let mut out = Vec::with_capacity(w * h * 3 / 2);
+                    let (cx, cy) = (p.crop[0], p.crop[2]);
+                    for y in 0..h { out.extend_from_slice(&p.y[(y + cy) * p.w + cx..][..w]); }
+                    for c in [&p.u, &p.v] { for y in 0..h / 2 { out.extend_from_slice(&c[(y + cy / 2) * p.w / 2 + cx / 2..][..w / 2]); } }
+                    pics.push((t.ms(s), out));
+                }
+            }
+            pics.sort_by_key(|p| p.0);
+            let r = if quick { vec![] } else { std::fs::read(&a[3]).unwrap() };
+            let size = w * h * 3 / 2;
+            let (mut wrong, mut first) = (0, None);
+            for (i, (p, r)) in pics.iter().zip(r.chunks_exact(size)).enumerate() {
+                if p.1 != r {
+                    wrong += 1;
+                    first.get_or_insert_with(|| { let k = p.1.iter().zip(r).position(|(a, b)| a != b).unwrap(); (i, k % w, k / w, p.1[k], r[k], p.1.iter().zip(r).filter(|(a, b)| a != b).count()) });
+                }
+            }
+            println!("{}: {}x{}, {} pictures ({} in the other file), {} differ, {} broken, {:.0} pictures/s {:?}", a[2].rsplit('/').next().unwrap(), w, h, pics.len(), r.len() / size, wrong, d.broken, t.samples.len() as f64 / took, first);
+            if std::env::var("DUMP").is_ok() { if let Some((i, ..)) = first { std::fs::write("bad.yuv", &pics[i].1).unwrap(); } }
+        }
+        // ไฟล์เสียหาย: ห้าม panic ห้ามค้าง
+        "fuzz264" => {
+            let m = open(&data).expect("mp4");
+            let t = m.tracks.iter().find(|t| t.video).expect("video");
+            let mp4::Codec::H264 { config, .. } = &t.codec else { panic!() };
+            let mut seed = a.get(4).map_or(1, |s| s.parse().unwrap());
+            let mut r = || { seed = u32::wrapping_mul(seed, 1664525).wrapping_add(1013904223); (seed >> 8) as usize };
+            let (mut pics, mut broken) = (0, 0);
+            for _ in 0..a[3].parse().unwrap() {
+                let mut c = config.clone();
+                if r() % 3 == 0 { let i = r() % c.len(); c[i] ^= 1 << (r() % 8); }
+                let Some(mut d) = h264::Decoder::new(&c) else { continue };
+                let from = r() % t.samples.len();
+                for s in t.samples.iter().skip(from).take(12) {
+                    let mut b = data[s.at as usize..][..s.size as usize].to_vec();
+                    for _ in 0..r() % 6 { let i = if r() % 2 == 0 { 4 + r() % 40 } else { r() } % b.len(); b[i] = r() as u8; }
+                    if r() % 9 == 0 { b.truncate(r() % b.len()); }
+                    pics += d.decode(&b).is_some() as usize;
+                }
+                broken += d.broken;
+            }
+            println!("fuzz: {} pictures, {} broken parts, no panic", pics, broken);
         }
         "fuzz" => {
             let mut seed = 1u32;
