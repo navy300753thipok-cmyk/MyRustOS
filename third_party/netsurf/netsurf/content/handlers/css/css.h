@@ -63,6 +63,7 @@ struct myos_vars;
 /** does this sheet, or one it imports, use var()? Then it has to be read once more for each page */
 bool nscss_uses_vars(struct hlcache_handle *h);
 /** add the custom properties of a sheet and its imports */
+void nscss_live(struct hlcache_handle *h, void (*found)(void *pw, const char *text, size_t length, bool shows, int kind), void *pw);
 void nscss_collect_vars(struct hlcache_handle *h, struct myos_vars *vars);
 /** the sheet with the custom properties of one page put in. Its imports are added to list, NULL = no memory */
 css_stylesheet *nscss_page_sheet(struct hlcache_handle *h, const struct myos_vars *vars,

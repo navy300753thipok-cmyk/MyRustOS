@@ -19,8 +19,15 @@
 
 #include "myos/css_myos.h"
 #include "myos/csspage_myos.h"
+#include "myos/selector_myos.h"
 
-struct version { struct hlcache_handle *shared; css_stylesheet *mine; };
+/* a sheet written for this page, with the ones it imports. Used by the next version of the page too when the custom
+   properties are still the same: writing the four megabytes of YouTube takes half a second */
+struct made { int users; css_stylesheet *sheet; css_stylesheet **all; unsigned int count; };
+struct version { struct hlcache_handle *shared; struct content *content; struct made *mine; };
+
+/* a rule with :hover or :focus is about these elements */
+struct live { struct live *next; struct myos_selector *selector; unsigned int hash; bool shows; int kind; };
 
 struct myos_page {
 	struct myos_page *old;	/* still used by the selection context before this one */
@@ -28,8 +35,8 @@ struct myos_page {
 	struct myos_vars *vars;
 	struct version *versions;
 	unsigned int version_count;
-	css_stylesheet **sheets;
-	unsigned int sheet_count;
+	unsigned long long vars_hash;
+	struct live *live[256];
 };
 
 static void drop(struct myos_page *p)
@@ -37,9 +44,22 @@ static void drop(struct myos_page *p)
 	if (p == NULL)
 		return;
 	drop(p->old);
-	for (unsigned int i = 0; i < p->sheet_count; i++)
-		css_stylesheet_destroy(p->sheets[i]);
-	free(p->sheets);
+	for (unsigned int i = 0; i < p->version_count; i++) {
+		struct made *m = p->versions[i].mine;
+		if (--m->users > 0)
+			continue;
+		for (unsigned int k = 0; k < m->count; k++)
+			css_stylesheet_destroy(m->all[k]);
+		free(m->all);
+		free(m);
+	}
+	for (int i = 0; i < 256; i++)
+		while (p->live[i] != NULL) {
+			struct live *l = p->live[i];
+			p->live[i] = l->next;
+			myos_selector_free(l->selector);
+			free(l);
+		}
 	free(p->versions);
 	myos_vars_free(p->vars);
 	free(p);
@@ -199,6 +219,36 @@ static bool usable(const struct html_stylesheet *s)
 	return myos_sheet_in_page(s) && !s->unused && s->sheet != NULL && content_get_status(s->sheet) == CONTENT_STATUS_DONE;
 }
 
+static void add_live(void *pw, const char *text, size_t length, bool shows, int kind)
+{
+	struct myos_page *p = pw;
+	unsigned int h = 5381 + shows * 2 + kind;
+	struct live *l;
+
+	for (size_t i = 0; i < length; i++)
+		h = h * 33 + (unsigned char)text[i];
+	for (l = p->live[h % 256]; l != NULL; l = l->next)
+		if (l->hash == h)
+			return; /* the same again (or, once in a blue moon, one we miss) */
+	l = calloc(1, sizeof(*l));
+	if (l == NULL)
+		return;
+	l->selector = myos_selector_make(text, length);
+	l->hash = h;
+	l->shows = shows;
+	l->kind = kind;
+	l->next = p->live[h % 256];
+	p->live[h % 256] = l;
+}
+
+void myos_page_live(struct html_content *c, dom_node *node, int kind, bool *any, bool *shows)
+{
+	for (int i = 0; c->myos_page != NULL && i < 256 && !*shows; i++)
+		for (struct live *l = c->myos_page->live[i]; l != NULL; l = l->next)
+			if (l->kind == kind && l->selector != NULL && !(l->shows ? *shows : *any) && myos_selector_matches(l->selector, node, node))
+				*(l->shows ? shows : any) = true;
+}
+
 void myos_page_prepare(struct html_content *c)
 {
 	struct roots roots = { { NULL, NULL } };
@@ -244,12 +294,28 @@ void myos_page_prepare(struct html_content *c)
 			nscss_collect_vars(c->stylesheets[i].sheet, p->vars);
 	}
 	free(order);
-	for (unsigned int i = STYLESHEET_START; i < c->stylesheet_count; i++)
-		if (usable(&c->stylesheets[i]) && nscss_uses_vars(c->stylesheets[i].sheet)) {
-			css_stylesheet *mine = nscss_page_sheet(c->stylesheets[i].sheet, p->vars, &p->sheets, &p->sheet_count);
-			if (mine != NULL)
-				p->versions[p->version_count++] = (struct version){ c->stylesheets[i].sheet, mine };
+	p->vars_hash = myos_vars_hash(p->vars);
+	for (unsigned int i = STYLESHEET_START; i < c->stylesheet_count; i++) {
+		struct content *content;
+		struct made *m = NULL;
+		if (!usable(&c->stylesheets[i]))
+			continue;
+		nscss_live(c->stylesheets[i].sheet, add_live, p);
+		if (!nscss_uses_vars(c->stylesheets[i].sheet))
+			continue;
+		content = hlcache_handle_get_content(c->stylesheets[i].sheet);
+		for (unsigned int k = 0; p->old != NULL && p->old->vars_hash == p->vars_hash && k < p->old->version_count; k++)
+			if (p->old->versions[k].content == content && p->old->versions[k].shared == c->stylesheets[i].sheet)
+				m = p->old->versions[k].mine;
+		if (m == NULL) {
+			m = calloc(1, sizeof(*m));
+			if (m == NULL)
+				continue;
+			m->sheet = nscss_page_sheet(c->stylesheets[i].sheet, p->vars, &m->all, &m->count);
 		}
+		m->users++;
+		p->versions[p->version_count++] = (struct version){ c->stylesheets[i].sheet, content, m };
+	}
 	myos_vars_settle(p->vars);
 out:
 	for (int i = 0; i < 2; i++)
@@ -261,7 +327,7 @@ css_stylesheet *myos_page_sheet(struct html_content *c, struct hlcache_handle *s
 {
 	for (unsigned int i = 0; c->myos_page != NULL && i < c->myos_page->version_count; i++)
 		if (c->myos_page->versions[i].shared == sheet)
-			return c->myos_page->versions[i].mine;
+			return c->myos_page->versions[i].mine->sheet;
 	return NULL;
 }
 

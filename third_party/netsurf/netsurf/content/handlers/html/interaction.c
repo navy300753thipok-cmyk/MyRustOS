@@ -1402,19 +1402,17 @@ mouse_action_drag_none(html_content *html,
 	}
 
 	/* fire dom events. myos: with positions, and the ones around a click */
+	dom_node *before = html->hover_count > 0 ? dom_node_ref(html->hover_chain[0]) : NULL;
+	html_hover(html, mas.node);
 	if (html->jsthread == NULL) {
 		if (mouse & BROWSER_MOUSE_CLICK_1)
 			fire_generic_dom_event(corestring_dom_click, mas.node, true, true);
 	} else {
 		dom_node *node = dom_node_ref(mas.node);
 
-		if (html->hover != node) {
-			dom_node *before = html->hover;
-			html->hover = dom_node_ref(node);
-			if (before != NULL) {
+		if (before != node) {
+			if (before != NULL)
 				myos_script_mouse(html, before, "mouseout", x, y, mouse);
-				dom_node_unref(before);
-			}
 			myos_script_mouse(html, node, "mouseover", x, y, mouse);
 		}
 		myos_script_mouse(html, node, "mousemove", x, y, mouse);
@@ -1437,6 +1435,8 @@ mouse_action_drag_none(html_content *html,
 		}
 		dom_node_unref(node);
 	}
+	if (before != NULL)
+		dom_node_unref(before);
 
 	/* deferred actions that can cause this browser_window to be destroyed
 	 * and must therefore be done after set_status/pointer
@@ -1770,6 +1770,7 @@ void html_set_focus(html_content *html, html_focus_type focus_type,
 				myos_script_later(html, before->gadget->node, "!blur");
 			if (now != NULL && now->gadget != NULL)
 				myos_script_later(html, now->gadget->node, "!focus");
+			html_focus(html, now != NULL && now->gadget != NULL ? now->gadget->node : NULL);
 		}
 	}
 	html->focus_type = focus_type;

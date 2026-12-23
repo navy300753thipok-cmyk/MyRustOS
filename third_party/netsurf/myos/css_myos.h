@@ -33,6 +33,8 @@ char *myos_css_inline(const char *text, size_t length, const struct myos_vars *v
 /* the rewritten text of a sheet needs the viewport for calc(100vw - ...) */
 void myos_css_viewport(int width, int height);
 
+unsigned long long myos_vars_hash(const struct myos_vars *vars);
+void myos_css_live(const struct myos_css *css, void (*found)(void *pw, const char *text, size_t length, bool shows, int kind), void *pw);
 char *myos_css_variable(const char *name, size_t length, const struct myos_vars *vars);
 /* matchMedia() and CSS.supports() */
 bool myos_css_media(const char *query, size_t length);

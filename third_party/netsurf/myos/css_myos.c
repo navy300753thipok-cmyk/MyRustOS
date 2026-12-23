@@ -922,6 +922,10 @@ static void expand(struct arena *a, struct str s, struct list *out, int depth)
 				puts_(&b, is(name, "scope") ? ":root" : "*");
 			continue;
 		}
+		if (!two && is(name, "focus-visible")) { /* only text fields have the focus here */
+			puts_(&b, ":focus");
+			continue;
+		}
 		if (!two && is(name, "any-link")) {
 			puts_(&b, ":link");
 			continue;
@@ -2350,4 +2354,82 @@ char *myos_css_variable(const char *name, size_t length, const struct myos_vars 
 	}
 	put(&full, "", 1); /* the 0 at the end */
 	return full.p;
+}
+
+/* a number that changes when any custom property does, or what they are calculated with */
+unsigned long long myos_vars_hash(const struct myos_vars *vars)
+{
+	unsigned long long all = 0;
+	double with[3] = { view_w, view_h, root_px };
+#define EAT(p_, n_) for (size_t e_ = 0; e_ < (n_); e_++) h = (h ^ ((const unsigned char *)(p_))[e_]) * 1099511628211u
+	for (int i = 0; vars != NULL && i < BUCKETS; i++)
+		for (const struct def *d = vars->buckets[i]; d != NULL; d = d->next) {
+			unsigned long long h = 14695981039346656037u;
+			EAT(d->name.p, d->name.n);
+			h = h * 31 + d->value.n;
+			if (d->value.p != NULL) EAT(d->value.p, d->value.n);
+			for (const struct place_def *p = d->places; p != NULL; p = p->next) {
+				for (int k = 0; k < p->rule->selector_count; k++) EAT(p->rule->selectors[k].p, p->rule->selectors[k].n);
+				for (int k = 0; k < p->rule->decl_count; k++) { h = h * 31 + k; EAT(p->rule->decls[k].value.p, p->rule->decls[k].value.n); }
+				EAT(p->rule->media.p, p->rule->media.n);
+			}
+			all += h; /* the order in the buckets does not matter */
+		}
+	unsigned long long h = all;
+	EAT(with, sizeof(with));
+	return h;
+#undef EAT
+}
+
+/* Everything that looks different under the pointer: tells found() the part of the selector that has :hover, without it
+   (".menu:hover .list" -> ".menu"). shows = it may make things appear, not only change colours. kind = 0 :hover, 1 :focus */
+void myos_css_live(const struct myos_css *css, void (*found)(void *pw, const char *text, size_t length, bool shows, int kind), void *pw)
+{
+	static const char *moving[] = { "display", "visibility", "opacity", "height", "max-height", "width", "max-width", "transform", "translate", "scale",
+		"left", "right", "top", "bottom", "clip", "clip-path", "overflow", "margin", "margin-top", "margin-left", "position", "z-index" };
+	for (const struct rule *r = css->first; r != NULL; r = r->next) {
+		int shows = -1;
+		for (int k = 0; k < r->selector_count; k++) {
+			struct str s = r->selectors[k];
+			if (memchr(s.p, ':', s.n) == NULL || (!contains(s, ":hover") && !contains(s, ":focus")))
+				continue;
+			size_t start = 0;
+			for (size_t i = 0; i <= s.n;) { /* one compound after the other */
+				bool end = i == s.n || space(s.p[i]) || s.p[i] == '>' || s.p[i] == '+' || s.p[i] == '~';
+				if (!end) {
+					i = s.p[i] == '\\' ? i + 2 : skip(s.p, s.n, i);
+					continue;
+				}
+				struct str one = { s.p + start, i - start };
+				for (int kind = 0; kind < 2; kind++) {
+					const char *word = kind == 0 ? ":hover" : ":focus";
+					struct buf b = { 0 };
+					bool has = false;
+					for (size_t q = 0; q < one.n;) {
+						if (starts(from(one, q), word) && !starts(from(one, q), ":focus-w")) {
+							has = true;
+							q += 6;
+							if (starts(from(one, q), "-visible")) q += 8;
+						} else {
+							put(&b, one.p + q, 1);
+							q++;
+						}
+					}
+					if (has) {
+						if (shows < 0) {
+							shows = 0;
+							for (int d = 0; d < r->decl_count; d++)
+								for (size_t m = 0; m < sizeof(moving) / sizeof(moving[0]); m++)
+									if (is(r->decls[d].name, moving[m])) shows = 1;
+						}
+						if (b.n == 0) puts_(&b, "*");
+						if (b.p != NULL) found(pw, b.p, b.n, shows, kind);
+					}
+					free(b.p);
+				}
+				i++;
+				start = i;
+			}
+		}
+	}
 }

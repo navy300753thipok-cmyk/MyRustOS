@@ -15,6 +15,9 @@ css_stylesheet *myos_page_sheet(struct html_content *c, struct hlcache_handle *s
 /* the text of a style="" attribute for LibCSS, free() it */
 char *myos_page_inline(struct html_content *c, const char *text, size_t length, size_t *size);
 struct html_stylesheet;
+struct dom_node;
+/* does a rule with :hover (kind 0) or :focus (1) care about this element? shows = it may make something appear */
+void myos_page_live(struct html_content *c, struct dom_node *node, int kind, bool *any, bool *shows);
 /* free() it */
 unsigned int *myos_sheet_order(struct html_content *c);
 bool myos_sheet_in_page(const struct html_stylesheet *s);

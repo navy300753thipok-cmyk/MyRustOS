@@ -41,6 +41,10 @@ typedef struct nscss_select_ctx
 	const css_computed_style *parent_style;
 } nscss_select_ctx;
 
+extern void *const *nscss_hover; /* myos */
+extern int nscss_hover_count;
+extern void *nscss_focus;
+
 css_stylesheet *nscss_create_inline_style(const uint8_t *data, size_t len,
 		const char *charset, const char *url, bool allow_quirks);
 

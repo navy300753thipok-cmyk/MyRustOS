@@ -376,6 +376,7 @@ void html_finish_conversion(html_content *htmlc)
 		return;
 	}
 
+	html_get_dimensions(htmlc); /* myos: media queries and calc() need them now */
 	/* create new css selection context */
 	error = html_css_new_selection_context(htmlc, &htmlc->select_ctx);
 	if (error != NSERROR_OK) {
@@ -1249,8 +1250,8 @@ static void html_destroy(struct content *c)
 	}
 
 	selection_destroy(html->sel);
-	if (html->hover != NULL)
-		dom_node_unref(html->hover);
+	html_hover(html, NULL);
+	html_focus(html, NULL);
 
 	/* Destroy forms */
 	for (f = html->forms; f != NULL; f = g) {

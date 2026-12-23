@@ -42,6 +42,7 @@
 #include "html/box_inspect.h"
 #include "html/box_manipulate.h"
 #include "html/css.h"
+#include "myos/csspage_myos.h"
 #include "html/form_internal.h"
 #include "html/imagemap.h"
 #include "html/interaction.h"
@@ -347,6 +348,77 @@ static void relayout(void *p)
 	c->relayout_cost = (unsigned int)(end - start);
 	if (c->relayout_cost > 300) /* see main_myos.c */
 		fprintf(stderr, "layout took %u ms (%u for the sheets, %u for the boxes)\n", c->relayout_cost, (unsigned int)(sheets - start), (unsigned int)(boxes - sheets));
+}
+
+/* does one of the elements that changed matter to a rule? */
+static void live(html_content *c, dom_node *node, int kind, bool *any, bool *shows)
+{
+	dom_node_type type = 0;
+	if (!*shows && node != NULL && dom_node_get_node_type(node, &type) == DOM_NO_ERR && type == DOM_ELEMENT_NODE)
+		myos_page_live(c, node, kind, any, shows);
+}
+
+static void live_changed(html_content *c, bool any, bool shows)
+{
+	/* a page that takes long is not laid out again for a colour, but a menu must open */
+	if (shows || (any && c->relayout_cost < 150))
+		html_relayout_request(c);
+}
+
+void html_hover(html_content *c, dom_node *node)
+{
+	void *before[64];
+	int count = c->hover_count;
+	bool any = false, shows = false;
+
+	if ((count > 0 ? c->hover_chain[0] : NULL) == node)
+		return;
+	memcpy(before, c->hover_chain, sizeof(before));
+	c->hover_count = 0;
+	if (node != NULL)
+		dom_node_ref(node);
+	while (node != NULL) {
+		dom_node *up = NULL;
+		if (c->hover_count == 64) {
+			dom_node_unref(node);
+			break;
+		}
+		c->hover_chain[c->hover_count++] = node;
+		dom_node_get_parent_node(node, &up);
+		node = up;
+	}
+	for (int i = 0; i < count; i++) {
+		bool still = false;
+		for (int k = 0; k < c->hover_count && !still; k++)
+			still = c->hover_chain[k] == before[i];
+		if (!still && c->hover_count > 0)
+			live(c, before[i], 0, &any, &shows);
+	}
+	for (int k = 0; k < c->hover_count; k++) {
+		bool was = false;
+		for (int i = 0; i < count && !was; i++)
+			was = c->hover_chain[k] == before[i];
+		if (!was)
+			live(c, c->hover_chain[k], 0, &any, &shows);
+	}
+	for (int i = 0; i < count; i++)
+		dom_node_unref((dom_node *)before[i]);
+	live_changed(c, any, shows);
+}
+
+void html_focus(html_content *c, dom_node *node)
+{
+	dom_node *before = c->focus_node;
+	bool any = false, shows = false;
+
+	if (before == node)
+		return;
+	c->focus_node = node != NULL ? dom_node_ref(node) : NULL;
+	live(c, before, 1, &any, &shows);
+	live(c, node, 1, &any, &shows);
+	if (before != NULL)
+		dom_node_unref(before);
+	live_changed(c, any, shows);
 }
 
 void html_relayout_request(html_content *c)

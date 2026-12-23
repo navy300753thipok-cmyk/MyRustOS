@@ -523,6 +523,19 @@ bool nscss_uses_vars(hlcache_handle *h)
 }
 
 /* exported interface documented in netsurf/css.h */
+/* myos: rules with :hover or :focus, see myos_css_live() */
+void nscss_live(hlcache_handle *h, void (*found)(void *pw, const char *text, size_t length, bool shows, int kind), void *pw)
+{
+	struct content_css_data *c = css_data(h);
+
+	if (c == NULL)
+		return;
+	for (uint32_t i = 0; i < c->import_count; i++)
+		nscss_live(c->imports[i].c, found, pw);
+	if (c->myos != NULL)
+		myos_css_live(c->myos, found, pw);
+}
+
 void nscss_collect_vars(hlcache_handle *h, struct myos_vars *vars)
 {
 	struct content_css_data *c = css_data(h);

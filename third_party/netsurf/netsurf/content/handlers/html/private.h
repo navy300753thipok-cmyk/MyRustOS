@@ -216,8 +216,10 @@ typedef struct html_content {
 	unsigned int late;
 	/** myos: a script put a <script> into the page: never wait for it */
 	bool script_from_script;
-	/** myos: the element the pointer is on */
-	struct dom_node *hover;
+	/** myos: the element the pointer is on, the one around it ... (referenced), and the text field in use */
+	void *hover_chain[64];
+	int hover_count;
+	struct dom_node *focus_node;
 	int last_width, last_height;
 	/* myos: laying the page out again after a script changed it (relayout_myos.c) */
 	bool relayout_pending;
@@ -231,6 +233,9 @@ typedef struct html_content {
 /* myos: relayout_myos.c */
 void html_relayout_request(html_content *c);
 void html_relayout_cancel(html_content *c);
+/* myos: the pointer is on another element (NULL = none), another field is used. The page changes when a style asks for it */
+void html_hover(html_content *c, dom_node *node);
+void html_focus(html_content *c, dom_node *node);
 /* myos: controls outside any form, during a relayout (forms.c) */
 extern struct form_control *html_forms_loose;
 /* myos: html.c */

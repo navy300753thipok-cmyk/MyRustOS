@@ -91,6 +91,11 @@ static css_error set_libcss_node_data(void *pw, void *node,
 static css_error get_libcss_node_data(void *pw, void *node,
 		void **libcss_node_data);
 
+/* myos: the element under the pointer and the ones around it; the field that is written in */
+void *const *nscss_hover;
+int nscss_hover_count;
+void *nscss_focus;
+
 /**
  * Selection callback table for libcss
  */
@@ -1550,9 +1555,9 @@ css_error node_is_visited(void *pw, void *node, bool *match)
  */
 css_error node_is_hover(void *pw, void *node, bool *match)
 {
-	/** \todo Support hovering */
-
 	*match = false;
+	for (int i = 0; i < nscss_hover_count && !*match; i++)
+		*match = nscss_hover[i] == node;
 
 	return CSS_OK;
 }
@@ -1588,9 +1593,7 @@ css_error node_is_active(void *pw, void *node, bool *match)
  */
 css_error node_is_focus(void *pw, void *node, bool *match)
 {
-	/** \todo Support focussed nodes */
-
-	*match = false;
+	*match = node == nscss_focus && node != NULL;
 
 	return CSS_OK;
 }

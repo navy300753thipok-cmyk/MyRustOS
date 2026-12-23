@@ -344,6 +344,20 @@ const struct myos_selector *myos_selector(const char *text, size_t length)
 	return s;
 }
 
+struct myos_selector *myos_selector_make(const char *text, size_t length)
+{
+	struct reader r = { text, text + length, 0, memchr(text, 0, length) != NULL };
+	struct myos_selector *s = r.bad ? NULL : read_list(&r, false);
+	skip_space(&r);
+	if (r.bad || r.p != r.end) {
+		free_selector(s);
+		return NULL;
+	}
+	return s;
+}
+
+void myos_selector_free(struct myos_selector *s) { free_selector(s); }
+
 /* ---------- matching ---------- */
 
 static dom_node *element_from(dom_node *n, bool forward) /* n counts already, takes over the reference */
