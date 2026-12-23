@@ -2305,7 +2305,7 @@ impl Terminal {
             (None, _) => {
                 let lines = crate::fat::describe();
                 if lines.is_empty() {
-                    let _ = writeln!(self, "no FAT disks found (plug in a USB stick formatted as FAT32)");
+                    let _ = writeln!(self, "no FAT disks found (plug in a USB stick formatted as FAT32 or exFAT)");
                 }
                 for line in lines {
                     let _ = writeln!(self, "{}", line);

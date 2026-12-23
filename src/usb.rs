@@ -167,7 +167,19 @@ enum Kind {
     Mouse { dci: u8, ring: Ring, buffer: Box<Small> },
     Storage { in_dci: u8, in_ring: Ring, out_dci: u8, out_ring: Ring, buffer: Box<Big>, tag: u32, sectors: u32 },
     Bluetooth { events: Listener, acl: Listener, out_dci: u8, out_ring: Ring },
+    Hub { usb3: bool, ports: Vec<Port> },
     Other,
+}
+
+// อุปกรณ์อยู่ตรงไหน: รูที่ตัวเครื่อง และถ้าต่อผ่าน hub ก็ต้องบอกทางเดินทีละชั้น (route: ชั้นละ 4 บิต ชั้นใกล้เครื่องอยู่บิตล่าง)
+#[derive(Clone, Copy, Default)]
+struct Place {
+    root: u8,
+    route: u32,
+    depth: u8,       // ผ่าน hub มากี่ตัว
+    hub: u8,         // ช่องอุปกรณ์ของ hub ที่ต่ออยู่ (0 = เสียบที่ตัวเครื่อง)
+    hub_port: u8,
+    translator: (u8, u8), // อุปกรณ์ช้าหลัง hub เร็ว: hub ตัวไหน รูไหน เป็นคนแปลงความเร็วให้ (Transaction Translator)
 }
 
 // ท่อขาเข้าที่เตรียม buffer ไว้หลายใบ (อะแดปเตอร์ Bluetooth ส่งมาเมื่อไรก็ได้ ต้องมีที่รับตลอด)
@@ -193,9 +205,18 @@ impl Listener {
     }
 }
 
+// ในข้อความ: "2" = รู 2 ของเครื่อง, "2.3" = รู 3 ของ hub ที่เสียบรู 2
+impl core::fmt::Display for Place {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "{}", self.root)?;
+        (0..self.depth).try_for_each(|i| write!(f, ".{}", self.route >> (4 * i) & 0xF))
+    }
+}
+
 struct Device {
     slot: u8,
-    port: u8,
+    place: Place,
+    speed: u8,
     broken: bool, // ท่อเสีย (สายหลวม สัญญาณรบกวน): ต้องเริ่มคุยใหม่ทั้งตัว
     drive: u32,   // แฟลชไดรฟ์: เลขประจำตัวที่ disk.rs ใช้ (0 = ไม่ใช่)
     identity: Vec<u8>, // แฟลชไดรฟ์: ยี่ห้อ รุ่น หมายเลขเครื่อง (ใช้รู้ว่าเป็นอันเดิม)
@@ -304,6 +325,10 @@ pub fn init() {
         match Xhci::start(base as usize) {
             Some(mut c) => {
                 c.scan_ports();
+                // ของที่ต่อผ่าน hub (hub ซ้อน hub ได้ 5 ชั้น) ต้องพร้อมก่อนเปิดดิสก์ด้วย
+                for _ in 0..5 {
+                    c.check_hubs(&mut Vec::new());
+                }
                 serial_println!("usb: xHCI ready, {} device(s)", c.devices.len());
                 CONTROLLERS.lock().push(c);
             }
@@ -493,7 +518,12 @@ impl Xhci {
         }
         let speed = ((status >> 10) & 0xF) as u8;
         self.opening = 0;
-        match self.attach(port as u8, speed) {
+        self.add(Place { root: port as u8, ..Place::default() }, speed)
+    }
+
+    fn add(&mut self, place: Place, speed: u8) -> bool {
+        self.opening = 0;
+        match self.attach(place, speed) {
             Some(device) => {
                 self.devices.push(device);
                 true
@@ -502,6 +532,117 @@ impl Xhci {
                 self.release_slot(self.opening);
                 false
             }
+        }
+    }
+
+    // ---------- hub ----------
+
+    // คำสั่งถึงรูหนึ่งของ hub: 3 = ตั้ง, 1 = ล้าง  feature: 4 รีเซ็ต, 8 จ่ายไฟ, 16+ ธง "มีการเปลี่ยน"
+    fn hub_feature(&mut self, hub: &mut Device, request: u8, feature: u16, port: usize) -> Option<()> {
+        self.control(hub, 0x23, request, feature, port as u16, None)
+    }
+
+    // สถานะของรู: บิต 0 มีของเสียบ, 1 ใช้ได้แล้ว, 4 กำลังรีเซ็ต, 9 ช้า, 10 เร็ว, 16+ = อะไรเปลี่ยนไปบ้าง
+    fn hub_status(&mut self, hub: &mut Device, port: usize) -> Option<u32> {
+        let mut buffer: Box<Small> = zeroed_box();
+        self.control(hub, 0xA3, 0, 0, port as u16, Some((&mut buffer.0[..4], true)))?;
+        Some(u32::from_le_bytes([buffer.0[0], buffer.0[1], buffer.0[2], buffer.0[3]]))
+    }
+
+    fn check_hubs(&mut self, news: &mut Vec<News>) {
+        let slots: Vec<u8> = self.devices.iter().filter(|d| matches!(d.kind, Kind::Hub { .. })).map(|d| d.slot).collect();
+        for slot in slots {
+            let Some(index) = self.devices.iter().position(|d| d.slot == slot) else { continue }; // หายไปพร้อม hub ตัวแม่แล้ว
+            let mut hub = self.devices.swap_remove(index);
+            let count = if let Kind::Hub { ports, .. } = &hub.kind { ports.len() } else { 0 };
+            for port in 1..=count {
+                if self.check_hub_port(&mut hub, port, news).is_none() {
+                    break; // hub ไม่ตอบ: เดี๋ยวรูที่ตัวเครื่องจะบอกเองว่ามันถูกถอด
+                }
+            }
+            self.devices.push(hub);
+        }
+    }
+
+    fn check_hub_port(&mut self, hub: &mut Device, port: usize, news: &mut Vec<News>) -> Option<()> {
+        let now = crate::pic::ticks();
+        let status = self.hub_status(hub, port)?;
+        let (connected, changed) = (status & 1 != 0, status & 1 << 16 != 0);
+        if changed {
+            self.hub_feature(hub, 1, 16, port)?;
+        }
+        let known = self.devices.iter().find(|d| d.place.hub == hub.slot && d.place.hub_port as usize == port).map(|d| (d.slot, d.broken));
+        if let Some((slot, broken)) = known {
+            if connected && !changed && !broken {
+                return Some(());
+            }
+            self.detach_tree(slot, news);
+        }
+        let Kind::Hub { usb3, ports } = &mut hub.kind else { return None };
+        let usb3 = *usb3;
+        let p = &mut ports[port - 1];
+        if changed && now > 0 {
+            *p = Port { since: now + 15, tries: 0 }; // ตอนบูตนาฬิกายังไม่เดิน และเสียบไว้นานแล้ว ไม่ต้องรอ
+        }
+        if !connected || now < p.since || p.tries >= 3 {
+            return Some(());
+        }
+        *p = Port { since: now + 50, tries: p.tries + 1 };
+        if status & 2 == 0 || p.tries > 1 || known.is_some() {
+            self.hub_feature(hub, 3, 4, port)?;
+            for _ in 0..40 {
+                delay_ms(5);
+                if self.hub_status(hub, port)? & 1 << 4 == 0 {
+                    break;
+                }
+            }
+            self.hub_feature(hub, 1, 20, port)?;
+            delay_ms(20);
+        }
+        let status = self.hub_status(hub, port)?;
+        if status & 2 == 0 {
+            return Some(());
+        }
+        let speed = match status {
+            _ if usb3 => 4,
+            s if s & 1 << 9 != 0 => 2,
+            s if s & 1 << 10 != 0 => 3,
+            _ => 1,
+        };
+        let from = hub.place;
+        let place = Place {
+            root: from.root,
+            route: from.route | (port.min(15) as u32) << (4 * from.depth),
+            depth: from.depth + 1,
+            hub: hub.slot,
+            hub_port: port as u8,
+            translator: if speed >= 3 { (0, 0) } else if hub.speed == 3 { (hub.slot, port as u8) } else { from.translator },
+        };
+        if place.depth <= 5 && self.add(place, speed) {
+            if let Kind::Hub { ports, .. } = &mut hub.kind {
+                ports[port - 1].tries = 0;
+            }
+            self.tell(news);
+        }
+        Some(())
+    }
+
+    // ข่าวของอุปกรณ์ที่เพิ่งเพิ่ม
+    fn tell(&self, news: &mut Vec<News>) {
+        match self.devices.last() {
+            Some(Device { kind: Kind::Storage { sectors, .. }, drive, .. }) if *sectors > 0 => news.push(News::Drive(*drive)),
+            Some(Device { kind: Kind::Bluetooth { .. }, .. }) => news.push(News::Bluetooth),
+            _ => {}
+        }
+    }
+
+    // ถอดอุปกรณ์นี้ และถ้าเป็น hub ก็ทุกอย่างที่ต่ออยู่กับมัน (ลูกก่อนแม่)
+    fn detach_tree(&mut self, slot: u8, news: &mut Vec<News>) {
+        while let Some(child) = self.devices.iter().find(|d| d.place.hub == slot).map(|d| d.slot) {
+            self.detach_tree(child, news);
+        }
+        if let Some(index) = self.devices.iter().position(|d| d.slot == slot) {
+            self.detach(index, news);
         }
     }
 
@@ -531,7 +672,7 @@ impl Xhci {
             }
             _ => {}
         }
-        serial_println!("usb: port {} is empty now", device.port);
+        serial_println!("usb: port {} is empty now", device.place);
         if !self.release_slot(device.slot) {
             core::mem::forget(device); // ตัวควบคุมไม่ตอบ: อาจยังเขียนหน่วยความจำก้อนนี้อยู่ ยอมเสียไปดีกว่าให้คนอื่นใช้
         }
@@ -553,14 +694,14 @@ impl Xhci {
                 set_reg(address, (status & PORT_WRITE_MASK) | PORT_CONNECT_CHANGE);
                 self.ports[port] = Port { since: now + 15, tries: 0 };
             }
-            let known = self.devices.iter().position(|d| d.port as usize == port);
+            let known = self.devices.iter().find(|d| d.place.root as usize == port && d.place.hub == 0).map(|d| (d.slot, d.broken));
             let mut reset = false;
-            if let Some(i) = known {
-                reset = self.devices[i].broken;
+            if let Some((slot, broken)) = known {
+                reset = broken;
                 if connected && !changed && !reset {
                     continue;
                 }
-                self.detach(i, news);
+                self.detach_tree(slot, news);
             }
             let p = self.ports[port];
             if !connected || now < p.since || p.tries >= 3 {
@@ -569,25 +710,23 @@ impl Xhci {
             self.ports[port] = Port { since: now + 50, tries: p.tries + 1 };
             if self.open_port(port, reset || p.tries > 0) {
                 self.ports[port].tries = 0;
-                match self.devices.last() {
-                    Some(Device { kind: Kind::Storage { sectors, .. }, drive, .. }) if *sectors > 0 => news.push(News::Drive(*drive)),
-                    Some(Device { kind: Kind::Bluetooth { .. }, .. }) => news.push(News::Bluetooth),
-                    _ => {}
-                }
+                self.tell(news);
             }
         }
+        self.check_hubs(news);
     }
 
     fn input_ctx(&self, device: &Device, index: usize) -> *mut u32 {
         unsafe { device.input.0.as_ptr().add(index * self.ctx_size) as *mut u32 }
     }
 
-    fn attach(&mut self, port: u8, speed: u8) -> Option<Device> {
+    fn attach(&mut self, place: Place, speed: u8) -> Option<Device> {
+        let port = place; // สำหรับข้อความ
         let event = self.command([0, 0, 0, 9 << 10])?; // Enable Slot
         let slot = (event[3] >> 24) as u8;
         self.opening = slot;
-        self.slot_ports[slot as usize] = port;
-        let mut device = Device { slot, port, broken: false, drive: 0, identity: Vec::new(), ep0: Ring::new(), input: zeroed_box(), output: zeroed_box(), kind: Kind::Other };
+        self.slot_ports[slot as usize] = place.root;
+        let mut device = Device { slot, place, speed, broken: false, drive: 0, identity: Vec::new(), ep0: Ring::new(), input: zeroed_box(), output: zeroed_box(), kind: Kind::Other };
         self.dcbaa.0[slot as usize] = device.output.0.as_ptr() as u64;
         // ขนาด packet แรกของ endpoint 0 ตามความเร็ว (ความเร็ว 1 = Full, 2 = Low, 3 = High, 4+ = Super)
         let mut max_packet = match speed {
@@ -600,8 +739,9 @@ impl Xhci {
             let control = self.input_ctx(&device, 0);
             *control.add(1) = 0b11; // เพิ่ม slot context (A0) + endpoint 0 (A1)
             let slot_ctx = self.input_ctx(&device, 1);
-            *slot_ctx = (1 << 27) | ((speed as u32) << 20);
-            *slot_ctx.add(1) = (port as u32) << 16;
+            *slot_ctx = (1 << 27) | ((speed as u32) << 20) | place.route;
+            *slot_ctx.add(1) = (place.root as u32) << 16;
+            *slot_ctx.add(2) = place.translator.0 as u32 | (place.translator.1 as u32) << 8;
             let ep0 = self.input_ctx(&device, 2);
             *ep0.add(1) = (3 << 1) | (4 << 3) | (max_packet << 16); // ลองผิดได้ 3 ครั้ง, ชนิด control
             let ring = device.ep0.address() | 1;
@@ -650,7 +790,7 @@ impl Xhci {
                 4 if found.is_some() && !endpoints.is_empty() => break, // endpoint ถัดไปเป็นของ interface อื่น
                 4 => {
                     let (class, sub, protocol) = (config[at + 5], config[at + 6], config[at + 7]);
-                    let known = (class == 3 && sub == 1 && (protocol == 1 || protocol == 2)) || (class == 8 && sub == 6 && protocol == 0x50) || (class == 0xE0 && sub == 1 && protocol == 1);
+                    let known = (class == 3 && sub == 1 && (protocol == 1 || protocol == 2)) || (class == 8 && sub == 6 && protocol == 0x50) || (class == 0xE0 && sub == 1 && protocol == 1) || class == 9;
                     if known && found.is_none() {
                         found = Some((class, protocol, config[at + 2]));
                         endpoints.clear();
@@ -665,7 +805,7 @@ impl Xhci {
             at += length;
         }
         let Some((class, protocol, interface)) = found else {
-            serial_println!("usb: port {} device not supported (keyboard, mouse, USB drives and Bluetooth only)", port);
+            serial_println!("usb: port {} device not supported (keyboard, mouse, USB drives, hubs and Bluetooth only)", port);
             return Some(device);
         };
         // Set Configuration
@@ -688,6 +828,33 @@ impl Xhci {
                 Kind::Mouse { dci, ring, buffer }
             };
             self.queue_report(&mut device);
+        } else if class == 9 {
+            // ถามจำนวนรู แล้วบอกตัวควบคุมว่านี่คือ hub (มันต้องรู้เพื่อส่งข้อมูลผ่าน)
+            let usb3 = speed >= 4;
+            if usb3 {
+                self.control(&mut device, 0x20, 0x0C, place.depth as u16, 0, None)?; // อยู่ชั้นที่เท่าไร
+            }
+            self.control(&mut device, 0xA0, 6, if usb3 { 0x2A00 } else { 0x2900 }, 0, Some((&mut buffer.0[..8], true)))?;
+            let (count, wait) = (buffer.0[2].min(15) as usize, buffer.0[5] as u32 * 2);
+            let think = (buffer.0[3] >> 5 & 3) as u32;
+            unsafe {
+                core::ptr::write_bytes(device.input.0.as_ptr() as *mut u8, 0, 4096);
+                *self.input_ctx(&device, 0).add(1) = 1;
+                let slot_ctx = self.input_ctx(&device, 1);
+                core::ptr::copy_nonoverlapping(device.output.0.as_ptr() as *const u32, slot_ctx, 3);
+                *slot_ctx |= 1 << 26;
+                *slot_ctx.add(1) = *slot_ctx.add(1) & 0x00FF_FFFF | (count as u32) << 24;
+                if speed == 3 {
+                    *slot_ctx.add(2) |= think << 16;
+                }
+            }
+            self.command([input as u32, (input >> 32) as u32, 0, (12 << 10) | ((slot as u32) << 24)])?;
+            for p in 1..=count {
+                self.hub_feature(&mut device, 3, 8, p)?; // จ่ายไฟ
+            }
+            delay_ms(wait.max(100));
+            serial_println!("usb: port {} hub with {} ports", port, count);
+            device.kind = Kind::Hub { usb3, ports: alloc::vec![Port::default(); count] };
         } else if class == 0xE0 {
             let &(event_ep, _, event_size, interval) = endpoints.iter().find(|e| e.0 & 0x80 != 0 && e.1 == 3)?;
             let &(in_ep, _, in_size, _) = endpoints.iter().find(|e| e.0 & 0x80 != 0 && e.1 == 2)?;
@@ -736,10 +903,10 @@ impl Xhci {
 
     // ยี่ห้อ + รุ่น + หมายเลขเครื่อง ไม่มีหมายเลข (ของถูกบางอัน) = ใช้รูเสียบแทน ต้องกลับรูเดิมถึงนับว่าอันเดิม
     fn identity(&mut self, device: &mut Device) -> Vec<u8> {
-        let port = device.port;
+        let place = [&[device.place.root][..], &device.place.route.to_le_bytes()].concat();
         let mut buffer: Box<Small> = zeroed_box();
         if self.control(device, 0x80, 6, 0x0100, 0, Some((&mut buffer.0[..18], true))).is_none() {
-            return alloc::vec![port];
+            return place;
         }
         let mut out = buffer.0[8..14].to_vec();
         let serial = buffer.0[16];
@@ -749,7 +916,7 @@ impl Xhci {
         if found && length > 2 {
             out.extend_from_slice(&buffer.0[2..length]);
         } else {
-            out.push(port);
+            out.extend(place);
         }
         out
     }

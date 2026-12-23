@@ -28,6 +28,7 @@ pub enum Kind {
     Fat12,
     Fat16,
     Fat32,
+    ExFat, // ส่วนที่ต่างอยู่ใน exfat.rs
 }
 
 impl Kind {
@@ -36,6 +37,7 @@ impl Kind {
             Kind::Fat12 => "FAT12",
             Kind::Fat16 => "FAT16",
             Kind::Fat32 => "FAT32",
+            Kind::ExFat => "exFAT",
         }
     }
 }
@@ -47,6 +49,9 @@ const ATTR_LABEL: u8 = 0x08;
 const ATTR_DIR: u8 = 0x10;
 const ATTR_ARCHIVE: u8 = 0x20;
 const ATTR_LONG: u8 = 0x0F; // read-only + hidden + system + label พร้อมกัน = รายการชื่อยาว
+
+#[path = "exfat.rs"]
+mod exfat;
 
 pub struct Volume {
     pub name: String,  // ชื่อใต้ /mnt
@@ -70,6 +75,7 @@ pub struct Volume {
     fsinfo: u32, // FAT32: sector ของ FSInfo (0 = ไม่มี)
     fsinfo_cleared: bool,
     next_free: u32, // เริ่มหา cluster ว่างจากตรงนี้ (ไม่ต้องไล่จากต้นทุกครั้ง)
+    ex: Option<exfat::ExFat>, // เฉพาะ exFAT
     cache: Option<(u32, Vec<u8>)>, // ตาราง FAT 2 sector ล่าสุดที่อ่าน (sector แรก, ข้อมูล)
 }
 
@@ -215,8 +221,11 @@ impl Volume {
     fn open(disk: Arc<Disk>, start: u32, sectors: u32, place: String, no_write: Option<&'static str>) -> Option<Volume> {
         let mut b = [0u8; SECTOR_SIZE];
         disk.read_sectors(start, &mut b).ok()?;
-        if b[510] != 0x55 || b[511] != 0xAA || &b[3..11] == b"NTFS    " || &b[3..11] == b"EXFAT   " {
+        if b[510] != 0x55 || b[511] != 0xAA || &b[3..11] == b"NTFS    " {
             return None;
+        }
+        if &b[3..11] == b"EXFAT   " {
+            return exfat::open(disk, start, sectors, place, no_write, &b);
         }
         let bytes_per_sector = u16_at(&b, 11);
         let cluster_sectors = b[13] as u32;
@@ -247,7 +256,7 @@ impl Volume {
         let need = match kind {
             Kind::Fat12 => (clusters + 2) * 3 / 2,
             Kind::Fat16 => (clusters + 2) * 2,
-            Kind::Fat32 => (clusters + 2) * 4,
+            Kind::Fat32 | Kind::ExFat => (clusters + 2) * 4,
         };
         if fat_sectors * 512 < need {
             return None;
@@ -280,6 +289,7 @@ impl Volume {
             fsinfo_cleared: false,
             next_free: 2,
             cache: None,
+            ex: None,
         };
         if kind == Kind::Fat32 && (root_cluster < 2 || root_cluster >= clusters + 2) {
             return None;
@@ -323,6 +333,7 @@ impl Volume {
             Kind::Fat12 => 0xFFF,
             Kind::Fat16 => 0xFFFF,
             Kind::Fat32 => 0x0FFF_FFFF,
+            Kind::ExFat => u32::MAX,
         }
     }
 
@@ -334,7 +345,7 @@ impl Volume {
         match self.kind {
             Kind::Fat12 => cluster + cluster / 2,
             Kind::Fat16 => cluster * 2,
-            Kind::Fat32 => cluster * 4,
+            Kind::Fat32 | Kind::ExFat => cluster * 4,
         }
     }
 
@@ -361,6 +372,7 @@ impl Volume {
             }
             Kind::Fat16 => u16_at(w, at),
             Kind::Fat32 => u32_at(w, at) & 0x0FFF_FFFF,
+            Kind::ExFat => u32_at(w, at),
         })
     }
 
@@ -378,6 +390,7 @@ impl Volume {
                 put16(w, at, new);
             }
             Kind::Fat16 => put16(w, at, value),
+            Kind::ExFat => put32(w, at, value),
             Kind::Fat32 => {
                 let old = u32_at(w, at);
                 put32(w, at, (old & 0xF000_0000) | (value & 0x0FFF_FFFF)); // 4 บิตบนสงวนไว้ ห้ามแตะ
@@ -410,6 +423,9 @@ impl Volume {
 
     // จอง cluster ว่าง count ก้อนต่อเป็นโซ่ คืนรายการ (ไม่พอ = คืนของที่จองไปแล้วแล้วบอกว่าเต็ม)
     fn allocate(&mut self, count: usize) -> Result<Vec<u32>, FsError> {
+        if self.kind == Kind::ExFat {
+            return self.exfat_allocate(count);
+        }
         let mut got: Vec<u32> = Vec::with_capacity(count);
         let mut c = self.next_free;
         let mut checked = 0;
@@ -440,7 +456,11 @@ impl Volume {
         if first < 2 {
             return Ok(());
         }
-        for c in self.chain(first)? {
+        let chain = self.chain(first)?;
+        if self.kind == Kind::ExFat {
+            return self.exfat_free(&chain);
+        }
+        for c in chain {
             self.fat_set(c, 0)?;
         }
         Ok(())
@@ -466,16 +486,53 @@ impl Volume {
     // ---------- โฟลเดอร์ ----------
 
     fn root(&self) -> Dir {
-        if self.kind == Kind::Fat32 { Dir::Chain(self.root_cluster) } else { Dir::Fixed }
+        if matches!(self.kind, Kind::Fat32 | Kind::ExFat) { Dir::Chain(self.root_cluster) } else { Dir::Fixed }
+    }
+
+    // cluster ทั้งหมดของไฟล์/โฟลเดอร์นี้ (exFAT: ที่ติดกันหมดไม่มีโซ่ใน FAT)
+    fn clusters_of(&mut self, e: &RawEntry) -> Result<Vec<u32>, FsError> {
+        if e.cluster < 2 {
+            return Ok(Vec::new());
+        }
+        if !e.contiguous {
+            return self.chain(e.cluster);
+        }
+        let count = e.size.div_ceil(self.cluster_bytes() as u64);
+        if e.cluster as u64 - 2 + count > self.clusters as u64 {
+            return Err(FsError::Damaged);
+        }
+        Ok((e.cluster..e.cluster + count as u32).collect())
+    }
+
+    fn free_entry(&mut self, e: &RawEntry) -> Result<(), FsError> {
+        if e.contiguous {
+            let list = self.clusters_of(e)?;
+            return self.exfat_free(&list);
+        }
+        self.free_chain(e.cluster)
+    }
+
+    // โฟลเดอร์ที่รายการนี้ชี้ไป
+    fn dir_of(&self, e: &RawEntry) -> Dir {
+        match e.cluster {
+            0 => self.root(), // ".." ของชั้นแรก = 0 = ราก
+            c if e.contiguous => Dir::Run(c, e.size.div_ceil(self.cluster_bytes() as u64).min((self.clusters + 2 - c) as u64) as u32),
+            c => Dir::Chain(c),
+        }
     }
 
     // sector ทั้งหมดของโฟลเดอร์ (ตามลำดับ)
     fn dir_sectors(&mut self, dir: &Dir) -> Result<Vec<u32>, FsError> {
         Ok(match dir {
             Dir::Fixed => (0..self.root_sectors).map(|i| self.root_start + i).collect(),
-            Dir::Chain(first) => {
+            Dir::Chain(_) | Dir::Run(..) => {
+                let clusters = match *dir {
+                    Dir::Run(first, count) => (first..first + count).collect(),
+                    Dir::Chain(first) => self.chain(first)?,
+                    Dir::Fixed => Vec::new(),
+                };
                 let mut out = Vec::new();
-                for c in self.chain(*first)? {
+                for c in clusters {
                     let lba = self.cluster_lba(c);
                     out.extend((0..self.cluster_sectors).map(|i| lba + i));
                 }
@@ -484,18 +541,34 @@ impl Volume {
         })
     }
 
+    // sector ที่ติดกันรวมเป็นก้อน (≤ 32 KB) อ่านทีเดียว: USB ใช้เวลาต่อคำสั่งพอ ๆ กันไม่ว่าอ่าน 1 หรือ 64 sector
+    fn runs(sectors: &[u32]) -> Vec<(u32, usize)> {
+        let mut out: Vec<(u32, usize)> = Vec::new();
+        for &lba in sectors {
+            match out.last_mut() {
+                Some((first, n)) if *first + *n as u32 == lba && *n < 64 => *n += 1,
+                _ => out.push((lba, 1)),
+            }
+        }
+        out
+    }
+
     // อ่านทุกรายการในโฟลเดอร์ รวมรายการชื่อยาวเข้ากับรายการจริง
     fn read_dir_raw(&mut self, dir: &Dir) -> Result<Vec<RawEntry>, FsError> {
+        if self.kind == Kind::ExFat {
+            return self.exfat_read_dir(dir);
+        }
         let sectors = self.dir_sectors(dir)?;
         let mut out = Vec::new();
         let mut long: Vec<u16> = Vec::new();
         let mut long_sum: Option<u8> = None;
         let mut slots: Vec<(u32, usize)> = Vec::new();
-        let mut buffer = [0u8; SECTOR_SIZE];
-        'outer: for &lba in &sectors {
-            self.read(lba, &mut buffer)?;
-            for i in 0..SECTOR_SIZE / 32 {
-                let e = &buffer[i * 32..i * 32 + 32];
+        let mut buffer = vec![0u8; 64 * SECTOR_SIZE];
+        'outer: for (first, count) in Self::runs(&sectors) {
+            self.read(first, &mut buffer[..count * SECTOR_SIZE])?;
+            for n in 0..count * SECTOR_SIZE / 32 {
+                let (lba, i) = (first + (n / 16) as u32, n % 16);
+                let e = &buffer[n * 32..n * 32 + 32];
                 if e[0] == 0 {
                     break 'outer; // 0 = ไม่มีรายการหลังจากนี้แล้ว
                 }
@@ -530,7 +603,7 @@ impl Volume {
                     short_to_name(&short, e[12])
                 };
                 let cluster = (u16_at(e, 20) << 16) | u16_at(e, 26);
-                out.push(RawEntry { name, short, attr: e[11], cluster, size: u32_at(e, 28), slots: core::mem::take(&mut slots) });
+                out.push(RawEntry { name, short, attr: e[11], cluster, size: u32_at(e, 28) as u64, valid: u32_at(e, 28) as u64, contiguous: false, slots: core::mem::take(&mut slots), set: Vec::new() });
                 long.clear();
             }
         }
@@ -555,11 +628,11 @@ impl Volume {
                     // ชื่อไฟล์ระบบที่ list() เติมจุดนำหน้าไว้ (ซ่อน) ก็ต้องหาเจอ
                     let hidden_match = e.attr & (ATTR_HIDDEN | ATTR_SYSTEM) != 0 && part.strip_prefix('.').map_or(false, |p| e.name.eq_ignore_ascii_case(p));
                     e.attr & ATTR_LABEL == 0
-                        && (e.name.eq_ignore_ascii_case(part) || short_to_name(&e.short, 0).eq_ignore_ascii_case(part) || hidden_match)
+                        && (e.name.eq_ignore_ascii_case(part) || self.kind != Kind::ExFat && short_to_name(&e.short, 0).eq_ignore_ascii_case(part) || hidden_match)
                 })
                 .ok_or(FsError::NotFound)?;
             parent = dir;
-            dir = if e.cluster == 0 { self.root() } else { Dir::Chain(e.cluster) }; // ".." ของชั้นแรก = 0 = ราก
+            dir = self.dir_of(&e);
             entry = Some(e);
         }
         Ok(Found { entry, dir, parent })
@@ -592,19 +665,19 @@ impl Volume {
         }
     }
 
-    // เตรียมอ่านไฟล์: คืน (ขนาด, รายการ cluster) ตัวข้อมูลอ่านทีละช่วงด้วย read_clusters
-    fn open_file(&mut self, path: &str) -> Result<(usize, Vec<u32>), FsError> {
+    // เตรียมอ่านไฟล์: คืน (ขนาด, ที่เขียนแล้วจริงถึงไหน, รายการ cluster) ตัวข้อมูลอ่านทีละช่วงด้วย read_clusters
+    fn open_file(&mut self, path: &str) -> Result<(usize, usize, Vec<u32>), FsError> {
         let found = self.lookup(path)?;
         let e = found.entry.ok_or(FsError::IsFolder)?;
         if e.attr & ATTR_DIR != 0 {
             return Err(FsError::IsFolder);
         }
         let size = e.size as usize;
-        let chain = self.chain(e.cluster)?;
+        let chain = self.clusters_of(&e)?;
         if chain.len() * self.cluster_bytes() < size {
             return Err(FsError::Damaged);
         }
-        Ok((size, chain))
+        Ok((size, e.valid as usize, chain))
     }
 
     // อ่าน cluster ที่ติดกันบนดิสก์ทีเดียว (เร็วกว่าทีละก้อนมาก)
@@ -661,6 +734,9 @@ impl Volume {
 
     // เขียนรายการในโฟลเดอร์ (ชื่อยาว + รายการจริง) ลงช่องว่างที่ติดกันพอ ไม่พอก็ต่อ cluster ให้โฟลเดอร์
     fn add_entry(&mut self, dir: &Dir, name: &str, attr: u8, cluster: u32, size: u32) -> Result<(), FsError> {
+        if self.kind == Kind::ExFat {
+            return self.exfat_add(dir, name, attr, cluster, size as u64, None);
+        }
         let existing = self.read_dir_raw(dir)?;
         let short = make_short_name(name, &existing);
         let need_long = short_to_name(&short, 0) != name;
@@ -672,10 +748,12 @@ impl Volume {
         let mut sectors = self.dir_sectors(dir)?;
         let mut run: Vec<(u32, usize)> = Vec::new();
         let mut buffer = [0u8; SECTOR_SIZE];
-        'search: for &lba in &sectors {
-            self.read(lba, &mut buffer)?;
-            for i in 0..SECTOR_SIZE / 32 {
-                let first = buffer[i * 32];
+        let mut big = vec![0u8; 64 * SECTOR_SIZE];
+        'search: for (start, count) in Self::runs(&sectors) {
+            self.read(start, &mut big[..count * SECTOR_SIZE])?;
+            for n in 0..count * SECTOR_SIZE / 32 {
+                let (lba, i) = (start + (n / 16) as u32, n % 16);
+                let first = big[n * 32];
                 if first == 0 || first == 0xE5 {
                     run.push((lba, i * 32));
                     if run.len() == total {
@@ -761,7 +839,8 @@ impl Volume {
             let lba = entry.slots[i].0;
             self.read(lba, &mut buffer)?;
             while i < entry.slots.len() && entry.slots[i].0 == lba {
-                buffer[entry.slots[i].1] = 0xE5;
+                let at = entry.slots[i].1;
+                buffer[at] = if self.kind == Kind::ExFat { buffer[at] & 0x7F } else { 0xE5 };
                 i += 1;
             }
             self.write(lba, &buffer)?;
@@ -776,6 +855,12 @@ impl Volume {
             return Err(FsError::Exists);
         }
         let cluster = self.allocate(1)?[0];
+        if self.kind == Kind::ExFat {
+            // โฟลเดอร์ว่างจริง ๆ ไม่มี "." กับ ".."
+            self.zero_cluster(cluster)?;
+            let size = self.cluster_bytes() as u64;
+            return self.exfat_add(&dir, name, ATTR_DIR, cluster, size, None);
+        }
         // โฟลเดอร์ใหม่มีสองรายการ: "." (ตัวเอง) และ ".." (แม่ ราก = 0)
         let mut data = vec![0u8; self.cluster_bytes()];
         let parent_cluster = match dir {
@@ -812,8 +897,13 @@ impl Volume {
         if entries.iter().any(|e| e.name.eq_ignore_ascii_case(name) && e.slots != entry.slots) {
             return Err(FsError::Exists);
         }
+        if self.kind == Kind::ExFat {
+            // ใส่ชื่อใหม่ก่อนลบชื่อเดิม: ไฟดับตรงกลางได้ไฟล์สองชื่อ ดีกว่าไม่เหลือสักชื่อ
+            self.exfat_add(&dir, name, entry.attr, entry.cluster, entry.size, Some(&entry.set))?;
+            return self.remove_entry(&entry);
+        }
         self.remove_entry(&entry)?;
-        self.add_entry(&dir, name, entry.attr, entry.cluster, entry.size)?;
+        self.add_entry(&dir, name, entry.attr, entry.cluster, entry.size as u32)?;
         // ย้ายโฟลเดอร์ไปที่แม่ใหม่: แก้รายการ ".." ข้างในให้ชี้แม่ใหม่
         if entry.attr & ATTR_DIR != 0 && entry.cluster >= 2 {
             let parent_cluster = match dir {
@@ -846,13 +936,14 @@ impl Volume {
             return Err(FsError::ReadOnly);
         }
         self.remove_entry(&entry)?;
-        self.free_chain(entry.cluster)
+        self.free_entry(&entry)
     }
 }
 
 enum Dir {
     Fixed,       // โฟลเดอร์รากของ FAT12/16
     Chain(u32), // cluster แรกของโฟลเดอร์
+    Run(u32, u32), // exFAT: cluster ติดกัน (แรก, จำนวน) ไม่มีโซ่ใน FAT
 }
 
 struct RawEntry {
@@ -860,7 +951,10 @@ struct RawEntry {
     short: [u8; 11],
     attr: u8,
     cluster: u32,
-    size: u32,
+    size: u64,
+    valid: u64,       // exFAT: เนื้อที่เขียนแล้วจริงถึงไหน หลังจากนั้นอ่านได้ศูนย์
+    contiguous: bool, // exFAT: ไม่มีโซ่ใน FAT
+    set: Vec<u8>,     // exFAT: ช่องทั้งชุดตามที่อยู่บนดิสก์
     slots: Vec<(u32, usize)>, // ตำแหน่งบนดิสก์ของทุกช่อง (ชื่อยาว + รายการจริง) ไว้ลบ
 }
 
@@ -953,11 +1047,11 @@ pub fn index_of(name: &str) -> Option<usize> {
 }
 
 pub fn read_file(volume: usize, path: &str) -> Result<Vec<u8>, FsError> {
-    let (size, chain, per) = {
+    let (size, valid, chain, per) = {
         let mut volumes = VOLUMES.lock();
         let v = volumes.get_mut(volume).ok_or(FsError::NotFound)?;
-        let (size, chain) = v.open_file(path)?;
-        (size, chain, v.cluster_bytes())
+        let (size, valid, chain) = v.open_file(path)?;
+        (size, valid, chain, v.cluster_bytes())
     };
     if size > crate::fs::MAX_WHOLE {
         return Err(FsError::TooBig);
@@ -974,6 +1068,7 @@ pub fn read_file(volume: usize, path: &str) -> Result<Vec<u8>, FsError> {
         v.read_clusters(part, &mut data[k * step * per..(k * step + part.len()) * per])?;
     }
     data.truncate(size);
+    data[valid.min(size)..].fill(0);
     Ok(data)
 }
 
@@ -1026,7 +1121,7 @@ pub fn write_file(volume: usize, path: &str, data: &[u8]) -> Result<(), FsError>
     let (dir, name) = v.parent_dir(path)?;
     if let Some(old) = v.read_dir_raw(&dir)?.into_iter().find(|e| e.name.eq_ignore_ascii_case(name)) {
         v.remove_entry(&old)?;
-        v.free_chain(old.cluster)?;
+        v.free_entry(&old)?;
     }
     let first = clusters.first().copied().unwrap_or(0);
     v.add_entry(&dir, name, ATTR_ARCHIVE, first, data.len() as u32)?;
@@ -1097,7 +1192,7 @@ pub fn plugged(disk: Arc<Disk>) -> String {
     crate::fs::FS.lock().touch(); // หน้าต่าง Files ที่เปิดอยู่จะเห็นเอง
     match names.first() {
         Some(name) => alloc::format!("USB drive {} is ready, open it in Files", name),
-        None => String::from("USB drive found, but there is nothing on it My Rust OS can open (it needs FAT32)"),
+        None => String::from("USB drive found, but there is nothing on it My Rust OS can open (it needs FAT32 or exFAT)"),
     }
 }
 
