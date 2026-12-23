@@ -725,6 +725,7 @@ fn fork(context: &Context, stack: u64, tls: Option<u64>) -> i64 {
     let Some(space) = tasks::current_space() else { return -ENOMEM };
     // ลูกใช้หน้า RAM เดียวกับเราทั้งหมดไปก่อน ใครเขียนหน้าไหนค่อยได้สำเนาของหน้านั้น (copy-on-write)
     let copy = Space::new(space.with(|m| m.duplicate()), true);
+    vm::room_for_task(tasks::STACK_SIZE);
     let mut child = *context;
     child.frame.rax = 0; // ลูกได้ 0 แม่ได้ pid ของลูก: วิธีที่โค้ดเดียวกันรู้ว่าตัวเองเป็นใคร
     if stack != 0 {
@@ -759,6 +760,7 @@ fn new_thread(context: &Context, flags: u64, stack: u64, parent_id: u64, child_i
     if stack == 0 || ids.into_iter().chain([clear]).any(|a| a != 0 && (a % 4 != 0 || user_room(a, 4).is_none())) {
         return -EINVAL;
     }
+    vm::room_for_task(tasks::STACK_SIZE);
     let mut child = *context;
     child.frame.rax = 0;
     child.frame.rsp = stack;
@@ -1995,7 +1997,7 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
     let length = page_up(length);
     let (fixed, anonymous, shared) = (flags & 0x10_0010 != 0, flags & 0x20 != 0, matches!(flags & 0x0F, 1 | 3));
     let allowed = rights(protection);
-    let empty = || if shared { Kind::Shared { object: Arc::new(SharedMemory::default()), offset: 0 } } else { Kind::Memory };
+    let empty = || if shared { Kind::Shared { object: SharedMemory::new(), offset: 0 } } else { Kind::Memory };
     let kind = if anonymous {
         // ให้ RAM ตอนแตะ จึงจองเกินที่มีได้ (โปรแกรมส่วนใหญ่จองเผื่อ) แต่ก้อนเดียวใหญ่กว่า RAM + swap คือใช้จริงไม่ได้แน่
         if allowed & WRITE != 0 && flags & 0x4000 == 0 && length > (crate::heap::size() + crate::swap::usage().1 * 4096) as u64 {

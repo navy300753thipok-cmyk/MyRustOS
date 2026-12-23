@@ -116,6 +116,11 @@ pub fn share(slot: u64) {
     }
 }
 
+// ช่องนี้มีเจ้าของคนเดียวไหม
+pub fn is_ours(slot: u64) -> bool {
+    SWAP.lock().as_ref().and_then(|s| s.users.get(slot as usize)) == Some(&1)
+}
+
 pub fn release(slot: u64) {
     if let Some(s) = SWAP.lock().as_mut() {
         if let Some(users) = s.users.get_mut(slot as usize).filter(|u| **u > 0) {
@@ -147,8 +152,18 @@ pub fn write(pages: &[(u64, u64)]) -> bool {
     true
 }
 
-pub fn read(slot: u64, frame: u64) -> bool {
-    let Some((block, _)) = SWAP.lock().as_ref().and_then(|s| s.place(slot)) else { return false };
-    // SAFETY: หน้าที่เพิ่งขอมา ยังไม่มีใครเห็น
-    crate::storage::raw_blocks(block, unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, 4096) }, false)
+// อ่านช่องที่ติดกันตั้งแต่ slot ลงหน้าเหล่านี้ คืนจำนวนที่อ่านได้จริง (0 = ดิสก์มีปัญหา)
+// ดิสก์ใช้เวลากับ "หนึ่งคำสั่ง" มากกว่ากับจำนวนไบต์ อ่าน 32 หน้าในคำสั่งเดียวจึงแทบเท่ากับอ่านหน้าเดียว
+pub fn read(slot: u64, frames: &[u64]) -> usize {
+    let Some((block, room)) = SWAP.lock().as_ref().and_then(|s| s.place(slot)) else { return 0 };
+    let n = frames.len().min(room as usize);
+    let mut data = vec![0u8; n * 4096];
+    if !crate::storage::raw_blocks(block, &mut data, false) {
+        return 0;
+    }
+    for (page, frame) in data.chunks_exact(4096).zip(frames) {
+        // SAFETY: หน้าที่เพิ่งขอมา ยังไม่มีใครเห็น
+        unsafe { core::ptr::copy_nonoverlapping(page.as_ptr(), *frame as *mut u8, 4096) };
+    }
+    n
 }

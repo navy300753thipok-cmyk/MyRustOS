@@ -330,6 +330,10 @@ impl Heap {
         if page.wrapping_sub(z.first) >= z.pages {
             return None;
         }
+        // ก้อนว่าง: ช่องนี้เป็นของรายการ ห้ามแตะ (มีคนใช้หน้าที่คืนไปแล้ว = บั๊ก แต่อย่าให้ลามถึงรายการ)
+        if unsafe { (*z.tags.add(page - z.first)).order } != USED {
+            return None;
+        }
         // SAFETY: ตารางป้ายอยู่ตลอดไป และหน้าที่มีคนใช้ไม่มีใครแตะช่องนี้นอกจากผ่านตัวนับนี้
         Some(unsafe { core::sync::atomic::AtomicU32::from_ptr(&raw mut (*z.tags.add(page - z.first)).prev) })
     }

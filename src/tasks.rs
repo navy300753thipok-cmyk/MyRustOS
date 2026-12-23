@@ -44,7 +44,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 pub const MAX_TASKS: usize = 128;
 pub const MAX_THREADS: usize = 64; // thread ต่อโปรแกรม (stack เคอร์เนลตัวละ 512 KiB)
 // 512 KiB ต่องาน: งานเข้ารหัส HTTPS (rustls) ใช้ stack เยอะ และเราไม่มี guard page ถ้าล้นจะทับ heap เงียบ ๆ
-const STACK_SIZE: usize = 512 * 1024;
+pub const STACK_SIZE: usize = 512 * 1024;
 pub const YIELD_VECTOR: u64 = 0x30;
 const DESKTOP: usize = 0;
 // ช่องท้ายตาราง: งาน idle ของแต่ละคอร์ (คอร์ 0 = MAX_TASKS, คอร์ 1 = MAX_TASKS + 1, ...)

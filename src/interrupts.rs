@@ -386,6 +386,35 @@ extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame, fx: *mut u8) {
     }
 }
 
+// เคอร์เนลเองพัง: พิมพ์ทางที่เรียกมา (ทุกค่าบน stack ที่ดูเป็นที่อยู่ของโค้ดเคอร์เนล) ทาง serial
+// แปลเป็นชื่อฟังก์ชันด้วย llvm-symbolizer กับ target/kernel-symbols.elf
+fn trace(frame: &InterruptFrame) {
+    if frame.cs & 3 != 0 {
+        return;
+    }
+    serial_println!("kernel fault {} at {:#x} (rdi {:#x} rsi {:#x} rcx {:#x} rdx {:#x} rax {:#x} rsp {:#x}), called from:", frame.vector, frame.rip, frame.rdi, frame.rsi, frame.rcx, frame.rdx, frame.rax, frame.rsp);
+    trace_stack(frame.rsp);
+}
+
+pub fn trace_stack(rsp: u64) {
+    extern "C" {
+        static __kernel_end: u8;
+    }
+    let end = &raw const __kernel_end as u64;
+    let mut shown = 0;
+    for i in 0..512u64 {
+        let at = rsp + i * 8;
+        if at % 4096 == 0 && i > 0 && shown == 0 || shown >= 24 {
+            break;
+        }
+        let value = unsafe { (at as *const u64).read_volatile() };
+        if (0x100_0000..end).contains(&value) {
+            serial_println!("  {:#x}", value);
+            shown += 1;
+        }
+    }
+}
+
 // exception อื่น ๆ ยังกู้คืนไม่ได้ จึงหยุดระบบพร้อมแสดงรายละเอียด (panic handler วาดกล่องแดงให้)
 fn exception(frame: &mut InterruptFrame, fx: *mut u8) {
     let name = EXCEPTION_NAMES[frame.vector as usize];
@@ -396,6 +425,7 @@ fn exception(frame: &mut InterruptFrame, fx: *mut u8) {
         if crate::process::trap_fault(frame, fx, address) {
             return; // หน่วยความจำของโปรแกรม: หา RAM มาใส่ หรือบอกโปรแกรมว่าผิด
         }
+        trace(frame);
         // ถ้าเกิดในงานเบื้องหลัง: ปิดแค่งานนั้น ระบบทำต่อได้ (format_args! = จัดข้อความโดยไม่ใช้ heap)
         let rip = frame.rip;
         if crate::tasks::crash_current(frame, fx, format_args!("{} at {:#x} (rip {:#x})", name, address, rip)) {
@@ -406,6 +436,7 @@ fn exception(frame: &mut InterruptFrame, fx: *mut u8) {
             frame.vector, name, address, frame.error_code, frame.rip
         );
     }
+    trace(frame);
     let rip = frame.rip;
     // double fault (8) อยู่บน stack คนละอัน และ machine check (18) คือฮาร์ดแวร์เสีย: หยุดทั้งระบบเสมอ
     let recoverable = frame.vector != 8 && frame.vector != 18;

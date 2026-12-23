@@ -29,6 +29,16 @@ pub struct Stats {
 }
 
 static HEAP: SpinLock<Heap> = SpinLock::new(Heap::new());
+// ก้อนสำรองของเคอร์เนล: โปรแกรมเอา RAM ไปทีละหน้า พอใกล้เต็ม ที่ว่างจึงเป็นเศษกระจายกัน รวมกันหลายสิบ MB
+// แต่ไม่มีที่ติดกันถึง 2 MB ให้งานบันทึกดิสก์ (ซึ่งต้องทำให้ได้ ไม่งั้นคืน RAM ไม่ได้เลย) ใช้เฉพาะตอนก้อนหลักให้ไม่ได้
+static SPARE: SpinLock<Heap> = SpinLock::new(Heap::new());
+static SPARE_AT: (core::sync::atomic::AtomicUsize, core::sync::atomic::AtomicUsize) = (core::sync::atomic::AtomicUsize::new(0), core::sync::atomic::AtomicUsize::new(0));
+
+fn heap_of(ptr: *mut u8) -> &'static SpinLock<Heap> {
+    let (start, end) = (SPARE_AT.0.load(core::sync::atomic::Ordering::Relaxed), SPARE_AT.1.load(core::sync::atomic::Ordering::Relaxed));
+    if (start..end).contains(&(ptr as usize)) { &SPARE } else { &HEAP }
+}
+
 static START: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 // สำเนาแผนที่หน่วยความจำจาก GRUB (เก็บไว้ให้คำสั่ง mem แสดง)
@@ -45,15 +55,16 @@ struct KernelAllocator;
 // Layout = ขนาดและการจัดตำแหน่ง (align) ที่ผู้ขอต้องการ
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        HEAP.lock().alloc(layout)
+        let out = HEAP.lock().alloc(layout);
+        if out.is_null() { SPARE.lock().alloc(layout) } else { out }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        HEAP.lock().dealloc(ptr, layout)
+        heap_of(ptr).lock().dealloc(ptr, layout)
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if HEAP.lock().resize(ptr, layout, new_size) {
+        if heap_of(ptr).lock().resize(ptr, layout, new_size) {
             return ptr;
         }
         // ขยายที่เดิมไม่ได้: ขอที่ใหม่ ก๊อป แล้วคืนที่เก่า (ก๊อปโดยไม่ถือกุญแจ)
@@ -116,7 +127,14 @@ pub fn init(info_addr: usize) -> bool {
 
     let start = align_up(best.0 as usize, PAGE);
     START.store(start, core::sync::atomic::Ordering::Relaxed);
-    unsafe { HEAP.lock().add(0, start, best.1 as usize) }
+    let end = best.1 as usize;
+    let spare = (end.saturating_sub(start) / 64).clamp(1 << 20, 12 << 20) & !(PAGE - 1);
+    if end <= start + 4 * spare {
+        return unsafe { HEAP.lock().add(0, start, end) };
+    }
+    SPARE_AT.0.store(end - spare, core::sync::atomic::Ordering::Relaxed);
+    SPARE_AT.1.store(end, core::sync::atomic::Ordering::Relaxed);
+    unsafe { SPARE.lock().add(0, end - spare, end) && HEAP.lock().add(0, start, end - spare) }
 }
 
 // RAM ส่วนที่อยู่เหนือ 4 GiB (PC มีช่องว่างของอุปกรณ์อยู่ใต้ 4 GiB RAM 4 GB จึงล้นขึ้นไปราว 1 GB)
@@ -178,9 +196,40 @@ pub fn frame_users(frame: u64) -> u32 {
 // เลิกใช้หน้านี้ คนสุดท้ายเลิก = คืน RAM
 pub fn drop_frame(frame: u64) {
     let mut heap = HEAP.lock();
-    if heap.refs(frame as usize).is_none_or(|r| r.fetch_sub(1, core::sync::atomic::Ordering::Relaxed) == 1) {
+    let Some(refs) = heap.refs(frame as usize) else {
+        drop(heap);
+        serial_println!("heap: page {:#x} was given back twice", frame);
+        return;
+    };
+    if refs.fetch_sub(1, core::sync::atomic::Ordering::Relaxed) == 1 {
         unsafe { heap.dealloc(frame as *mut u8, FRAME) };
     }
+}
+
+// (ว่างทั้งหมด, ก้อนใหญ่สุด) สำหรับข้อความตอน panic: ไม่รอกุญแจ เพราะคนถืออาจเป็นคนที่ล่มเอง
+pub fn try_free() -> Option<(usize, usize)> {
+    HEAP.try_lock().map(|h| (h.size - h.used, h.largest()))
+}
+
+// Vec ยาว len ที่เป็นศูนย์ จากก้อนหลักเท่านั้น None = ไม่มีที่ติดกันพอ (ไม่ panic และไม่แตะก้อนสำรอง)
+// เนื้อไฟล์ใน page cache ต้องขอทางนี้: มันอยู่นาน ถ้าไปอยู่ในก้อนสำรอง งานบันทึกดิสก์จะไม่มีที่ทำงานตอนจำเป็น
+pub fn block(len: usize) -> Option<alloc::vec::Vec<u8>> {
+    let layout = Layout::array::<u8>(len).ok().filter(|l| l.size() > 0)?;
+    let out = unsafe { HEAP.lock().alloc(layout) };
+    if out.is_null() {
+        return None;
+    }
+    // SAFETY: ก้อนใหม่ขนาด len พอดี จาก allocator ตัวเดียวกับที่ Vec จะคืนให้
+    unsafe {
+        core::ptr::write_bytes(out, 0, len);
+        Some(alloc::vec::Vec::from_raw_parts(out, len, len))
+    }
+}
+
+// (ว่างทั้งหมด, ก้อนใหญ่สุด) ของก้อนหลัก
+pub fn room() -> (usize, usize) {
+    let h = HEAP.lock();
+    (h.size - h.used, h.largest())
 }
 
 // ไบต์ที่ยังว่าง ใช้กันโปรแกรม user กิน heap จนเคอร์เนลไม่เหลือ

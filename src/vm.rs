@@ -31,6 +31,7 @@ const CHUNK: u64 = crate::fs::CHUNK as u64;
 const MOST_STACK: u64 = 8 << 20; // stack โตเองได้ถึง 8 MiB
 const GUARD: u64 = 64 * PAGE; // ช่องว่างใต้ stack ที่ห้ามมีอะไร: ล้นแล้วต้องพังทันที ไม่ใช่เขียนทับของอื่น
 const RESERVE: usize = 24 << 20; // RAM ที่โปรแกรมแตะไม่ได้ เก็บให้เคอร์เนล
+const SWAP_AHEAD: u64 = 32; // อ่านกลับจาก swap: เอาหน้าถัดไปที่อยู่ติดกันบนดิสก์มาด้วยไม่เกินกี่หน้า
 const AHEAD: u64 = 16; // เขียนหน้าเรียงกันมา: ให้ล่วงหน้าทีละกี่หน้า
 
 pub const READ: u8 = 1;
@@ -80,15 +81,105 @@ pub enum Kind {
     Shared { object: Arc<SharedMemory>, offset: u64 }, // MAP_SHARED ที่ไม่มีไฟล์: แม่กับลูกใช้ร่วมกัน
 }
 
-// หน้าของ MAP_SHARED แบบไม่มีไฟล์ ลำดับหน้า → RAM
+// หน้าของ MAP_SHARED แบบไม่มีไฟล์ ลำดับหน้า → RAM หรือช่องใน swap (SWAPPED) แบบเดียวกับในตารางหน้า
 #[derive(Default)]
 pub struct SharedMemory {
     pages: SpinLock<BTreeMap<u64, u64>>,
+    hand: AtomicU64, // swap_out ไล่ถึงลำดับไหนแล้ว
 }
 
 impl Drop for SharedMemory {
     fn drop(&mut self) {
-        core::mem::take(&mut *self.pages.lock()).into_values().for_each(crate::heap::drop_frame);
+        core::mem::take(&mut *self.pages.lock()).into_values().for_each(|v| {
+            if v & SWAPPED != 0 { crate::swap::release((v & ADDRESS) >> 12) } else { crate::heap::drop_frame(v) }
+        });
+    }
+}
+
+static SHARED: SpinLock<Vec<Weak<SharedMemory>>> = SpinLock::new(Vec::new());
+
+impl SharedMemory {
+    pub fn new() -> Arc<SharedMemory> {
+        let object = Arc::new(SharedMemory::default());
+        let mut list = SHARED.lock();
+        list.retain(|s| s.strong_count() > 0);
+        list.push(Arc::downgrade(&object));
+        object
+    }
+
+    // ย้ายหน้าที่ไม่มีโปรแกรมไหนวางไว้แล้ว (evict ถอดออกเพราะไม่ได้ใช้) ลง swap คืนจำนวน
+    fn swap_out(&self) -> usize {
+        let mut pages = self.pages.lock(); // ถือไว้ตลอด: ใครแตะหน้าเหล่านี้ต้องรอจนเขียนเสร็จ
+        let most = crate::swap::free().min(64);
+        let find = |from: u64| -> Vec<(u64, u64)> { pages.range(from..).filter(|(_, &v)| v & SWAPPED == 0 && crate::heap::frame_users(v) == 1).take(most).map(|(&i, &v)| (i, v)).collect() };
+        // ไล่ต่อจากครั้งก่อน: ไม่ต้องข้ามของเดิมทุกครั้ง และไม่หยิบหน้าที่เพิ่งอ่านล่วงหน้ามา
+        let hand = self.hand.load(Ordering::Relaxed);
+        let mut idle = find(hand);
+        if idle.is_empty() && hand > 0 {
+            idle = find(0);
+        }
+        self.hand.store(idle.last().map_or(0, |l| l.0 + 1), Ordering::Relaxed);
+        if idle.is_empty() {
+            return 0;
+        }
+        let Some(places) = crate::swap::take(idle.len()) else { return 0 };
+        let list: Vec<(u64, u64)> = places.iter().zip(&idle).map(|(&place, &(_, frame))| (place, frame)).collect();
+        if !crate::swap::write(&list) {
+            places.into_iter().for_each(crate::swap::release);
+            return 0;
+        }
+        for (&(index, frame), place) in idle.iter().zip(places) {
+            pages.insert(index, place << 12 | SWAPPED);
+            crate::heap::drop_frame(frame);
+        }
+        idle.len()
+    }
+
+    // หน้านี้ใน RAM (อ่านกลับจาก swap ถ้าอยู่ที่นั่น) None = RAM ไม่พอ
+    fn frame(&self, index: u64) -> Result<Option<u64>, Fault> {
+        let mut pages = self.pages.lock();
+        let value = pages.get(&index).copied();
+        if let Some(frame) = value.filter(|v| v & SWAPPED == 0) {
+            crate::heap::share_frame(frame);
+            return Ok(Some(frame));
+        }
+        let Some(frame) = crate::heap::take_frame(RESERVE) else { return Ok(None) };
+        match value {
+            Some(v) => {
+                let place = (v & ADDRESS) >> 12;
+                let frames = with_more(frame, |i| pages.get(&(index + i)).copied() == Some((place + i) << 12 | SWAPPED));
+                let n = crate::swap::read(place, &frames);
+                frames[n..].iter().for_each(|&f| crate::heap::drop_frame(f));
+                if n == 0 {
+                    return Err(Fault::Bus);
+                }
+                for (i, &f) in frames[..n].iter().enumerate() {
+                    pages.insert(index + i as u64, f);
+                    crate::swap::release(place + i as u64);
+                }
+            }
+            None => unsafe { core::ptr::write_bytes(frame as *mut u8, 0, PAGE as usize) },
+        }
+        pages.insert(index, frame);
+        crate::heap::share_frame(frame);
+        Ok(Some(frame))
+    }
+}
+
+// หน้าที่จะอ่านจาก swap ลงไป: หน้าแรกที่ต้องใช้ กับหน้าถัด ๆ ไปที่ follows บอกว่าอยู่ช่องติดกัน (เฉพาะตอน RAM ยังพอมี)
+fn with_more(first: u64, follows: impl Fn(u64) -> bool) -> Vec<u64> {
+    let mut frames = alloc::vec![first];
+    while (frames.len() as u64) < SWAP_AHEAD && follows(frames.len() as u64) {
+        let Some(frame) = crate::heap::take_frame(RESERVE + RESERVE / 4) else { break };
+        frames.push(frame);
+    }
+    frames
+}
+
+fn swap_out_shared(goal: usize) {
+    let list: Vec<Arc<SharedMemory>> = SHARED.lock().iter().filter_map(|s| s.upgrade()).collect();
+    for object in list {
+        while crate::heap::free_bytes() < goal && object.swap_out() > 0 {}
     }
 }
 
@@ -204,7 +295,7 @@ impl Space {
                     // อ่านไฟล์โดยไม่ถือกุญแจ แล้ววนกลับไปวาง (ระหว่างนั้น thread อื่นอาจเปลี่ยนทุกอย่างไปแล้ว)
                     match handle.pin(index, write) {
                         Ok((pin, length)) => offer = Some(Offer { handle, index, pin, length: length as u64 }),
-                        Err(FsError::TooBig) if hungry < 3 => {
+                        Err(FsError::TooBig) if hungry < 10 => {
                             hungry += 1;
                             reclaim(8 << 20);
                         }
@@ -217,7 +308,13 @@ impl Space {
                         return Err(Fault::Stopped);
                     }
                     hungry += 1;
-                    if !reclaim(16 << 20) && hungry > 2 && !end_biggest() {
+                    // เก็บคืนไม่ได้เลยติดกันหลายครั้ง = RAM กับ swap เต็มจริง แม้แต่ละครั้งจะรอดไปได้ทีละหน้า
+                    // เครื่องก็เอาแต่ย้ายของไปมา: ปิดโปรแกรมหนึ่งตัวดีกว่าช้าทั้งเครื่องไม่จบ
+                    let failed = if reclaim(16 << 20) { 0 } else { FAILED.fetch_add(1, Ordering::Relaxed) + 1 };
+                    if failed == 0 || failed > 24 {
+                        FAILED.store(0, Ordering::Relaxed);
+                    }
+                    if failed > 0 && (hungry > 2 || failed > 24) && !end_biggest() {
                         return Err(Fault::Memory);
                     }
                 }
@@ -299,7 +396,8 @@ impl AddressSpace {
 
     // work คืน false = พอแล้ว คืนที่อยู่ที่หยุด
     fn visit(&self, start: u64, end: u64, mut work: impl FnMut(u64, *mut u64) -> bool) -> u64 {
-        let mut at = start & !(PAGE - 1);
+        debug_assert!(start >= USER_BASE);
+        let mut at = start.max(USER_BASE) & !(PAGE - 1);
         'next: while at < end {
             let mut table = self.top.0.as_ptr() as *mut u64;
             for shift in [39, 30, 21] {
@@ -537,14 +635,25 @@ impl AddressSpace {
             // เคยถูกย้ายลงดิสก์: อ่านกลับมา
             let Some(frame) = crate::heap::take_frame(RESERVE) else { return Ok(Step::Hungry) };
             let number = (value & ADDRESS) >> 12;
-            if !crate::swap::read(number, frame) {
-                crate::heap::drop_frame(frame);
+            let end = region.end;
+            let next = |i: u64| self.entry(page + i * PAGE).filter(|_| page + i * PAGE < end);
+            // ช่องที่ใช้ร่วมกับลูก/แม่ (หลัง fork): อ่านแล้วกลายเป็นสำเนาของเรา จึงเอาเฉพาะหน้าที่ต้องใช้จริง ไม่เผื่อ
+            let frames = with_more(frame, |i| crate::swap::is_ours(number + i) && next(i).is_some_and(|e| unsafe { e.read_volatile() } & (PRESENT | SWAPPED | ADDRESS) == (number + i) << 12 | SWAPPED));
+            let n = crate::swap::read(number, &frames);
+            frames[n..].iter().for_each(|&f| crate::heap::drop_frame(f));
+            if n == 0 {
                 return Err(Fault::Bus);
             }
-            unsafe { slot.write_volatile(frame | bits | may_write | ACCESSED) };
-            self.swapped -= 1;
-            self.resident += 1;
-            crate::swap::release(number);
+            for (i, &f) in frames[..n].iter().enumerate() {
+                let i = i as u64;
+                // หน้าที่เอามาเผื่อไม่ติด ACCESSED: ถ้าไม่มีใครแตะ รอบหน้าถูกเอาออกก่อน
+                if let Some(slot) = next(i) {
+                    unsafe { slot.write_volatile(f | bits | may_write | if i == 0 { ACCESSED } else { 0 }) };
+                }
+                crate::swap::release(number + i);
+            }
+            self.swapped -= n;
+            self.resident += n;
             return Ok(Step::Done);
         }
         if value & PARKED != 0 {
@@ -598,17 +707,7 @@ impl AddressSpace {
             }
             Kind::Shared { object, offset } => {
                 let index = (offset + (page - start)) / PAGE;
-                let mut pages = object.pages.lock();
-                let frame = match pages.get(&index) {
-                    Some(&frame) => frame,
-                    None => {
-                        let Some(frame) = crate::heap::take_frame(RESERVE) else { return Ok(Step::Hungry) };
-                        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, PAGE as usize) };
-                        pages.insert(index, frame);
-                        frame
-                    }
-                };
-                crate::heap::share_frame(frame);
+                let Some(frame) = object.frame(index)? else { return Ok(Step::Hungry) };
                 unsafe { slot.write_volatile(frame | bits | may_write | ACCESSED) };
                 self.resident += 1;
             }
@@ -698,7 +797,7 @@ impl AddressSpace {
 
     // หาหน้าที่ไม่ได้ใช้แล้วเอาออกจาก RAM คืนจำนวนที่เอาออกได้ ไล่ต่อจากครั้งก่อนไปไม่เกิน look หน้า
     fn evict(&mut self, most: usize, look: usize) -> usize {
-        let from = self.hand;
+        let from = self.hand.max(USER_BASE); // ต่ำกว่านี้เป็นตารางของเคอร์เนล ห้ามแตะ
         let (mut files, mut memory) = (Vec::new(), Vec::new());
         let mut left = look;
         let swap = crate::swap::free();
@@ -709,9 +808,9 @@ impl AddressSpace {
             if value & PRESENT != 0 && frame != zero_page() && frame != sink_page() {
                 if value & ACCESSED != 0 {
                     atomic(slot).fetch_and(!ACCESSED, Ordering::SeqCst); // ให้โอกาสอีกรอบ
-                } else if value & CACHED != 0 {
-                    files.push(slot);
-                } else if memory.len() < swap.min(64) && crate::heap::frame_users(frame) == 1 && self.region_at(at).is_some_and(|(_, r)| !r.shared) {
+                } else if value & CACHED != 0 || self.region_at(at).is_some_and(|(_, r)| r.shared) {
+                    files.push(slot); // หน้าร่วม: ถอดออกจากโปรแกรมนี้ก่อน ตัวเนื้อ swap_out_shared จัดการต่อ
+                } else if memory.len() < swap.min(64) && crate::heap::frame_users(frame) == 1 {
                     memory.push(slot);
                 }
             }
@@ -964,6 +1063,7 @@ pub fn kernel_fault(address: u64, write: bool) {
 
 // ---------- เก็บ RAM คืน ----------
 
+static FAILED: AtomicUsize = AtomicUsize::new(0); // โปรแกรมขอแล้ว reclaim ไม่สำเร็จติดกันกี่ครั้ง
 static RECLAIMING: SpinLock<()> = SpinLock::new(());
 
 // ให้มี RAM ว่างเพิ่มอย่างน้อย want ไบต์ (เท่าที่ทำได้) คืน true = ได้
@@ -972,12 +1072,12 @@ pub fn reclaim(want: usize) -> bool {
     let _one = RECLAIMING.lock();
     let goal = (crate::heap::free_bytes() + want).min(crate::heap::size() / 2);
     // 1) เนื้อไฟล์ที่ไม่มีใครวางไว้: ทิ้งได้ทันที อ่านใหม่ได้
-    if crate::fs::shrink(goal) {
+    if crate::fs::shrink(goal) && (crate::swap::free() > 256 || crate::heap::free_bytes() > crate::heap::size() / 24 + 2 * RESERVE) {
         return true;
     }
     // 2) หน้าในโปรแกรม ไล่จากโปรแกรมใหญ่ก่อน รอบแรก ๆ ส่วนใหญ่เป็นการล้างบิต ACCESSED
     let mut list = spaces();
-    list.sort_unstable_by_key(|s| core::cmp::Reverse(s.pages.load(Ordering::Relaxed)));
+    list.sort_by_cached_key(|s| core::cmp::Reverse(s.pages.load(Ordering::Relaxed))); // จำค่าไว้: ตัวเลขเปลี่ยนระหว่างเรียงได้
     for _ in 0..4 {
         for space in &list {
             // หนึ่งรอบ = ดูทุกหน้าของโปรแกรมนี้หนึ่งครั้ง ทีละ 512 หน้า (ถือกุญแจไม่นาน)
@@ -987,11 +1087,25 @@ pub fn reclaim(want: usize) -> bool {
                 left = left.saturating_sub(512);
             }
         }
-        if crate::fs::shrink(goal) {
-            return true;
+        swap_out_shared(goal);
+        if crate::fs::shrink(goal) || crate::fs::save_pending() && crate::fs::shrink(goal) {
+            // swap เต็ม และที่ได้คืนมามีแต่โค้ดที่กำลังจะถูกอ่านกลับทันที: เดินต่อไม่ได้จริง (วนอ่านดิสก์ไม่จบ) ถือว่าหมด
+            let left = crate::heap::free_bytes() + crate::fs::FS.lock().cached_bytes();
+            return crate::swap::free() > 256 || left > crate::heap::size() / 24 + 2 * RESERVE;
         }
     }
     false
+}
+
+// ก่อนสร้างงานใหม่: ต้องมีที่ติดกันพอสำหรับ stack ของเคอร์เนล (RAM ใกล้เต็ม = เก็บคืนก่อน ไม่ใช่บอกว่า fork ไม่ได้)
+pub fn room_for_task(stack: usize) {
+    for _ in 0..4 {
+        let (free, largest) = crate::heap::room();
+        if free > RESERVE + 8 * stack && largest >= stack {
+            break;
+        }
+        reclaim(16 << 20);
+    }
 }
 
 // งานเบื้องหลัง: เก็บ RAM คืนก่อนที่ใครจะต้องรอ (kswapd ของ Linux)

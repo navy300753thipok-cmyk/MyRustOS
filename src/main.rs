@@ -440,10 +440,18 @@ fn button_text(b: Buttons) -> &'static str {
 fn panic(info: &PanicInfo) -> ! {
     // ปิด interrupt ก่อน ไม่ให้ timer/คีย์บอร์ดเข้ามาขัดระหว่างแสดงข้อความ
     // panic ในงานเบื้องหลัง: ปิดแค่งานนั้น (ฟังก์ชันนี้ไม่กลับมาถ้าเป็นงานแบบนั้น)
+    // พิมพ์ก่อนเสมอ: งานที่ถูกปิดแบบนี้อาจถือกุญแจค้างไว้ แล้วคนอื่นค้างตามโดยไม่รู้ว่าเพราะอะไร
+    serial_println!("panic: {}, called from:", info);
+    let rsp: u64;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+    interrupts::trace_stack(rsp & !7);
     tasks::crash_from_panic(format_args!("panic: {}", info.message()));
     unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
     apic::halt_others(); // คอร์อื่นหยุดด้วย ไม่งั้นเขียนทับข้อความบนจอ และทำงานต่อด้วยข้อมูลที่อาจเสียแล้ว
     serial_println!("KERNEL PANIC: {}", info);
+    if let Some((free, largest)) = heap::try_free() {
+        serial_println!("heap: {} KB free, largest piece {} KB", free >> 10, largest >> 10); // ว่างเยอะแต่ก้อนใหญ่สุดเล็ก = RAM แตกเป็นเศษ
+    }
     if let Some(screen) = framebuffer::panic_screen() {
         let mut message: StrBuf<512> = StrBuf::new();
         let _ = write!(message, "{}", info);
