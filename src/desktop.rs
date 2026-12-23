@@ -14,6 +14,7 @@ use crate::appstore::{self, Store};
 use crate::viewer::{self, Viewer};
 use crate::audio;
 use crate::player::{self, Player};
+use crate::video::{self, Video};
 use crate::login::Login;
 use crate::users::{self, User};
 use crate::usergfx::{self, UserWin};
@@ -91,6 +92,7 @@ enum App {
     Settings(Settings),
     Viewer(Viewer),
     Player(Player),
+    Video(Video),
     User(UserWin), // หน้าต่างของโปรแกรมผู้ใช้ (ring 3) ภาพมาจาก usergfx
 }
 
@@ -106,6 +108,7 @@ enum AppKind {
     Settings,
     Viewer,
     Player,
+    Video,
     User,
 }
 
@@ -113,7 +116,7 @@ impl AppKind {
     // แอปที่ปรับขนาดได้ (วาดตามขนาดหน้าต่าง) ตัวอื่นขนาดตายตัว เช่นเกม เครื่องคิดเลข
     // ปุ่มขยายของแอปขนาดตายตัวเป็นสีเทากดไม่ได้ เหมือนกล่องโต้ตอบใน Windows
     fn resizable(self) -> bool {
-        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::NetSurf | AppKind::Viewer | AppKind::Player | AppKind::User | AppKind::TaskManager | AppKind::Settings | AppKind::Store | AppKind::App(_))
+        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::NetSurf | AppKind::Viewer | AppKind::Player | AppKind::Video | AppKind::User | AppKind::TaskManager | AppKind::Settings | AppKind::Store | AppKind::App(_))
     }
 
     fn name(self) -> &'static str {
@@ -128,6 +131,7 @@ impl AppKind {
             AppKind::Settings => "Settings",
             AppKind::Viewer => "Image Viewer",
             AppKind::Player => "Music",
+            AppKind::Video => "Video",
             AppKind::User => "Program",
         }
     }
@@ -145,6 +149,7 @@ impl AppKind {
             AppKind::Settings => Icon::Settings,
             AppKind::Viewer => Icon::Viewer,
             AppKind::Player => Icon::Music,
+            AppKind::Video => Icon::Video,
             AppKind::User => Icon::Program,
         }
         .look()
@@ -286,6 +291,7 @@ impl Window {
             App::Files(f) => f.resize(c.w, c.h),
             App::Viewer(v) => v.resize(c.w, c.h),
             App::Player(p) => p.resize(c.w, c.h),
+            App::Video(v) => v.resize(c.w, c.h),
             App::User(u) => u.resize(c.w, c.h),
         }
     }
@@ -927,7 +933,7 @@ impl Desktop {
             AppKind::Settings => self.open_settings(Page::Home),
             AppKind::NetSurf => self.open_browser(None),
             AppKind::User => self.open_terminal_app(),
-            AppKind::Viewer | AppKind::Player => self.open(AppKind::Files), // เลือกรูปจาก Files ก่อน
+            AppKind::Viewer | AppKind::Player | AppKind::Video => self.open(AppKind::Files), // เลือกรูปจาก Files ก่อน
         }
     }
 
@@ -1070,6 +1076,25 @@ impl Desktop {
         }
     }
 
+    // เพิ่งรู้ว่าวิดีโอขนาดเท่าไร: หน้าต่างพอดีกับภาพ ไม่มีขอบดำ
+    fn fit_video(&mut self) {
+        let work = self.work();
+        let most = ((work.w * 3 / 4).max(480) as usize, (work.h * 3 / 4).max(270) as usize);
+        for slot in self.windows_of(AppKind::Video) {
+            let Some(Some(win)) = self.windows.get_mut(slot) else { continue };
+            let App::Video(v) = &win.app else { continue };
+            let Some((w, h)) = v.natural(most) else { continue };
+            let (old, c) = (win.area(), win.content());
+            let r = win.rect;
+            let (nw, nh) = (r.w - c.w + w, r.h - c.h + h);
+            let x = (r.x + (r.w - nw) / 2).clamp(work.x, (work.right() - nw).max(work.x));
+            let y = (r.y + (r.h - nh) / 2).clamp(work.y, (work.bottom() - nh).max(work.y));
+            win.set_rect(Rect::new(x, y, nw, nh));
+            let new = win.area();
+            self.mark(old.union(new));
+        }
+    }
+
     // เปิดแอป Files ที่โฟลเดอร์นี้
     fn open_files(&mut self, dir: &str) {
         let f = Files::new(dir);
@@ -1102,6 +1127,14 @@ impl Desktop {
                     self.open_window(AppKind::Player, &title, App::Player(p), player::PIXEL_WIDTH, player::PIXEL_HEIGHT);
                 }
             }
+        } else if video::is_video_name(path) {
+            // วิดีโอเดียวพอ: เปิดเรื่องใหม่ = ปิดเรื่องเดิม
+            for slot in self.windows_of(AppKind::Video) {
+                self.close(slot);
+            }
+            let v = Video::open(path);
+            let title = v.title();
+            self.open_window(AppKind::Video, &title, App::Video(v), video::PIXEL_WIDTH, video::PIXEL_HEIGHT);
         } else if crate::archive::is_zip(path) {
             self.unzip(vec![String::from(path)]); // แบบ Mac: เปิด zip = แตกไว้ข้าง ๆ
         } else {
@@ -1220,8 +1253,13 @@ impl Desktop {
         for (slot, win) in self.windows.iter_mut().enumerate() {
             let Some(win) = win else { continue };
             let c = win.content();
+            let at = (over == Some(slot) && c.contains(x, y)).then_some((x - c.x, y - c.y));
+            if let App::Video(v) = &mut win.app {
+                if v.hover(at) {
+                    changed = changed.union(c);
+                }
+            }
             if let App::Settings(s) = &mut win.app {
-                let at = (over == Some(slot) && c.contains(x, y)).then_some((x - c.x, y - c.y));
                 if s.hover(at) {
                     changed = changed.union(c);
                 }
@@ -1986,6 +2024,7 @@ impl Desktop {
                                 p.click(cx, cy);
                                 win.title = p.title();
                             }
+                            App::Video(v) => v.click(cx, cy),
                             App::Viewer(v) => {
                                 v.click(cx, cy);
                                 win.title = v.title();
@@ -2024,7 +2063,7 @@ impl Desktop {
             Some(AppKind::Terminal | AppKind::Editor) => &["Edit"],
             Some(AppKind::Files) => &["Edit", "Go"],
             Some(AppKind::Viewer) => &["View"],
-            Some(AppKind::Player) => &["Controls"],
+            Some(AppKind::Player | AppKind::Video) => &["Controls"],
             Some(_) => &[],
         };
         titles.extend(own.iter().map(|t| String::from(*t)));
@@ -2157,7 +2196,7 @@ impl Desktop {
         };
         let kind = win.kind;
         // หน้าต่างของโปรแกรมที่สั่งจาก Terminal เปิดซ้ำจากเมนูไม่ได้ (ไม่รู้ว่าสั่งด้วยอะไร) รูปกับเพลงต้องมีไฟล์ก่อน
-        let again = !matches!(kind, AppKind::User | AppKind::Viewer | AppKind::Player);
+        let again = !matches!(kind, AppKind::User | AppKind::Viewer | AppKind::Player | AppKind::Video);
         if which == 0 {
             return vec![
                 item("New window", "", MenuCmd::NewWindow(kind), again),
@@ -2746,6 +2785,7 @@ impl Desktop {
                     files_changed = core::mem::take(&mut e.saved);
                 }
                 App::Store(s) => s.key(key),
+                App::Video(v) => v.key(key),
                 App::Player(p) => {
                     p.key(key);
                     win.title = p.title();
@@ -2867,6 +2907,7 @@ impl Desktop {
         // Task Manager ต้องรู้ว่ามีหน้าต่างอะไรบ้าง: รวบรวมก่อน (ข้างในลูปยืม windows แบบแก้ไขอยู่ ถามซ้อนไม่ได้)
         let mut open_windows = Vec::new();
         let mut news = None;
+        let mut video_sized = None;
         if self.windows.iter().flatten().any(|w| matches!(&w.app, App::TaskManager(t) if t.due(now))) {
             for (slot, w) in self.windows.iter().enumerate() {
                 if let Some(w) = w.as_ref().filter(|w| !matches!(w.kind, AppKind::User | AppKind::App(_) | AppKind::NetSurf)) {
@@ -2892,6 +2933,13 @@ impl Desktop {
                 }
                 App::Settings(s) => s.update(now),
                 App::Viewer(v) => v.update(now),
+                App::Video(v) => {
+                    let (changed, sized) = v.update(now);
+                    if sized && win.placement == Placement::Normal {
+                        video_sized = Some(win.kind);
+                    }
+                    changed
+                }
                 App::Player(p) => {
                     let changed = p.update(now);
                     if changed && p.title() != win.title {
@@ -2909,6 +2957,9 @@ impl Desktop {
             self.show_toast(text);
         }
         self.mark(changed);
+        if video_sized.is_some() {
+            self.fit_video();
+        }
     }
 
     // ---------- นาฬิกาและงานเป็นระยะ (10 ครั้งต่อวินาที) ----------
@@ -4565,6 +4616,8 @@ pub(crate) fn file_icon(name: &str) -> Icon {
         Icon::Viewer
     } else if crate::music::is_music_name(name) {
         Icon::Music
+    } else if crate::video::is_video_name(name) {
+        Icon::Video
     } else if name.ends_with(".html") || name.ends_with(".htm") {
         Icon::Page
     } else if crate::archive::is_zip(name) {
@@ -4790,6 +4843,7 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
             App::Settings(s) => s.draw(c, content.x, content.y),
             App::Viewer(v) => v.draw(c, content.x, content.y),
             App::Player(p) => p.draw(c, content.x, content.y),
+            App::Video(v) => v.draw(c, content.x, content.y),
             App::User(u) => u.draw(c, content.x, content.y),
         }
     }

@@ -87,6 +87,39 @@ static void h264(char **a)
 	T(IMFSinkWriter_Finalize(w));
 }
 
+/* OUT.mp4 W H FPS SECONDS: sound and picture together. A counter runs, every full second flashes and beeps */
+static void av(char **a)
+{
+	int W = atoi(a[1]), H = atoi(a[2]), fps = atoi(a[3]), secs = atoi(a[4]);
+	IMFSinkWriter *w; IMFMediaType *o, *i; DWORD vs, as;
+	T(MFCreateSinkWriterFromURL(wide(a[0]), NULL, NULL, &w));
+	T(MFCreateMediaType(&o)); IMFMediaType_SetGUID(o, &MF_MT_MAJOR_TYPE, &MFMediaType_Video); IMFMediaType_SetGUID(o, &MF_MT_SUBTYPE, &MFVideoFormat_H264);
+	IMFMediaType_SetUINT32(o, &MF_MT_AVG_BITRATE, W * H * 3); IMFMediaType_SetUINT32(o, &MF_MT_INTERLACE_MODE, 2); IMFMediaType_SetUINT32(o, &MF_MT_MPEG2_PROFILE, 100);
+	IMFMediaType_SetUINT64(o, &MF_MT_FRAME_SIZE, (UINT64)W << 32 | H); IMFMediaType_SetUINT64(o, &MF_MT_FRAME_RATE, (UINT64)fps << 32 | 1);
+	T(IMFSinkWriter_AddStream(w, o, &vs));
+	T(MFCreateMediaType(&i)); IMFMediaType_SetGUID(i, &MF_MT_MAJOR_TYPE, &MFMediaType_Video); IMFMediaType_SetGUID(i, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+	IMFMediaType_SetUINT32(i, &MF_MT_INTERLACE_MODE, 2); IMFMediaType_SetUINT64(i, &MF_MT_FRAME_SIZE, (UINT64)W << 32 | H); IMFMediaType_SetUINT64(i, &MF_MT_FRAME_RATE, (UINT64)fps << 32 | 1);
+	T(IMFSinkWriter_SetInputMediaType(w, vs, i, NULL));
+	T(MFCreateMediaType(&o)); IMFMediaType_SetGUID(o, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio); IMFMediaType_SetGUID(o, &MF_MT_SUBTYPE, &MFAudioFormat_AAC);
+	IMFMediaType_SetUINT32(o, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16); IMFMediaType_SetUINT32(o, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100); IMFMediaType_SetUINT32(o, &MF_MT_AUDIO_NUM_CHANNELS, 2); IMFMediaType_SetUINT32(o, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000);
+	T(IMFSinkWriter_AddStream(w, o, &as));
+	T(MFCreateMediaType(&i)); IMFMediaType_SetGUID(i, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio); IMFMediaType_SetGUID(i, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+	IMFMediaType_SetUINT32(i, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16); IMFMediaType_SetUINT32(i, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100); IMFMediaType_SetUINT32(i, &MF_MT_AUDIO_NUM_CHANNELS, 2); IMFMediaType_SetUINT32(i, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4); IMFMediaType_SetUINT32(i, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 176400);
+	T(IMFSinkWriter_SetInputMediaType(w, as, i, NULL)); T(IMFSinkWriter_BeginWriting(w));
+	static const char *font[10] = { "757557557557", "262622622627", "717117747747", "717117717717", "557557711711", "747747717717", "747747757757", "711711711711", "757757757757", "757757717717" };
+	BYTE *f = malloc(W * H * 3 / 2); short pcm[2048]; long sound = 0;
+	for (int k = 0; k < secs * fps; k++) {
+		int flash = k % fps < 3;
+		for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) f[y * W + x] = flash ? 235 : 40 + ((x + k * 3) / 32 + y / 32) % 2 * 60;
+		int n = k, sx = W / 2 + 60;
+		for (int d = 0; d < 5; d++, n /= 10, sx -= 40) for (int y = 0; y < 72; y++) for (int x = 0; x < 28; x++) if (font[n % 10][y / 6] - '0' >> (2 - x / 10) & 1) f[(H / 2 - 36 + y) * W + sx + x] = flash ? 16 : 235;
+		for (int y = 0; y < H / 2; y++) for (int x = 0; x < W / 2; x++) { f[W * H + y * W + x * 2] = 100 + x * 56 / (W / 2); f[W * H + y * W + x * 2 + 1] = 100 + y * 56 / (H / 2); }
+		put(w, vs, f, W * H * 3 / 2, k * 10000000LL / fps, 10000000LL / fps);
+		while (sound * fps < (k + 1) * 44100L) { for (int j = 0; j < 1024; j++) { long at = sound + j; short v = at % 44100 < 4410 ? (short)(9000 * sin(at * 0.1254)) : (short)(700 * sin(at * 0.03)); pcm[j * 2] = pcm[j * 2 + 1] = v; } put(w, as, pcm, 4096, sound * 10000000LL / 44100, 1024 * 10000000LL / 44100); sound += 1024; }
+	}
+	T(IMFSinkWriter_Finalize(w));
+}
+
 static void decode(const char *in, const char *out, int video)
 {
 	IMFSourceReader *r; IMFMediaType *t; FILE *f = fopen(out, "wb"); DWORD st = video ? MF_SOURCE_READER_FIRST_VIDEO_STREAM : MF_SOURCE_READER_FIRST_AUDIO_STREAM; long total = 0;
@@ -118,6 +151,6 @@ static void decode(const char *in, const char *out, int video)
 int main(int n, char **a)
 {
 	T(CoInitializeEx(NULL, COINIT_MULTITHREADED)); T(MFStartup(MF_VERSION, 0));
-	if (!strcmp(a[1], "aac")) aac(a + 2); else if (!strcmp(a[1], "h264")) h264(a + 2); else decode(a[2], a[3], !strcmp(a[1], "yuv"));
+	if (!strcmp(a[1], "aac")) aac(a + 2); else if (!strcmp(a[1], "h264")) h264(a + 2); else if (!strcmp(a[1], "av")) av(a + 2); else decode(a[2], a[3], !strcmp(a[1], "yuv"));
 	return 0;
 }

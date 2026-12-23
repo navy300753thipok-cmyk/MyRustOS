@@ -232,7 +232,6 @@ impl<'a> Cabac<'a> {
 // ---------- หัว: SPS, PPS ----------
 
 struct Sps {
-    profile: u32,
     frame_num_bits: u32,
     poc_type: u32,
     poc_bits: u32,
@@ -308,7 +307,7 @@ fn read_sps(data: &[u8]) -> Option<(usize, Sps)> {
     b.get(16);
     let id = b.ue() as usize;
     let mut s = Sps {
-        profile, frame_num_bits: 0, poc_type: 0, poc_bits: 0, poc_zero: false, poc_non_ref: 0, poc_top_bottom: 0, poc_cycle: Vec::new(), refs: 0, gaps: false, w: 0, h: 0, frames_only: true, mbaff: false,
+        frame_num_bits: 0, poc_type: 0, poc_bits: 0, poc_zero: false, poc_non_ref: 0, poc_top_bottom: 0, poc_cycle: Vec::new(), refs: 0, gaps: false, w: 0, h: 0, frames_only: true, mbaff: false,
         direct8: false, crop: [0; 4], scale4: [[16; 16]; 6], scale8: [[16; 64]; 2],
     };
     if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134) {
@@ -501,7 +500,6 @@ struct Slice {
     refs: [Vec<Ref>; 2],
     weights: Option<Box<Weights>>,
     spatial: bool,
-    chroma: [i32; 2],
     // deblocking
     filter: u32,
     alpha: i32,
@@ -510,7 +508,6 @@ struct Slice {
 
 struct Head {
     first: usize,
-    kind: u32,
     frame_num: i32,
     idr: bool,
     idr_id: u32,
@@ -686,7 +683,7 @@ impl Decoder {
         if !sps.frames_only && b.flag() || sps.mbaff {
             return None; // interlaced
         }
-        let mut head = Head { first, kind, frame_num, idr, idr_id: 0, ref_idc, poc_low: 0, poc_delta: [0; 3], pps: pps_id };
+        let mut head = Head { first, frame_num, idr, idr_id: 0, ref_idc, poc_low: 0, poc_delta: [0; 3], pps: pps_id };
         if idr {
             head.idr_id = b.ue();
         }
@@ -827,7 +824,7 @@ impl Decoder {
                 scale.push(if r0.long { None } else { distance_scale(poc, &r0.pic, &refs[1][0].pic) });
             }
         }
-        now.slices.push(Slice { number, b: is_b, intra: kind == 2, refs, weights, spatial, chroma: pps.chroma, filter, alpha, beta });
+        now.slices.push(Slice { number, b: is_b, intra: kind == 2, refs, weights, spatial, filter, alpha, beta });
         let mut w = Worker {
             t: &self.tables,
             sps: &sps,
@@ -847,7 +844,6 @@ impl Decoder {
             last_delta: false,
             count,
             coef: [0; 384],
-            dc: [[0; 16]; 3],
             implicit: if pps.bi_mode == 2 { implicit } else { Vec::new() },
             scale,
         };
@@ -1137,7 +1133,6 @@ struct Worker<'a> {
     last_delta: bool,
     count: [u32; 2],
     coef: [i32; 384],
-    dc: [[i32; 16]; 3],
     implicit: Vec<i32>,
     scale: Vec<Option<i32>>,
 }

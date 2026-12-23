@@ -87,7 +87,8 @@ pub struct Track {
 }
 
 impl Track {
-    // เวลาแสดงเป็น ms
+    // เวลาแสดงเป็น ms (ใช้ใน tools/mediatest)
+    #[allow(dead_code)]
     pub fn ms(&self, s: &Sample) -> i64 {
         (s.time as i64 + s.shift as i64 - self.start as i64) * 1000 / self.scale as i64
     }
