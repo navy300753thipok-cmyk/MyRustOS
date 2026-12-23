@@ -91,6 +91,7 @@ struct css_computed_style_i {
  * myos_justify_items               1             sizeof(ptr)
  * myos_justify_self                1             sizeof(ptr)
  * myos_object_fit                  1             sizeof(ptr)
+ * myos_pointer                     1             sizeof(ptr)
  * myos_row_gap                     1             sizeof(ptr)
  * myos_shape_ratio                 1             sizeof(ptr)
  * myos_text_overflow               1             sizeof(ptr)
@@ -157,9 +158,9 @@ struct css_computed_style_i {
  * quotes                           1             sizeof(ptr)
  * 
  * ---                            ---             ---
- *                                479 bits        236 + 23sizeof(ptr) bytes
+ *                                480 bits        236 + 24sizeof(ptr) bytes
  *                                ===================
- *                                296 + 23sizeof(ptr) bytes
+ *                                296 + 24sizeof(ptr) bytes
  * 
  * Bit allocations:
  * 
@@ -214,14 +215,14 @@ struct css_computed_style_i {
  * overflow_y; overflow_x; justify_content; font_family; flex_direction; clear;
  * stroke_opacity
  * 
- * 14 bbaaqorpmysjutgidcMenYxlfwFCOLk.
+ * 14 bbaaqorpmysijutgdclMenYxLfwFCORk
  * background_color; background_attachment; quotes; orphans; order; opacity;
- * myos_text_overflow; myos_shape_ratio; myos_row_gap; myos_object_fit;
- * myos_justify_self; myos_justify_items; myos_grid_rows; myos_grid_row;
- * myos_grid_columns; myos_grid_column; myos_grid_auto; myos_grid_areas;
- * myos_gradient; myos_corner_radius; myos_box_shadow; list_style_image;
- * flex_shrink; flex_grow; fill_opacity; counter_reset; counter_increment;
- * color; background_image
+ * myos_text_overflow; myos_shape_ratio; myos_row_gap; myos_pointer;
+ * myos_object_fit; myos_justify_self; myos_justify_items; myos_grid_rows;
+ * myos_grid_row; myos_grid_columns; myos_grid_column; myos_grid_auto;
+ * myos_grid_areas; myos_gradient; myos_corner_radius; myos_box_shadow;
+ * list_style_image; flex_shrink; flex_grow; fill_opacity; counter_reset;
+ * counter_increment; color; background_image
  */
 	uint32_t bits[15];
 	
@@ -280,6 +281,7 @@ struct css_computed_style_i {
 	lwc_string *myos_justify_items;
 	lwc_string *myos_justify_self;
 	lwc_string *myos_object_fit;
+	lwc_string *myos_pointer;
 	lwc_string *myos_row_gap;
 	lwc_string *myos_shape_ratio;
 	lwc_string *myos_text_overflow;

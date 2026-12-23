@@ -43,6 +43,7 @@ struct dom_event {
 
 	bool custom;	/**< Whether this is a custom event */
 
+	bool holds_target;	/**< myos: target is referenced: a script kept the event */
 	uint32_t refcnt;	/**< The reference count of this object */
 
 	const struct dom_event_private_vtable *vtable;

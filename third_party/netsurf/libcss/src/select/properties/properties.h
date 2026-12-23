@@ -163,6 +163,7 @@ PROPERTY_FUNCS(myos_object_fit);
 PROPERTY_FUNCS(myos_box_shadow);
 PROPERTY_FUNCS(myos_gradient);
 PROPERTY_FUNCS(myos_text_overflow);
+PROPERTY_FUNCS(myos_pointer);
 
 #undef PROPERTY_FUNCS
 

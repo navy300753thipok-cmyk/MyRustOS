@@ -62,7 +62,7 @@ static const char *cases[][2] = {
 	{ "@media (prefers-color-scheme:dark){p{color:red}}@media screen{p{top:0}}@media print{p{top:1px}}", "p{top:0;}" },
 	{ "@layer a{p{top:0}}@supports (display:grid){p{top:1px}}@supports not (display:grid){p{top:2px}}", "p{top:0;}|p{top:1px;}" },
 	{ ":is(h1,h2) a:where(.x,.y){top:0}", "h1 a.x,h1 a.y,h2 a.x,h2 a.y{top:0;}" },
-	{ "a:not(.b,.c):focus-visible,a:has(b),li:not(:last-child){top:0}", "li:not(:last-child){top:0;}" },
+	{ "a:not(.b,.c):focus-visible,a:has(b),li:not(:last-child){top:0}", "a:not(.b):not(.c):focus,li:not(:last-child){top:0;}" },
 	{ "p{margin-inline:1px 2px;padding-block:3px;inset:0;inline-size:5px}", "p{margin-left:1px;margin-right:2px;padding-top:3px;padding-bottom:3px;top:0;right:0;bottom:0;left:0;width:5px;}" },
 	{ "p{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:1rem 2px}", "p{display:grid;-myos-grid-columns:\"repeat(auto-fit,minmax(200px,1fr))\";-myos-row-gap:\"1rem\";column-gap:2px;}" },
 	{ "p{grid-area:head;border-radius:4px}", "p{-myos-grid-row:\"head / head\";-myos-grid-column:\"head / head\";-myos-corner-radius:\"4px\";}" },

@@ -24,6 +24,7 @@
  * Browser window creation and manipulation implementation.
  */
 
+extern void myos_script_leave_window(void *window); /* myos/script_myos.c */
 #include "utils/config.h"
 
 #include <stdlib.h>
@@ -1870,6 +1871,7 @@ nserror browser_window_destroy_internal(struct browser_window *bw)
 	 */
 
 	if (bw->window) {
+		myos_script_leave_window(bw); /* myos */
 		/* Only the root window has a GUI window */
 		guit->window->destroy(bw->window);
 	}

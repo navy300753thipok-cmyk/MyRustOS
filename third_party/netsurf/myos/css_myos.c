@@ -1956,7 +1956,7 @@ static void write_decl(struct out *o, struct str name, struct str v)
 	}
 	if (is(name, "pointer-events")) {
 		o->no_events = is(v, "none");
-		return;
+		return emit_text(o, "-myos-pointer", o->no_events ? S("none") : S("auto"));
 	}
 	if (is(name, "transform") || is(name, "translate")) {
 		struct num num;
@@ -2310,7 +2310,7 @@ char *myos_css_write(const struct myos_css *css, const struct myos_vars *vars, s
 		puts_(&b, "{");
 		write_body(&b, r, vars, NULL);
 		puts_(&b, "}\n");
-		if (r->uses && vars != NULL && b.n < MAX_OUTPUT / 2)
+		if (r->uses && vars != NULL && b.n < MAX_OUTPUT / 6 * 5)
 			write_places(&b, r, vars);
 	}
 	if (open.n > 0) puts_(&b, "}\n");

@@ -2495,6 +2495,9 @@ dom_exception _dom_node_dispatch_event(dom_event_target *et,
 	}
 
 	/* Fill the target of the event */
+	if (evt->holds_target) /* myos: sent a second time */
+		dom_node_unref(evt->target);
+	evt->holds_target = false;
 	evt->target = et;
 	evt->phase = DOM_CAPTURING_PHASE;
 
@@ -2590,6 +2593,17 @@ cleanup:
 				DOM_DEFAULT_ACTION_FINISHED, &pw);
 		if (cb != NULL) {
 			cb(evt, pw);
+		}
+	}
+
+	/* myos: whoever keeps the event may ask for its target when the node is long gone */
+	evt->current = NULL;
+	if (evt->target != NULL && !evt->holds_target) {
+		if (evt->refcnt > 1) {
+			dom_node_ref(evt->target);
+			evt->holds_target = true;
+		} else {
+			evt->target = NULL;
 		}
 	}
 

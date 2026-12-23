@@ -50,6 +50,8 @@
 #include "javascript/js.h"
 #include "desktop/gui_internal.h"
 
+#include "myos/paint_myos.h"
+#include "myos/grid_myos.h"
 #include "html/box.h"
 #include "html/box_textarea.h"
 #include "html/box_inspect.h"
@@ -59,6 +61,7 @@
 #include "myos/script_myos.h"
 #include "html/imagemap.h"
 #include "html/interaction.h"
+struct box *box_for_node(struct dom_node *node); /* box_construct.h */
 
 /**
  * Get pointer shape for given box
@@ -633,6 +636,28 @@ struct mouse_action_state {
 };
 
 
+/* myos: pointer-events is inherited, but LibCSS keeps ours only on the element it was written for */
+static bool looks_through(struct box *box)
+{
+	dom_node *n = box->node != NULL ? box->node : box->text_owner, *up;
+	const char *word = NULL;
+
+	if (n == NULL)
+		return false;
+	dom_node_ref(n);
+	while (n != NULL && word == NULL) {
+		struct box *b = box_for_node(n);
+		if (b != NULL && b->style != NULL)
+			word = myos_text(b->style, CSS_PROP_MYOS_POINTER);
+		up = NULL;
+		if (word == NULL)
+			dom_node_get_parent_node(n, &up);
+		dom_node_unref(n);
+		n = up;
+	}
+	return word != NULL && strcmp(word, "none") == 0;
+}
+
 /**
  * iterate the box tree for deepest node at coordinates
  *
@@ -698,6 +723,10 @@ get_mouse_action_node(html_content *html,
 		     CSS_VISIBILITY_HIDDEN)) {
 			goto next_box;
 		}
+
+		/* myos: pointer-events: none, clicks go to what is behind it */
+		if (looks_through(box))
+			goto next_box;
 
 		if (box->node != NULL) {
 			man->node = box->node;

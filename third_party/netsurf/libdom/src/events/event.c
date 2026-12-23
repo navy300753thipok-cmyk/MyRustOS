@@ -54,6 +54,11 @@ dom_exception _dom_event_initialise(dom_event *evt)
 
 	evt->namespace = NULL;
 
+	/* myos: were not set, and a script may ask an event that was never sent */
+	evt->target = NULL;
+	evt->current = NULL;
+	evt->holds_target = false;
+
 	evt->refcnt = 1;
 	evt->in_dispatch = false;
 	evt->is_initialised = false;
@@ -80,6 +85,11 @@ void _dom_event_finalise(dom_event *evt)
 	evt->namespace = NULL;
 
 	evt->in_dispatch = false;
+
+	if (evt->holds_target)
+		dom_node_unref(evt->target);
+	evt->holds_target = false;
+	evt->target = NULL;
 }
 
 /* The virtual destroy function */
@@ -140,7 +150,8 @@ dom_exception _dom_event_get_type(dom_event *evt, dom_string **type)
 dom_exception _dom_event_get_target(dom_event *evt, dom_event_target **target)
 {
 	*target = evt->target;
-	dom_node_ref(*target);
+	if (*target != NULL)
+		dom_node_ref(*target);
 
 	return DOM_NO_ERR;
 }
@@ -156,7 +167,8 @@ dom_exception _dom_event_get_current_target(dom_event *evt,
 		dom_event_target **current)
 {
 	*current = evt->current;
-	dom_node_ref(*current);
+	if (*current != NULL)
+		dom_node_ref(*current);
 
 	return DOM_NO_ERR;
 }

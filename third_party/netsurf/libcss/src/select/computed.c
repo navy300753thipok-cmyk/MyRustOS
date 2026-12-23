@@ -220,6 +220,8 @@ css_error css_computed_style_destroy(css_computed_style *style)
 		lwc_string_unref(style->i.myos_gradient);
 	if (style->i.myos_text_overflow != NULL)
 		lwc_string_unref(style->i.myos_text_overflow);
+	if (style->i.myos_pointer != NULL)
+		lwc_string_unref(style->i.myos_pointer);
 
 	free(style);
 
@@ -494,6 +496,7 @@ lwc_string *css_computed_myos_text(const css_computed_style *style,
 	case CSS_PROP_MYOS_BOX_SHADOW: get_myos_box_shadow(style, &s); break;
 	case CSS_PROP_MYOS_GRADIENT: get_myos_gradient(style, &s); break;
 	case CSS_PROP_MYOS_TEXT_OVERFLOW: get_myos_text_overflow(style, &s); break;
+	case CSS_PROP_MYOS_POINTER: get_myos_pointer(style, &s); break;
 	default: break;
 	}
 	return s;

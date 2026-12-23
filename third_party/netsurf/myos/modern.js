@@ -664,7 +664,7 @@ function step(m) {
 	if (duration !== m.duration && !(isNaN(duration) && isNaN(m.duration))) { m.duration = duration; tell(m, "durationchange"); }
 	if (w !== m.w || h !== m.h) { m.w = w; m.h = h; if (m.ready > 0) tell(m, "resize"); }
 	if (m.ready < 1) { m.ready = 1; tell(m, "loadedmetadata"); if (m.id === 0) return; }
-	if (m.ready < 2 && (serial > 0 || w === 0 && enough)) { m.ready = 2; if (!m.first) { m.first = true; tell(m, "loadeddata"); } if (m.id === 0) return; }
+	if (m.ready < 2 && (serial > 0 || enough)) { m.ready = 2; if (!m.first) { m.first = true; tell(m, "loadeddata"); } if (m.id === 0) return; }
 	if (m.ready >= 2 && m.ready < 4 && enough) {
 		m.ready = 4; tell(m, "canplay"); tell(m, "canplaythrough");
 		if (m.auto && m.paused && m.e.hasAttribute("autoplay") && (gesture || m.muted)) { m.paused = false; tell(m, "play"); if (m.id) N.video(V.play, m.id, 1); }
@@ -832,8 +832,8 @@ function openSource(source, m) { const s = sourceOf(source); s.media = m; s.stat
 function closeSource(source) { const s = sourceOf(source); s.state = "closed"; s.media = null; for (const b of s.all.items) bufferOf(b).gone = true; s.all.items.length = 0; refresh(s.all); later(() => emit(source, new Event("sourceclose"))); }
 
 const templates = new WeakMap();
-define(P.HTMLTemplateElement, { get content() { let f = templates.get(this); if (!f) { f = document.createDocumentFragment(); while (this.firstChild) native.append.call(f, this.firstChild); templates.set(this, f); } return f; } });
-define(P.HTMLTemplateElement, { get innerHTML() { return inner(this.content); }, set innerHTML(v) { const f = this.content; while (f.firstChild) native.remove.call(f, f.firstChild); native.append.call(f, parseFor(v)); } });
+define(P.HTMLTemplateElement, { get content() { let f = templates.get(this); if (!f) { f = document.createDocumentFragment(); if (this.nodeName === "TEMPLATE") for (const n of [...this.childNodes]) native.append.call(f, n); templates.set(this, f); } return f; } });
+define(P.HTMLTemplateElement, { get innerHTML() { return inner(this.content); }, set innerHTML(v) { const f = this.content; for (const n of [...f.childNodes]) native.remove.call(f, n); native.append.call(f, parseFor(v)); } });
 define(P.HTMLDialogElement, { get open() { return this.hasAttribute("open"); }, set open(v) { this.toggleAttribute("open", !!v); }, returnValue: "", show() { this.open = true; }, showModal() { this.open = true; }, close(v) { if (!this.open) return; this.open = false; if (v !== undefined) this.returnValue = String(v); fire(this, "close"); } });
 define(P.HTMLDetailsElement, { get open() { return this.hasAttribute("open"); }, set open(v) { const was = this.open; this.toggleAttribute("open", !!v); if (was !== !!v) later(() => fire(this, "toggle")); } });
 

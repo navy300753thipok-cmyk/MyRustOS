@@ -396,6 +396,39 @@ fn trace(frame: &InterruptFrame) {
     trace_stack(frame.rsp);
 }
 
+// โปรแกรมของเราเองล่ม: พิมพ์ค่าบน stack ที่หน้าตาเหมือนที่อยู่ในโค้ดของมัน (แปลด้วย llvm-symbolizer)
+// อ่านผ่านตารางหน้าเอง: อยู่ใน interrupt ห้ามเกิด page fault ซ้อน
+fn trace_program(frame: &InterruptFrame) {
+    const CODE: core::ops::Range<u64> = 0x4000_0000_0000..0x4000_0100_0000;
+    if frame.cs & 3 != 3 || !(0x4000_0000_0000..0x8000_0000_0000).contains(&frame.rsp) {
+        return;
+    }
+    let root: u64;
+    unsafe { asm!("mov {}, cr3", out(reg) root, options(nomem, nostack, preserves_flags)) };
+    let word = |at: u64| -> Option<u64> {
+        let mut table = root & 0x000F_FFFF_FFFF_F000;
+        for shift in [39, 30, 21, 12] {
+            let entry = unsafe { ((table + (at >> shift & 511) * 8) as *const u64).read_volatile() };
+            if entry & 1 == 0 || (shift != 12 && entry & 0x80 != 0) {
+                return None;
+            }
+            table = entry & 0x000F_FFFF_FFFF_F000;
+        }
+        Some(unsafe { ((table + (at & 0xFF8)) as *const u64).read_volatile() })
+    };
+    let mut shown = 0;
+    for i in 0..1500 {
+        let Some(value) = word((frame.rsp & !7) + i * 8) else { break };
+        if CODE.contains(&value) {
+            serial_println!("  user {:#x}", value);
+            shown += 1;
+            if shown == 40 {
+                break;
+            }
+        }
+    }
+}
+
 pub fn trace_stack(rsp: u64) {
     extern "C" {
         static __kernel_end: u8;
@@ -426,6 +459,7 @@ fn exception(frame: &mut InterruptFrame, fx: *mut u8) {
             return; // หน่วยความจำของโปรแกรม: หา RAM มาใส่ หรือบอกโปรแกรมว่าผิด
         }
         trace(frame);
+        trace_program(frame);
         // ถ้าเกิดในงานเบื้องหลัง: ปิดแค่งานนั้น ระบบทำต่อได้ (format_args! = จัดข้อความโดยไม่ใช้ heap)
         let rip = frame.rip;
         if crate::tasks::crash_current(frame, fx, format_args!("{} at {:#x} (rip {:#x})", name, address, rip)) {
@@ -440,6 +474,7 @@ fn exception(frame: &mut InterruptFrame, fx: *mut u8) {
     let rip = frame.rip;
     // double fault (8) อยู่บน stack คนละอัน และ machine check (18) คือฮาร์ดแวร์เสีย: หยุดทั้งระบบเสมอ
     let recoverable = frame.vector != 8 && frame.vector != 18;
+    trace_program(frame);
     if recoverable && crate::tasks::crash_current(frame, fx, format_args!("{} (rip {:#x})", name, rip)) {
         return;
     }

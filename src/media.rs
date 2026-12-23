@@ -59,11 +59,14 @@ impl Lane {
     }
     // ช่วงเวลาที่มีของแล้ว (ช่องว่างไม่เกิน 0.1 วินาทีถือว่าต่อกัน)
     fn ranges(&self) -> Vec<(i64, i64)> {
+        // ภาพ B ทำให้ลำดับถอดไม่ใช่ลำดับแสดง: เรียงตามเวลาแสดงก่อน ไม่งั้นได้ช่วงแตกเป็นชิ้น (YouTube จะส่งซ้ำไม่จบ)
+        let mut all: Vec<(i64, i64)> = self.items.iter().map(|i| (i.pts, i.pts + i.len)).collect();
+        all.sort_unstable();
         let mut out: Vec<(i64, i64)> = Vec::new();
-        for i in &self.items {
+        for (from, to) in all {
             match out.last_mut() {
-                Some(r) if i.pts <= r.1 + 100_000 && i.pts + 1_000_000 >= r.0 => *r = (r.0.min(i.pts), r.1.max(i.pts + i.len)),
-                _ => out.push((i.pts, i.pts + i.len)),
+                Some(r) if from <= r.1 + 100_000 => r.1 = r.1.max(to),
+                _ => out.push((from, to)),
             }
         }
         out
@@ -804,6 +807,7 @@ impl Media {
     fn run_clock(&self) {
         let (mut shown, mut painted, mut seek) = (None::<Arc<Picture>>, (0u64, false), 0);
         let mut last_end = 0;
+        let mut fresh = true; // เพิ่งเลื่อน ยังไม่ได้หยิบภาพแรก (กรอบอาจยังไม่มี จึงดูจาก painted ไม่ได้)
         while !self.stopped() {
             tasks::sleep(1);
             if !matches!(&*self.about.lock(), Some(Ok(_))) {
@@ -819,7 +823,7 @@ impl Media {
                 }
                 seek = wanted;
                 last_end = 0;
-                painted.1 = false;
+                fresh = true;
             }
             let done = [!has[0] || self.video_done.load(Acquire) == seek, !has[1] || self.sound_done.load(Acquire) == seek];
             let rate = self.sound_rate.load(Acquire).max(1) as i64;
@@ -867,7 +871,7 @@ impl Media {
                 let mut q = self.queue.lock();
                 if self.seek.load(Acquire) == seek {
                     let pick = q.iter().enumerate().filter(|(_, r)| r.pts <= now + TICK / 2).max_by_key(|(_, r)| r.pts).map(|(i, _)| i);
-                    let first = || (!painted.1).then(|| q.iter().enumerate().min_by_key(|(_, r)| r.pts).map(|(i, _)| i)).flatten();
+                    let first = || fresh.then(|| q.iter().enumerate().min_by_key(|(_, r)| r.pts).map(|(i, _)| i)).flatten();
                     if let Some(i) = pick.or_else(first) {
                         let r = q.swap_remove(i);
                         let before = q.len();
@@ -876,6 +880,7 @@ impl Media {
                         last_end = r.pts + r.len;
                         shown = Some(r.pic);
                         painted.1 = false;
+                        fresh = false;
                     }
                 }
             }

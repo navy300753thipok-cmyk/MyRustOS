@@ -104,8 +104,8 @@ static inline css_error set_background_color(css_computed_style *style, uint8_t
 #undef BACKGROUND_COLOR_MASK
 
 #define BACKGROUND_IMAGE_INDEX 14
-#define BACKGROUND_IMAGE_SHIFT 1
-#define BACKGROUND_IMAGE_MASK 0x2
+#define BACKGROUND_IMAGE_SHIFT 0
+#define BACKGROUND_IMAGE_MASK 0x1
 
 static inline css_error set_background_image(css_computed_style *style, uint8_t
 		type, lwc_string *string)
@@ -639,8 +639,8 @@ static inline css_error set_clip(
 #undef CLIP_MASK
 
 #define COLOR_INDEX 14
-#define COLOR_SHIFT 2
-#define COLOR_MASK 0x4
+#define COLOR_SHIFT 1
+#define COLOR_MASK 0x2
 
 static inline css_error set_color(css_computed_style *style, uint8_t type,
 		css_color color)
@@ -902,8 +902,8 @@ static inline css_error set_content(
 #undef CONTENT_MASK
 
 #define COUNTER_INCREMENT_INDEX 14
-#define COUNTER_INCREMENT_SHIFT 3
-#define COUNTER_INCREMENT_MASK 0x8
+#define COUNTER_INCREMENT_SHIFT 2
+#define COUNTER_INCREMENT_MASK 0x4
 
 static inline css_error set_counter_increment(css_computed_style *style,
 		uint8_t type, css_computed_counter *counter_arr)
@@ -938,8 +938,8 @@ static inline css_error set_counter_increment(css_computed_style *style,
 #undef COUNTER_INCREMENT_MASK
 
 #define COUNTER_RESET_INDEX 14
-#define COUNTER_RESET_SHIFT 4
-#define COUNTER_RESET_MASK 0x10
+#define COUNTER_RESET_SHIFT 3
+#define COUNTER_RESET_MASK 0x8
 
 static inline css_error set_counter_reset(css_computed_style *style, uint8_t
 		type, css_computed_counter *counter_arr)
@@ -1064,8 +1064,8 @@ static inline css_error set_empty_cells(css_computed_style *style, uint8_t type)
 #undef EMPTY_CELLS_MASK
 
 #define FILL_OPACITY_INDEX 14
-#define FILL_OPACITY_SHIFT 5
-#define FILL_OPACITY_MASK 0x20
+#define FILL_OPACITY_SHIFT 4
+#define FILL_OPACITY_MASK 0x10
 
 static inline css_error set_fill_opacity(css_computed_style *style, uint8_t
 		type, css_fixed fixed)
@@ -1125,8 +1125,8 @@ static inline css_error set_flex_direction(css_computed_style *style, uint8_t
 #undef FLEX_DIRECTION_MASK
 
 #define FLEX_GROW_INDEX 14
-#define FLEX_GROW_SHIFT 6
-#define FLEX_GROW_MASK 0x40
+#define FLEX_GROW_SHIFT 5
+#define FLEX_GROW_MASK 0x20
 
 static inline css_error set_flex_grow(css_computed_style *style, uint8_t type,
 		css_fixed fixed)
@@ -1146,8 +1146,8 @@ static inline css_error set_flex_grow(css_computed_style *style, uint8_t type,
 #undef FLEX_GROW_MASK
 
 #define FLEX_SHRINK_INDEX 14
-#define FLEX_SHRINK_SHIFT 7
-#define FLEX_SHRINK_MASK 0x80
+#define FLEX_SHRINK_SHIFT 6
+#define FLEX_SHRINK_MASK 0x40
 
 static inline css_error set_flex_shrink(css_computed_style *style, uint8_t
 		type, css_fixed fixed)
@@ -1417,8 +1417,8 @@ static inline css_error set_line_height(css_computed_style *style, uint8_t
 #undef LINE_HEIGHT_MASK
 
 #define LIST_STYLE_IMAGE_INDEX 14
-#define LIST_STYLE_IMAGE_SHIFT 8
-#define LIST_STYLE_IMAGE_MASK 0x100
+#define LIST_STYLE_IMAGE_SHIFT 7
+#define LIST_STYLE_IMAGE_MASK 0x80
 
 static inline css_error set_list_style_image(css_computed_style *style, uint8_t
 		type, lwc_string *string)
@@ -1653,8 +1653,8 @@ static inline css_error set_min_width(css_computed_style *style, uint8_t type,
 #undef MIN_WIDTH_MASK
 
 #define MYOS_BOX_SHADOW_INDEX 14
-#define MYOS_BOX_SHADOW_SHIFT 9
-#define MYOS_BOX_SHADOW_MASK 0x200
+#define MYOS_BOX_SHADOW_SHIFT 8
+#define MYOS_BOX_SHADOW_MASK 0x100
 
 static inline css_error set_myos_box_shadow(css_computed_style *style, uint8_t
 		type, lwc_string *string)
@@ -1683,8 +1683,8 @@ static inline css_error set_myos_box_shadow(css_computed_style *style, uint8_t
 #undef MYOS_BOX_SHADOW_MASK
 
 #define MYOS_CORNER_RADIUS_INDEX 14
-#define MYOS_CORNER_RADIUS_SHIFT 10
-#define MYOS_CORNER_RADIUS_MASK 0x400
+#define MYOS_CORNER_RADIUS_SHIFT 9
+#define MYOS_CORNER_RADIUS_MASK 0x200
 
 static inline css_error set_myos_corner_radius(css_computed_style *style,
 		uint8_t type, lwc_string *string)
@@ -1713,8 +1713,8 @@ static inline css_error set_myos_corner_radius(css_computed_style *style,
 #undef MYOS_CORNER_RADIUS_MASK
 
 #define MYOS_GRADIENT_INDEX 14
-#define MYOS_GRADIENT_SHIFT 11
-#define MYOS_GRADIENT_MASK 0x800
+#define MYOS_GRADIENT_SHIFT 10
+#define MYOS_GRADIENT_MASK 0x400
 
 static inline css_error set_myos_gradient(css_computed_style *style, uint8_t
 		type, lwc_string *string)
@@ -1743,8 +1743,8 @@ static inline css_error set_myos_gradient(css_computed_style *style, uint8_t
 #undef MYOS_GRADIENT_MASK
 
 #define MYOS_GRID_AREAS_INDEX 14
-#define MYOS_GRID_AREAS_SHIFT 12
-#define MYOS_GRID_AREAS_MASK 0x1000
+#define MYOS_GRID_AREAS_SHIFT 11
+#define MYOS_GRID_AREAS_MASK 0x800
 
 static inline css_error set_myos_grid_areas(css_computed_style *style, uint8_t
 		type, lwc_string *string)
@@ -1773,8 +1773,8 @@ static inline css_error set_myos_grid_areas(css_computed_style *style, uint8_t
 #undef MYOS_GRID_AREAS_MASK
 
 #define MYOS_GRID_AUTO_INDEX 14
-#define MYOS_GRID_AUTO_SHIFT 13
-#define MYOS_GRID_AUTO_MASK 0x2000
+#define MYOS_GRID_AUTO_SHIFT 12
+#define MYOS_GRID_AUTO_MASK 0x1000
 
 static inline css_error set_myos_grid_auto(css_computed_style *style, uint8_t
 		type, lwc_string *string)
@@ -1803,8 +1803,8 @@ static inline css_error set_myos_grid_auto(css_computed_style *style, uint8_t
 #undef MYOS_GRID_AUTO_MASK
 
 #define MYOS_GRID_COLUMN_INDEX 14
-#define MYOS_GRID_COLUMN_SHIFT 14
-#define MYOS_GRID_COLUMN_MASK 0x4000
+#define MYOS_GRID_COLUMN_SHIFT 13
+#define MYOS_GRID_COLUMN_MASK 0x2000
 
 static inline css_error set_myos_grid_column(css_computed_style *style, uint8_t
 		type, lwc_string *string)
@@ -1833,8 +1833,8 @@ static inline css_error set_myos_grid_column(css_computed_style *style, uint8_t
 #undef MYOS_GRID_COLUMN_MASK
 
 #define MYOS_GRID_COLUMNS_INDEX 14
-#define MYOS_GRID_COLUMNS_SHIFT 15
-#define MYOS_GRID_COLUMNS_MASK 0x8000
+#define MYOS_GRID_COLUMNS_SHIFT 14
+#define MYOS_GRID_COLUMNS_MASK 0x4000
 
 static inline css_error set_myos_grid_columns(css_computed_style *style,
 		uint8_t type, lwc_string *string)
@@ -1863,8 +1863,8 @@ static inline css_error set_myos_grid_columns(css_computed_style *style,
 #undef MYOS_GRID_COLUMNS_MASK
 
 #define MYOS_GRID_ROW_INDEX 14
-#define MYOS_GRID_ROW_SHIFT 16
-#define MYOS_GRID_ROW_MASK 0x10000
+#define MYOS_GRID_ROW_SHIFT 15
+#define MYOS_GRID_ROW_MASK 0x8000
 
 static inline css_error set_myos_grid_row(css_computed_style *style, uint8_t
 		type, lwc_string *string)
@@ -1893,8 +1893,8 @@ static inline css_error set_myos_grid_row(css_computed_style *style, uint8_t
 #undef MYOS_GRID_ROW_MASK
 
 #define MYOS_GRID_ROWS_INDEX 14
-#define MYOS_GRID_ROWS_SHIFT 17
-#define MYOS_GRID_ROWS_MASK 0x20000
+#define MYOS_GRID_ROWS_SHIFT 16
+#define MYOS_GRID_ROWS_MASK 0x10000
 
 static inline css_error set_myos_grid_rows(css_computed_style *style, uint8_t
 		type, lwc_string *string)
@@ -1923,8 +1923,8 @@ static inline css_error set_myos_grid_rows(css_computed_style *style, uint8_t
 #undef MYOS_GRID_ROWS_MASK
 
 #define MYOS_JUSTIFY_ITEMS_INDEX 14
-#define MYOS_JUSTIFY_ITEMS_SHIFT 18
-#define MYOS_JUSTIFY_ITEMS_MASK 0x40000
+#define MYOS_JUSTIFY_ITEMS_SHIFT 17
+#define MYOS_JUSTIFY_ITEMS_MASK 0x20000
 
 static inline css_error set_myos_justify_items(css_computed_style *style,
 		uint8_t type, lwc_string *string)
@@ -1953,8 +1953,8 @@ static inline css_error set_myos_justify_items(css_computed_style *style,
 #undef MYOS_JUSTIFY_ITEMS_MASK
 
 #define MYOS_JUSTIFY_SELF_INDEX 14
-#define MYOS_JUSTIFY_SELF_SHIFT 19
-#define MYOS_JUSTIFY_SELF_MASK 0x80000
+#define MYOS_JUSTIFY_SELF_SHIFT 18
+#define MYOS_JUSTIFY_SELF_MASK 0x40000
 
 static inline css_error set_myos_justify_self(css_computed_style *style,
 		uint8_t type, lwc_string *string)
@@ -1983,8 +1983,8 @@ static inline css_error set_myos_justify_self(css_computed_style *style,
 #undef MYOS_JUSTIFY_SELF_MASK
 
 #define MYOS_OBJECT_FIT_INDEX 14
-#define MYOS_OBJECT_FIT_SHIFT 20
-#define MYOS_OBJECT_FIT_MASK 0x100000
+#define MYOS_OBJECT_FIT_SHIFT 19
+#define MYOS_OBJECT_FIT_MASK 0x80000
 
 static inline css_error set_myos_object_fit(css_computed_style *style, uint8_t
 		type, lwc_string *string)
@@ -2011,6 +2011,36 @@ static inline css_error set_myos_object_fit(css_computed_style *style, uint8_t
 #undef MYOS_OBJECT_FIT_INDEX
 #undef MYOS_OBJECT_FIT_SHIFT
 #undef MYOS_OBJECT_FIT_MASK
+
+#define MYOS_POINTER_INDEX 14
+#define MYOS_POINTER_SHIFT 20
+#define MYOS_POINTER_MASK 0x100000
+
+static inline css_error set_myos_pointer(css_computed_style *style, uint8_t
+		type, lwc_string *string)
+{
+	uint32_t *bits = &style->i.bits[MYOS_POINTER_INDEX];
+	
+	/* 1bit: t : type */
+	*bits = (*bits & ~MYOS_POINTER_MASK) | (((uint32_t)type & 0x1) <<
+			MYOS_POINTER_SHIFT);
+	
+	lwc_string *old_string = style->i.myos_pointer;
+	
+	if (string != NULL) {
+		style->i.myos_pointer = lwc_string_ref(string);
+	} else {
+		style->i.myos_pointer = NULL;
+	}
+	
+	if (old_string != NULL)
+		lwc_string_unref(old_string);
+	
+	return CSS_OK;
+}
+#undef MYOS_POINTER_INDEX
+#undef MYOS_POINTER_SHIFT
+#undef MYOS_POINTER_MASK
 
 #define MYOS_ROW_GAP_INDEX 14
 #define MYOS_ROW_GAP_SHIFT 21

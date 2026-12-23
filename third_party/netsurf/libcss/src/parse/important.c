@@ -128,6 +128,7 @@ void css__make_style_important(css_style *style)
 			case CSS_PROP_MYOS_BOX_SHADOW:
 			case CSS_PROP_MYOS_GRADIENT:
 			case CSS_PROP_MYOS_TEXT_OVERFLOW:
+			case CSS_PROP_MYOS_POINTER:
 				assert(BACKGROUND_IMAGE_URI ==
 				       (enum op_background_image)CUE_AFTER_URI);
 				assert(BACKGROUND_IMAGE_URI ==

@@ -140,8 +140,8 @@ static inline uint8_t get_background_color(const css_computed_style *style,
 #undef BACKGROUND_COLOR_MASK
 
 #define BACKGROUND_IMAGE_INDEX 14
-#define BACKGROUND_IMAGE_SHIFT 1
-#define BACKGROUND_IMAGE_MASK 0x2
+#define BACKGROUND_IMAGE_SHIFT 0
+#define BACKGROUND_IMAGE_MASK 0x1
 static inline uint8_t get_background_image_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[BACKGROUND_IMAGE_INDEX];
@@ -878,8 +878,8 @@ static inline uint8_t get_clip(
 #undef CLIP_MASK
 
 #define COLOR_INDEX 14
-#define COLOR_SHIFT 2
-#define COLOR_MASK 0x4
+#define COLOR_SHIFT 1
+#define COLOR_MASK 0x2
 static inline uint8_t get_color_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[COLOR_INDEX];
@@ -1166,8 +1166,8 @@ static inline uint8_t get_content(const css_computed_style *style, const
 #undef CONTENT_MASK
 
 #define COUNTER_INCREMENT_INDEX 14
-#define COUNTER_INCREMENT_SHIFT 3
-#define COUNTER_INCREMENT_MASK 0x8
+#define COUNTER_INCREMENT_SHIFT 2
+#define COUNTER_INCREMENT_MASK 0x4
 static inline uint8_t get_counter_increment_bits(const css_computed_style
 		*style)
 {
@@ -1195,8 +1195,8 @@ static inline uint8_t get_counter_increment(const css_computed_style *style,
 #undef COUNTER_INCREMENT_MASK
 
 #define COUNTER_RESET_INDEX 14
-#define COUNTER_RESET_SHIFT 4
-#define COUNTER_RESET_MASK 0x10
+#define COUNTER_RESET_SHIFT 3
+#define COUNTER_RESET_MASK 0x8
 static inline uint8_t get_counter_reset_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[COUNTER_RESET_INDEX];
@@ -1329,8 +1329,8 @@ static inline uint8_t get_empty_cells(const css_computed_style *style)
 #undef EMPTY_CELLS_MASK
 
 #define FILL_OPACITY_INDEX 14
-#define FILL_OPACITY_SHIFT 5
-#define FILL_OPACITY_MASK 0x20
+#define FILL_OPACITY_SHIFT 4
+#define FILL_OPACITY_MASK 0x10
 static inline uint8_t get_fill_opacity_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[FILL_OPACITY_INDEX];
@@ -1416,8 +1416,8 @@ static inline uint8_t get_flex_direction(const css_computed_style *style)
 #undef FLEX_DIRECTION_MASK
 
 #define FLEX_GROW_INDEX 14
-#define FLEX_GROW_SHIFT 6
-#define FLEX_GROW_MASK 0x40
+#define FLEX_GROW_SHIFT 5
+#define FLEX_GROW_MASK 0x20
 static inline uint8_t get_flex_grow_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[FLEX_GROW_INDEX];
@@ -1446,8 +1446,8 @@ static inline uint8_t get_flex_grow(const css_computed_style *style, css_fixed
 #undef FLEX_GROW_MASK
 
 #define FLEX_SHRINK_INDEX 14
-#define FLEX_SHRINK_SHIFT 7
-#define FLEX_SHRINK_MASK 0x80
+#define FLEX_SHRINK_SHIFT 6
+#define FLEX_SHRINK_MASK 0x40
 static inline uint8_t get_flex_shrink_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[FLEX_SHRINK_INDEX];
@@ -1820,8 +1820,8 @@ static inline uint8_t get_line_height(
 #undef LINE_HEIGHT_MASK
 
 #define LIST_STYLE_IMAGE_INDEX 14
-#define LIST_STYLE_IMAGE_SHIFT 8
-#define LIST_STYLE_IMAGE_MASK 0x100
+#define LIST_STYLE_IMAGE_SHIFT 7
+#define LIST_STYLE_IMAGE_MASK 0x80
 static inline uint8_t get_list_style_image_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[LIST_STYLE_IMAGE_INDEX];
@@ -2149,8 +2149,8 @@ static inline uint8_t get_min_width(const css_computed_style *style, css_fixed
 #undef MIN_WIDTH_MASK
 
 #define MYOS_BOX_SHADOW_INDEX 14
-#define MYOS_BOX_SHADOW_SHIFT 9
-#define MYOS_BOX_SHADOW_MASK 0x200
+#define MYOS_BOX_SHADOW_SHIFT 8
+#define MYOS_BOX_SHADOW_MASK 0x100
 static inline uint8_t get_myos_box_shadow_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[MYOS_BOX_SHADOW_INDEX];
@@ -2177,8 +2177,8 @@ static inline uint8_t get_myos_box_shadow(const css_computed_style *style,
 #undef MYOS_BOX_SHADOW_MASK
 
 #define MYOS_CORNER_RADIUS_INDEX 14
-#define MYOS_CORNER_RADIUS_SHIFT 10
-#define MYOS_CORNER_RADIUS_MASK 0x400
+#define MYOS_CORNER_RADIUS_SHIFT 9
+#define MYOS_CORNER_RADIUS_MASK 0x200
 static inline uint8_t get_myos_corner_radius_bits(const css_computed_style
 		*style)
 {
@@ -2206,8 +2206,8 @@ static inline uint8_t get_myos_corner_radius(const css_computed_style *style,
 #undef MYOS_CORNER_RADIUS_MASK
 
 #define MYOS_GRADIENT_INDEX 14
-#define MYOS_GRADIENT_SHIFT 11
-#define MYOS_GRADIENT_MASK 0x800
+#define MYOS_GRADIENT_SHIFT 10
+#define MYOS_GRADIENT_MASK 0x400
 static inline uint8_t get_myos_gradient_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[MYOS_GRADIENT_INDEX];
@@ -2234,8 +2234,8 @@ static inline uint8_t get_myos_gradient(const css_computed_style *style,
 #undef MYOS_GRADIENT_MASK
 
 #define MYOS_GRID_AREAS_INDEX 14
-#define MYOS_GRID_AREAS_SHIFT 12
-#define MYOS_GRID_AREAS_MASK 0x1000
+#define MYOS_GRID_AREAS_SHIFT 11
+#define MYOS_GRID_AREAS_MASK 0x800
 static inline uint8_t get_myos_grid_areas_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[MYOS_GRID_AREAS_INDEX];
@@ -2262,8 +2262,8 @@ static inline uint8_t get_myos_grid_areas(const css_computed_style *style,
 #undef MYOS_GRID_AREAS_MASK
 
 #define MYOS_GRID_AUTO_INDEX 14
-#define MYOS_GRID_AUTO_SHIFT 13
-#define MYOS_GRID_AUTO_MASK 0x2000
+#define MYOS_GRID_AUTO_SHIFT 12
+#define MYOS_GRID_AUTO_MASK 0x1000
 static inline uint8_t get_myos_grid_auto_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[MYOS_GRID_AUTO_INDEX];
@@ -2290,8 +2290,8 @@ static inline uint8_t get_myos_grid_auto(const css_computed_style *style,
 #undef MYOS_GRID_AUTO_MASK
 
 #define MYOS_GRID_COLUMN_INDEX 14
-#define MYOS_GRID_COLUMN_SHIFT 14
-#define MYOS_GRID_COLUMN_MASK 0x4000
+#define MYOS_GRID_COLUMN_SHIFT 13
+#define MYOS_GRID_COLUMN_MASK 0x2000
 static inline uint8_t get_myos_grid_column_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[MYOS_GRID_COLUMN_INDEX];
@@ -2318,8 +2318,8 @@ static inline uint8_t get_myos_grid_column(const css_computed_style *style,
 #undef MYOS_GRID_COLUMN_MASK
 
 #define MYOS_GRID_COLUMNS_INDEX 14
-#define MYOS_GRID_COLUMNS_SHIFT 15
-#define MYOS_GRID_COLUMNS_MASK 0x8000
+#define MYOS_GRID_COLUMNS_SHIFT 14
+#define MYOS_GRID_COLUMNS_MASK 0x4000
 static inline uint8_t get_myos_grid_columns_bits(const css_computed_style
 		*style)
 {
@@ -2347,8 +2347,8 @@ static inline uint8_t get_myos_grid_columns(const css_computed_style *style,
 #undef MYOS_GRID_COLUMNS_MASK
 
 #define MYOS_GRID_ROW_INDEX 14
-#define MYOS_GRID_ROW_SHIFT 16
-#define MYOS_GRID_ROW_MASK 0x10000
+#define MYOS_GRID_ROW_SHIFT 15
+#define MYOS_GRID_ROW_MASK 0x8000
 static inline uint8_t get_myos_grid_row_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[MYOS_GRID_ROW_INDEX];
@@ -2375,8 +2375,8 @@ static inline uint8_t get_myos_grid_row(const css_computed_style *style,
 #undef MYOS_GRID_ROW_MASK
 
 #define MYOS_GRID_ROWS_INDEX 14
-#define MYOS_GRID_ROWS_SHIFT 17
-#define MYOS_GRID_ROWS_MASK 0x20000
+#define MYOS_GRID_ROWS_SHIFT 16
+#define MYOS_GRID_ROWS_MASK 0x10000
 static inline uint8_t get_myos_grid_rows_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[MYOS_GRID_ROWS_INDEX];
@@ -2403,8 +2403,8 @@ static inline uint8_t get_myos_grid_rows(const css_computed_style *style,
 #undef MYOS_GRID_ROWS_MASK
 
 #define MYOS_JUSTIFY_ITEMS_INDEX 14
-#define MYOS_JUSTIFY_ITEMS_SHIFT 18
-#define MYOS_JUSTIFY_ITEMS_MASK 0x40000
+#define MYOS_JUSTIFY_ITEMS_SHIFT 17
+#define MYOS_JUSTIFY_ITEMS_MASK 0x20000
 static inline uint8_t get_myos_justify_items_bits(const css_computed_style
 		*style)
 {
@@ -2432,8 +2432,8 @@ static inline uint8_t get_myos_justify_items(const css_computed_style *style,
 #undef MYOS_JUSTIFY_ITEMS_MASK
 
 #define MYOS_JUSTIFY_SELF_INDEX 14
-#define MYOS_JUSTIFY_SELF_SHIFT 19
-#define MYOS_JUSTIFY_SELF_MASK 0x80000
+#define MYOS_JUSTIFY_SELF_SHIFT 18
+#define MYOS_JUSTIFY_SELF_MASK 0x40000
 static inline uint8_t get_myos_justify_self_bits(const css_computed_style
 		*style)
 {
@@ -2461,8 +2461,8 @@ static inline uint8_t get_myos_justify_self(const css_computed_style *style,
 #undef MYOS_JUSTIFY_SELF_MASK
 
 #define MYOS_OBJECT_FIT_INDEX 14
-#define MYOS_OBJECT_FIT_SHIFT 20
-#define MYOS_OBJECT_FIT_MASK 0x100000
+#define MYOS_OBJECT_FIT_SHIFT 19
+#define MYOS_OBJECT_FIT_MASK 0x80000
 static inline uint8_t get_myos_object_fit_bits(const css_computed_style *style)
 {
 	uint32_t bits = style->i.bits[MYOS_OBJECT_FIT_INDEX];
@@ -2487,6 +2487,34 @@ static inline uint8_t get_myos_object_fit(const css_computed_style *style,
 #undef MYOS_OBJECT_FIT_INDEX
 #undef MYOS_OBJECT_FIT_SHIFT
 #undef MYOS_OBJECT_FIT_MASK
+
+#define MYOS_POINTER_INDEX 14
+#define MYOS_POINTER_SHIFT 20
+#define MYOS_POINTER_MASK 0x100000
+static inline uint8_t get_myos_pointer_bits(const css_computed_style *style)
+{
+	uint32_t bits = style->i.bits[MYOS_POINTER_INDEX];
+	bits &= MYOS_POINTER_MASK;
+	bits >>= MYOS_POINTER_SHIFT;
+	
+	/* 1bit: t : type */
+	return (bits & 0x1);
+}
+static inline uint8_t get_myos_pointer(const css_computed_style *style,
+		lwc_string **string)
+{
+	uint32_t bits = style->i.bits[MYOS_POINTER_INDEX];
+	bits &= MYOS_POINTER_MASK;
+	bits >>= MYOS_POINTER_SHIFT;
+	
+	/* 1bit: t : type */
+	*string = style->i.myos_pointer;
+	
+	return (bits & 0x1);
+}
+#undef MYOS_POINTER_INDEX
+#undef MYOS_POINTER_SHIFT
+#undef MYOS_POINTER_MASK
 
 #define MYOS_ROW_GAP_INDEX 14
 #define MYOS_ROW_GAP_SHIFT 21

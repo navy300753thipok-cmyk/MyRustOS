@@ -4836,6 +4836,12 @@ layout_absolute(struct box *box,
 	}
 	box->width = width;
 	box->height = height;
+	if (height == AUTO && top != AUTO && bottom != AUTO && !box->object) { /* myos: the children may want to know */
+		box->height = containing_block->height - top - (margin[TOP] == AUTO ? 0 : margin[TOP]) - border[TOP].width - padding[TOP] -
+				padding[BOTTOM] - border[BOTTOM].width - (margin[BOTTOM] == AUTO ? 0 : margin[BOTTOM]) - bottom;
+		if (box->height < 0)
+			box->height = AUTO;
+	}
 
 	if (box->type == BOX_BLOCK || box->type == BOX_INLINE_BLOCK ||
 			box->object || box->flags & IFRAME) {

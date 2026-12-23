@@ -248,6 +248,7 @@ const stringmap_entry stringmap[LAST_KNOWN] = {
 	SMAP("-myos-box-shadow"),
 	SMAP("-myos-gradient"),
 	SMAP("-myos-text-overflow"),
+	SMAP("-myos-pointer"),
 
 	SMAP("inherit"),
 	SMAP("unset"),

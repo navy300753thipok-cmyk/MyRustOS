@@ -5,7 +5,7 @@ A Unix-like x86_64 operating system written from scratch in Rust, as a learning 
 
 - Kernel: preemptive multitasking, own heap, ring-3 programs with system calls, ATA/AHCI/NVMe/USB (xHCI) drivers with USB hubs, ext4 with a journal and whole-disk encryption (LUKS; Linux can open the disk), FAT32 and exFAT, signed updates of the OS itself
 - Users: login screen, Linux-style accounts, groups and file permissions, sudo
-- Desktop: windows, Dock, Files, Terminal, Text Editor, Task Manager, Settings, App Store (signed apps), Bluetooth keyboards, mice and headphones, sound (HD Audio, mixer, WAV/FLAC/MP3 music player), zip files, web downloads, Thai font and keyboard
+- Desktop: windows, Dock, Files, Terminal, Text Editor, Task Manager, Settings, App Store (signed apps), Bluetooth keyboards, mice and headphones, sound (HD Audio, mixer, WAV/FLAC/MP3/AAC music player, MP4 video player (H.264)), zip files, web downloads, Thai font and keyboard
 - Network: own TCP/IP stack, HTTPS (rustls), text browser, NetSurf with modern CSS and JavaScript (QuickJS), IPv6
 - Boots from BIOS (GRUB) and UEFI (own loader)
 
@@ -30,6 +30,9 @@ Trying it on a real PC: [docs/real-hardware.md](docs/real-hardware.md) (Thai). D
 | `third_party/quickjs` (QuickJS-ng) | MIT, see [its README](third_party/quickjs/README.md) |
 | `src/webp_tables.rs` (numbers of the VP8 and WebP standards, taken from the crate image 0.24.9) | MIT, text in the file |
 | `user/lua` (Lua 5.4.7) | MIT |
+| `src/aac_tables.rs` (numbers of the AAC standard, taken from Symphonia) | MPL 2.0, notice in the file |
+| `src/h264_tables.rs` (numbers of the H.264 standard, taken from openh264, Cisco) | BSD 2-clause, notice in the file |
+| `third_party/netsurf/myos/brotli.bin` (word list of RFC 7932, from Google's brotli) | MIT, notice in [its README](third_party/netsurf/README.md) |
 | `store/linux-tools-*.pkg` (BusyBox 1.38.0 and musl 1.2.6, built by Alpine Linux) | GPL v2 and MIT, see [the notices](third_party/linux-tools/LICENSES.txt) |
 | `src/font_thai.rs` (GNU Unifont) | GPL v2+ with font exception / OFL |
 | `src/font.rs` (SeaBIOS VGA font) | public domain |

@@ -411,6 +411,18 @@ static inline void layout_handle_box_sizing(
 	}
 }
 
+/* myos: position: absolute with both top and bottom: its height is known before its children are laid out */
+static inline bool layout_pinned(const struct box *box)
+{
+	css_fixed v = 0;
+	css_unit u = CSS_UNIT_PX;
+
+	return box->style != NULL && (css_computed_position(box->style) == CSS_POSITION_ABSOLUTE ||
+			css_computed_position(box->style) == CSS_POSITION_FIXED) &&
+		css_computed_top(box->style, &v, &u) == CSS_TOP_SET &&
+		css_computed_bottom(box->style, &v, &u) == CSS_BOTTOM_SET;
+}
+
 /**
  * Calculate width, height, and thickness of margins, paddings, and borders.
  *
@@ -530,7 +542,8 @@ static inline void layout_find_dimensions(
 					containing_block->height != AUTO &&
 					(css_computed_position(box->style) ==
 							CSS_POSITION_ABSOLUTE ||
-						cbhtype == CSS_HEIGHT_SET)) {
+						cbhtype == CSS_HEIGHT_SET ||
+						layout_pinned(containing_block))) {
 					/* Box is absolutely positioned or its
 					 * containing block has a valid
 					 * specified height.

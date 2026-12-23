@@ -55,6 +55,8 @@ The kernel is a separate program; it only runs netsurf.elf, like Linux runs a GP
 - `grid_myos.c/.h`, `paint_myos.c/.h` — CSS grid; round corners, shadows, gradients, see-through colours, object-fit.
 - `svgdraw_myos.c/.h`, `svg_myos.c/.h` — SVG pictures, as files and inside the page.
 - `font_myos.c`, `download_myos.c`, `menu_myos.h` — smooth text, downloads, the menus in the top bar.
+- `video_myos.c/.h` — `<video>` and `<audio>`: shows the pictures the kernel decodes (`src/media.rs`, system call 55). The API for scripts (HTMLMediaElement, Media Source Extensions) is in `modern.js`.
+- Upstream files changed for this and for web fonts, `:hover`, `:focus`, `::before`/`::after` text and `pointer-events`: `box_construct.c`, `box_special.c`, `interaction.c`, `layout.c`, `layout_internal.h`, `html.c`, `font.c`, `private.h`, `css.c`, `css/select.c`, `image.c`, `browser_window.c`, `plot_style.h`, `Element.bnd`, `Event.bnd`; libdom `element.c` (the list of classes follows the attribute), `event.c`/`node.c` (an event keeps its target alive); libcss: one more property, `-myos-pointer`.
 - `welcome.html` — our home page (replaces `res/welcome.html`).
 - `icons/` — toolbar pictures for the dark theme (drawn by `tools/art/netsurf.html`).
 - `host/` — getopt/unistd shims to build `convert_font` and nsgenbind on Windows; `nsgenbind_lexers.c` + `*-lexer.h` = hand-written scanners that replace flex.

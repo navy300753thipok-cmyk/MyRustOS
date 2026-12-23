@@ -102,6 +102,7 @@ style = {
     ('myos_box_shadow', 1, 'string'),
     ('myos_gradient', 1, 'string'),
     ('myos_text_overflow', 1, 'string'),
+    ('myos_pointer', 1, 'string'),
     ('margin_top', 2, 'length', 'CSS_MARGIN_SET'),
     ('margin_right', 2, 'length', 'CSS_MARGIN_SET'),
     ('margin_bottom', 2, 'length', 'CSS_MARGIN_SET'),

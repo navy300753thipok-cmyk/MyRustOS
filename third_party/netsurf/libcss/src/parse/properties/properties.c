@@ -173,7 +173,8 @@ const css_prop_handler property_handlers[LAST_PROP + 1 - FIRST_PROP] =
 	css__parse_myos_object_fit,
 	css__parse_myos_box_shadow,
 	css__parse_myos_gradient,
-	css__parse_myos_text_overflow
+	css__parse_myos_text_overflow,
+	css__parse_myos_pointer
 };
 
 /** Mapping from property bytecode index to bytecode unit class mask. */

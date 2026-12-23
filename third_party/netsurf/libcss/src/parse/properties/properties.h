@@ -511,6 +511,9 @@ css_error css__parse_myos_gradient(css_language *c,
 css_error css__parse_myos_text_overflow(css_language *c,
 		const parserutils_vector *vector, int32_t *ctx,
 		css_style *result);
+css_error css__parse_myos_pointer(css_language *c,
+		const parserutils_vector *vector, int32_t *ctx,
+		css_style *result);
 
 extern const uint32_t property_unit_mask[CSS_N_PROPERTIES];
 

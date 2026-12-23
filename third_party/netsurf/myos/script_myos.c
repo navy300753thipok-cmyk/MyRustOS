@@ -1772,6 +1772,15 @@ void myos_script_leave(duk_context *ctx)
 		if (j->page == p) j->dead = true;
 }
 
+/* the window is about to go: scripts that say goodbye may still ask how big it is, so they run first */
+void myos_script_leave_window(void *window)
+{
+	for (struct page *p = pages, *next; p != NULL; p = next) {
+		next = p->next;
+		if (p->bw == window) myos_script_leave(p->ctx);
+	}
+}
+
 struct later { struct later *next; struct page *page; dom_node *node; char type[16]; };
 static struct later *latest;
 
