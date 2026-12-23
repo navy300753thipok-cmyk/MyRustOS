@@ -83,4 +83,7 @@ void browser_window_scroll_callback(void *client_data,
  */
 void browser_window_handle_scrollbars(struct browser_window *bw);
 
+struct content_html_iframe;
+bool browser_window_add_iframe(struct browser_window *bw, struct content_html_iframe *cur); /* myos */
+
 #endif

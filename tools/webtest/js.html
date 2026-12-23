@@ -1,0 +1,60 @@
+<!doctype html><html lang=en><head><meta charset=utf-8><title>JS test</title>
+<script type=importmap>{"imports":{"mapped":"/js/map.js"}}</script>
+<script type=module src="js/a.js"></script>
+<script nomodule>window.old=true</script>
+<style>.fail{color:red}.ok{color:green} #box{width:200px;height:50px;padding:5px;border:2px solid;position:relative} :root{--v: 12px} #hidden{display:none;color:var(--v)}</style></head>
+<body onload="window.bodyLoad=true"><h1 id=t class="a b">JS</h1><div id=box data-user-id=5 data-x="y"><p class="first">one <b>two</b></p><p>three</p><!--c--></div><div id=hidden>x</div>
+<form id=f><input name=q value=1 required><input type=checkbox name=c checked><select name=s><option value=a>A<option value=b selected>B</select><button>Go</button></form>
+<my-el name=n></my-el><ul id=out></ul>
+<script>
+"use strict";
+window.order=[];
+const results=[]; const tests=[];
+const T=(n,f)=>tests.push([n,f]);
+const eq=(a,b)=>{a=typeof a==="string"?a:JSON.stringify(a);b=typeof b==="string"?b:JSON.stringify(b);if(a!==b)throw Error(a+" != "+b)};
+const $=s=>document.querySelector(s);
+T("es2023",()=>{class A{#x=1;static s=2;get x(){return this.#x}};const {a,...r}={a:1,b:2,c:3};eq([new A().x,A.s,r,[..."ab"].at(-1),null??5,({}).z?.y,[3,1].toSorted(),2n**64n+"",`t${1}`],[1,2,{b:2,c:3},"b",5,null,[1,3],"18446744073709551616","t1"])});
+T("query",()=>{eq(document.querySelectorAll("#box > p").length,2);eq($("#box p:nth-child(2)").textContent,"three");eq($("p:not(.first)").textContent,"three");eq($("[data-user-id='5']").id,"box");eq($("div:has(> p b)").id,"box");eq($("h1.a.b").matches(".b, .z"),true);eq($("b").closest("div").id,"box");let e;try{$("p:::")}catch(x){e=x.name}eq(e,"SyntaxError")});
+T("dataset",()=>{const d=$("#box").dataset;eq(d.userId,"5");d.fooBar="q";eq($("#box").getAttribute("data-foo-bar"),"q");eq(Object.keys(d),["userId","x","fooBar"]);delete d.fooBar;eq("fooBar" in d,false)});
+T("html",()=>{const d=document.createElement("div");d.innerHTML="<p a='1'>x &amp; <br><i>y</i></p>";eq(d.innerHTML,'<p a="1">x &amp; <br><i>y</i></p>');d.insertAdjacentHTML("beforeend","<tr><td>1</td></tr>");d.append("t",document.createElement("hr"));d.prepend(document.createComment("k"));eq(d.childNodes[0].nodeType,8);eq(d.lastElementChild.tagName,"HR");d.firstElementChild.remove();eq(d.querySelector("i"),null)});
+T("table row",()=>{const d=document.createElement("tbody");d.innerHTML="<tr><td>1</td><td>2</td></tr>";eq(d.querySelectorAll("td").length,2)});
+T("classList",()=>{const c=$("#t").classList;c.add("x","y");c.remove("a");eq(c.toggle("z"),true);eq([...c],["b","x","y","z"]);eq($("#t").className,"b x y z");eq(c.contains("x"),true);eq(c.length,4)});
+T("template",()=>{const t=document.createElement("template");t.innerHTML="<b>1</b><b>2</b>";eq(t.content.childNodes.length,2);eq(document.importNode(t.content,true).childNodes.length,2);eq(t.innerHTML,"<b>1</b><b>2</b>")});
+T("events",()=>{let log=[];const b=$("b"),d=$("#box");d.addEventListener("hey",e=>log.push("d"+e.detail.n+e.target.nodeName+(e.currentTarget===d)));b.addEventListener("hey",e=>{log.push("b");},{once:true});b.dispatchEvent(new CustomEvent("hey",{bubbles:true,detail:{n:1}}));b.dispatchEvent(new CustomEvent("hey",{bubbles:true,detail:{n:2}}));eq(log,["b","d1Btrue","d2Btrue"]);const r=new Event("q",{cancelable:true});b.addEventListener("q",e=>e.preventDefault());eq(b.dispatchEvent(r),false);const t=new EventTarget();let k=0;t.addEventListener("z",{handleEvent(){k++}});t.dispatchEvent(new Event("z"));eq(k,1);eq(new MouseEvent("click",{clientX:4}).clientX,4)});
+T("signal",()=>{const a=new AbortController();let n=0;$("b").addEventListener("s",()=>n++,{signal:a.signal});$("b").dispatchEvent(new Event("s"));a.abort();$("b").dispatchEvent(new Event("s"));eq(n,1)});
+T("click()",()=>{let n=0;const b=$("form button");$("#f").addEventListener("submit",e=>{n++;e.preventDefault()});b.click();eq(n,1);const c=$("[name=c]");c.click();eq(c.checked,false);c.click();eq(c.checked,true)});
+T("proto",()=>{const f=$("#f"),p=Object.getPrototypeOf(f);eq([f.constructor.name,p===HTMLFormElement.prototype,"elements" in f,typeof f.requestSubmit,typeof f.elements],["HTMLFormElement",true,true,"function","object"])});
+T("form",()=>{eq([...new FormData($("#f"))],[["q","1"],["c","on"],["s","b"]]);eq($("#f").elements.q.value,"1");eq($("select").value,"b");$("select").value="a";eq($("select").selectedIndex,0);eq($("#f").checkValidity(),true)});
+T("url",()=>{const u=new URL("../x?a=1&b=%20#h","http://e.com/p/q/r");eq(u.href,"http://e.com/p/x?a=1&b=%20#h");u.searchParams.set("a","é");eq(u.search,"?a=%C3%A9&b=+");eq(new URL("https://a.b:443/").host,"a.b");eq(URL.canParse("nope"),false);eq(location.pathname,"/js.html");eq([...new URLSearchParams({a:1,b:2})].length,2)});
+T("mutation",async()=>{const log=[];const o=new MutationObserver(l=>log.push(...l.map(r=>r.type)));o.observe($("#box"),{childList:true,attributes:true,subtree:true});$("#box").setAttribute("k","1");$("p").appendChild(document.createTextNode("!"));await 0;await 0;await 0;eq(log,["attributes","childList"]);o.disconnect()});
+T("custom element",()=>{let log=[];customElements.define("my-el",class extends HTMLElement{static observedAttributes=["name"];constructor(){super();log.push("c")}connectedCallback(){log.push("in");this.textContent="made"}disconnectedCallback(){log.push("out")}attributeChangedCallback(n,a,b){log.push(n+a+b)}});const e=$("my-el");eq(e.textContent,"made");e.setAttribute("name","m");e.remove();eq(log,["c","namenulln","in","namenm","out"]);eq(document.createElement("my-el") instanceof HTMLElement,true)});
+T("fetch",async()=>{const r=await fetch("js/data.json");eq(r.ok,true);const j=await r.json();eq(j.hello,"สวัสดี");eq((await fetch("nothing-here")).status,404);const a=new AbortController();const p=fetch("js/data.json",{signal:a.signal});a.abort();let n;try{await p}catch(e){n=e.name}eq(n,"AbortError")});
+T("cors",async()=>{let n;try{await fetch("http://10.0.2.2:8095/x")}catch(e){n=e.name}eq(n,"TypeError");eq((await fetch("http://10.0.2.2:8095/x",{mode:"no-cors"})).type,"opaque");Headers.prototype.get2=1});
+T("xhr",()=>new Promise((y,n)=>{const x=new XMLHttpRequest();x.open("GET","js/data.json");x.responseType="json";x.onload=()=>{try{eq(x.status,200);eq(x.response.n,[1,2]);y()}catch(e){n(e)}};x.onerror=n;x.send()}));
+T("storage",()=>{localStorage.setItem("a","1");localStorage.b="2";eq(localStorage.getItem("b"),"2");eq(Object.keys(localStorage).sort(),["a","b"]);localStorage.removeItem("a");eq(localStorage.a===undefined,true)});
+T("storage2",()=>{eq(localStorage.length,1);sessionStorage.x=1;eq(sessionStorage.x,"1")});
+T("layout",async()=>{const r=$("#box").getBoundingClientRect();eq([r.width,r.height],[214,64]);eq($("#box").offsetWidth,214);eq($("#box").clientWidth,210);const s=getComputedStyle($("#box"));eq([s.position,s.paddingLeft,s.display,s.getPropertyValue("--v")],["relative","5px","block","12px"]);eq(getComputedStyle($("#hidden")).display,"none")});
+T("style",()=>{const e=$("#t");e.style.color="green";e.style.setProperty("--q","1");eq(e.getAttribute("style"),"color: green; --q: 1;");eq(e.style.color,"green");e.style.cssText="";});
+T("media",()=>{eq(matchMedia("(min-width: 100px)").matches,true);eq(matchMedia("(max-width: 100px)").matches,false);eq(matchMedia("(prefers-color-scheme: dark)").matches,false);eq(CSS.supports("display","grid"),true)});
+T("module",async()=>{eq(window.moduleResult,"defc,b,late,c,mapped!,true");eq(await window.dyn,"dync");eq(window.moduleDCL,true);eq("old" in window,false)});
+T("dynamic import",async()=>{const m=await import("./js/sub/c.js");eq(m.c,"c");let n;try{await import("./js/none.js")}catch(e){n=e.name}eq(n,"TypeError")});
+T("script onload",()=>new Promise((y,n)=>{const s=document.createElement("script");s.src="js/plain.js";s.onload=()=>{try{eq(window.order,["dynamic"]);y()}catch(e){n(e)}};s.onerror=()=>n(Error("onerror"));document.head.append(s)}));
+T("script onerror",()=>new Promise((y,n)=>{const s=document.createElement("script");s.src="js/none.js";s.onload=()=>n(Error("load"));s.onerror=()=>y();document.head.append(s)}));
+T("load events",()=>{eq([window.bodyLoad,document.readyState,document.title],[true,"complete","JS test"])});
+T("text",()=>{const b=new TextEncoder().encode("ก€");eq([...b],[224,184,129,226,130,172]);eq(new TextDecoder().decode(b),"ก€");eq(btoa("abc"),"YWJj");eq(crypto.getRandomValues(new Uint8Array(4)).length,4);eq(crypto.randomUUID().length,36);eq(structuredClone(new Map([[1,{a:[1]}]])).get(1).a,[1])});
+T("blob",async()=>{eq(await new Blob(["a","b"]).text(),"ab");eq(await (await fetch(URL.createObjectURL(new Blob(["zz"])))).text(),"zz")});
+T("raf",()=>new Promise(y=>requestAnimationFrame(t=>y(eq(typeof t,"number")))));
+T("walker",()=>{const w=document.createTreeWalker($("#box"),NodeFilter.SHOW_TEXT);let n=0;while(w.nextNode())n++;eq(n>=3,true)});
+T("history",()=>{history.pushState({a:1},"","/js.html?z=1");eq(location.search,"?z=1");eq(history.state,{a:1});let n;try{history.pushState(null,"","http://evil.com/")}catch(e){n=e.name}eq(n,"SecurityError")});
+T("illegal",()=>{let n=0;const ev=new Event("x");for(const f of[()=>Node.prototype.appendChild.call(ev,document.body),()=>Object.getOwnPropertyDescriptor(Node.prototype,"firstChild").get.call(ev),()=>Element.prototype.matches.call(ev,"p"),()=>{Object.setPrototypeOf(ev,Node.prototype);ev.firstChild},()=>document.body.appendChild(ev),()=>new HTMLElement(),()=>window.__myos.go("x")])try{f()}catch(e){n++}eq(n,7)});
+T("jsonp name",()=>{eq(document.cookie.includes("k="),false);document.cookie="k=v";eq(document.cookie,"k=v");document.cookie="k=;max-age=0"});
+T("observers",()=>new Promise(y=>{new IntersectionObserver((l,o)=>{o.disconnect();eq(l[0].isIntersecting,true);y()}).observe($("#box"))}));
+T("inline handler",()=>{const d=document.createElement("div");d.innerHTML='<a id=q9 onclick="window.hit=this.id+event.type;return false">x</a>';document.body.append(d);$("#q9").click();eq(window.hit,"q9click");d.remove()});
+T("intl",()=>{eq((1234.5).toFixed(2),"1234.50");eq((12345.678).toLocaleString(),"12,345.678");eq(new Date(0).toISOString(),"1970-01-01T00:00:00.000Z");eq(new Intl.NumberFormat("en",{style:"currency",currency:"THB"}).format(1234.5),"฿1,234.50");eq(new Date(0).toLocaleDateString("en",{month:"short",day:"numeric",year:"numeric"}),"Jan 1, 1970");eq(new Date(3600000*13).toLocaleTimeString(),"1:00:00 PM");eq(new Intl.RelativeTimeFormat("en").format(-3,"day"),"3 days ago")});
+async function go(){ const out=$("#out"); let bad=0,html="",text="";
+ for(const [n,f] of tests){let r="ok";try{await Promise.race([f(),new Promise((_,no)=>setTimeout(()=>no(Error("timeout")),4000))])}catch(e){r=String(e&&e.message||e)+" "+String(e&&e.stack||"").split("\n")[0];bad++}
+  html+=`<li class=${r==="ok"?"ok":"fail"}>${n}: ${r.replace(/</g,"&lt;")}</li>`;text+=n+": "+r+"\n"}
+ out.innerHTML=html;$("#t").textContent=bad+" of "+tests.length+" failed";
+ fetch("http://10.0.2.2:8095/js",{method:"POST",mode:"no-cors",body:text+bad+" of "+tests.length+" failed\n"});}
+addEventListener("load",()=>setTimeout(go,600));
+</script></body></html>

@@ -1,0 +1,19 @@
+<!doctype html><meta charset=utf-8><title>UI</title><style>body{margin:0}*{box-sizing:border-box}.r{height:40px;display:block}</style>
+<div class=r><input id=a style="width:300px;height:30px"></div>
+<div class=r><label for=c style="display:inline-block;width:200px">label</label><input type=checkbox id=c></div>
+<div class=r><details id=d><summary>more</summary>inside</details></div>
+<form id=f class=r action=never><input name=x id=x style="width:200px"><button id=go>Send</button></form>
+<div class=r id=menu style="background:#ddd;width:200px">hover</div>
+<div class=r id=dyn></div><div class=r><a id=h href="#there" style="display:inline-block;width:200px">hash</a></div><pre id=log></pre>
+<script>
+const log=[],$=i=>document.getElementById(i);const L=(...a)=>{log.push(a.join(" "));$("log").textContent=log.slice(-6).join("\n");clearTimeout(L.t);L.t=setTimeout(()=>fetch("http://10.0.2.2:8095/js",{method:"POST",mode:"no-cors",body:log.join("\n")+"\n"}),200)};
+for(const t of ["focus","blur","input","change","keydown"])$("a").addEventListener(t,e=>L(t,e.target.value,e.key||""));document.addEventListener("keydown",e=>L("KEY",e.key,e.target.nodeName));
+$("c").onchange=e=>L("check",e.target.checked);
+$("f").onsubmit=e=>{e.preventDefault();L("submit",new URLSearchParams(new FormData(e.target)),e.submitter&&e.submitter.id)};
+$("menu").addEventListener("mouseenter",()=>L("enter"));$("menu").addEventListener("mouseleave",()=>L("leave"));
+$("dyn").innerHTML='<form><input id=dx name=y style="width:200px"><button>OK</button></form>';
+$("dyn").firstChild.addEventListener("submit",e=>{e.preventDefault();L("dyn submit",$("dx").value)});
+addEventListener("hashchange",()=>L("hash",location.hash));addEventListener("resize",()=>L("resize",innerWidth>0));
+document.addEventListener("click",e=>L("click",e.target.id||e.target.nodeName,e.clientX,e.clientY,document.activeElement.id));
+setTimeout(()=>{L("loop starts");const t=Date.now();try{while(true);}finally{L("never")}},35000);
+</script>

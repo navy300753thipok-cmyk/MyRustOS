@@ -8,7 +8,9 @@
  * between two rebuilds grows with their cost, so a busy page cannot eat the whole CPU.
  *
  * Kept over a rebuild: form controls (typed text, caret, focus) and fetched images.
- * Not handled: pages with frames, iframes or embedded HTML objects (they stay as loaded),
+ * Iframes keep their browser windows: each is given the new box of the same address. When there were none
+ * yet, the ones a script added get theirs now; later there is room for 16 more.
+ * Not handled: pages with frames or embedded HTML objects (they stay as loaded),
  * because browser windows point into their box trees.
  */
 #include <nsutils/time.h>
@@ -20,10 +22,15 @@
 #include "utils/talloc.h"
 #include "utils/nsurl.h"
 #include "netsurf/content.h"
+#include "netsurf/browser_window.h"
+#include "netsurf/mouse.h"
+#include "netsurf/window.h"
 #include "netsurf/misc.h"
 #include "content/hlcache.h"
 #include "content/textsearch.h"
 #include "css/select.h"
+#include "desktop/browser_private.h"
+#include "desktop/frames.h"
 #include "desktop/gui_internal.h"
 #include "desktop/selection.h"
 #include "desktop/textarea.h"
@@ -31,6 +38,8 @@
 #include "html/private.h"
 #include "html/box.h"
 #include "html/box_construct.h"
+#include "html/box_inspect.h"
+#include "html/box_manipulate.h"
 #include "html/css.h"
 #include "html/form_internal.h"
 #include "html/imagemap.h"
@@ -112,6 +121,67 @@ static void free_object(html_content *c, struct content_html_object *o)
 	c->num_objects--;
 }
 
+/* the windows of the iframes point at boxes: show them the new ones. old = the list they were made from */
+static void move_iframes(html_content *c, struct content_html_iframe *old)
+{
+	struct browser_window *bw = c->bw;
+	struct content_html_iframe *cur;
+
+	if (bw == NULL || bw->iframes == NULL)
+		return;
+	for (int i = 0; i < bw->iframe_count; i++) {
+		struct browser_window *w = &bw->iframes[i];
+		struct box *box = NULL;
+		nsurl *want = NULL;
+
+		for (cur = old; cur != NULL; cur = cur->next)
+			if (cur->box == w->box)
+				want = cur->url;
+		for (cur = c->iframe; cur != NULL && want != NULL; cur = cur->next) {
+			if (cur->box->iframe == NULL && cur->url != NULL &&
+			    nsurl_compare(cur->url, want, NSURL_COMPLETE)) {
+				box = cur->box;
+				break;
+			}
+		}
+		if (box == NULL) { /* taken out of the page: a box that is nowhere */
+			box = box_create(NULL, NULL, false, NULL, NULL, NULL, NULL, c->bctx);
+			if (box == NULL)
+				abort();
+			box->type = BOX_NONE;
+			box->width = box->height = 0;
+			box->parent = c->layout;
+		}
+		w->box = box;
+		box->iframe = w;
+	}
+}
+
+/* after the layout: where the iframes are now */
+static void place_iframes(html_content *c)
+{
+	struct browser_window *bw = c->bw;
+	struct rect r;
+
+	if (bw == NULL || bw->current_content == NULL ||
+	    hlcache_handle_get_content(bw->current_content) != &c->base)
+		return;
+	if (bw->iframes == NULL) {
+		if (c->iframe != NULL && c->base.status == CONTENT_STATUS_DONE)
+			browser_window_create_iframes(bw);
+		return;
+	}
+	for (int i = 0; i < bw->iframe_count; i++) {
+		box_bounds(bw->iframes[i].box, &r);
+		browser_window_set_position(&bw->iframes[i], r.x0, r.y0);
+		browser_window_set_dimensions(&bw->iframes[i], r.x1 - r.x0, r.y1 - r.y0);
+	}
+	browser_window_recalculate_iframes(bw);
+	for (struct content_html_iframe *cur = c->iframe; cur != NULL; cur = cur->next)
+		if (cur->box->iframe == NULL && !browser_window_add_iframe(bw, cur))
+			break;
+}
+
 static void relayout(void *p)
 {
 	html_content *c = p;
@@ -119,6 +189,7 @@ static void relayout(void *p)
 	dom_node *root = NULL;
 	css_select_ctx *new_ctx = NULL, *old_ctx;
 	int *old_bctx;
+	struct content_html_iframe *old_iframe;
 	struct box *old_layout;
 	struct content_html_object *o, *next, *keep = NULL;
 	struct form *f;
@@ -126,7 +197,7 @@ static void relayout(void *p)
 	int caret = 0;
 
 	c->relayout_pending = false;
-	if (c->aborted || c->frameset != NULL || c->iframe != NULL || has_html_object(c))
+	if (c->aborted || c->frameset != NULL || has_html_object(c))
 		return;
 	/* not now: still loading, or the user is in the middle of something that points at boxes */
 	if ((c->base.status != CONTENT_STATUS_READY && c->base.status != CONTENT_STATUS_DONE) ||
@@ -173,6 +244,8 @@ static void relayout(void *p)
 	old_ctx = c->select_ctx;
 	old_bctx = c->bctx;
 	old_layout = c->layout;
+	old_iframe = c->iframe;
+	c->iframe = NULL;
 	c->select_ctx = new_ctx;
 	c->bctx = NULL;
 	for (o = c->object_list, c->object_list = NULL; o != NULL; o = next) {
@@ -210,6 +283,7 @@ static void relayout(void *p)
 		/* out of memory: keep showing the old page, and keep both trees alive */
 		if (c->bctx != NULL)
 			talloc_steal(old_bctx, c->bctx);
+		c->iframe = old_iframe;
 		c->bctx = old_bctx;
 		c->layout = old_layout;
 		while ((o = c->relayout_objects) != NULL) {
@@ -229,10 +303,9 @@ static void relayout(void *p)
 	imagemap_destroy(c);
 	c->imagemaps = NULL;
 	imagemap_extract(c);
-	if (c->iframe != NULL) { /* added by the script: no browser window was made for it */
-		html_destroy_iframe(c->iframe);
-		c->iframe = NULL;
-	}
+	move_iframes(c, old_iframe);
+	if (old_iframe != NULL)
+		html_destroy_iframe(old_iframe);
 
 	/* move focus and selection to the new boxes */
 	if (c->focus_type == HTML_FOCUS_TEXTAREA) {
@@ -260,6 +333,7 @@ static void relayout(void *p)
 	talloc_free(old_bctx);
 
 	content__reformat(&c->base, false, c->base.available_width, c->base.available_height);
+	place_iframes(c);
 	if (focus != NULL && focus->data.text.ta != NULL)
 		textarea_set_caret(focus->data.text.ta, caret);
 	if (c->base.status == CONTENT_STATUS_READY && c->base.active == 0)

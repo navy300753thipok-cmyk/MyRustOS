@@ -28,7 +28,7 @@ struct hidden { struct hidden *next; char *name; JSValue symbol; JSAtom atom; };
 
 struct myos_js_engine {
 	JSRuntime *rt;
-	JSClassID host_class;
+	JSClassID host_class, names_class;
 	void *udata;
 	bool (*too_long)(void *udata);
 	struct hidden *names[BUCKETS];
@@ -48,6 +48,7 @@ struct myos_js {
 	void *dying;		/* private data of the object that is being freed */
 	const char **strings;	/* C copies of strings, freed when the frame that asked for them ends */
 	int string_count, string_room, string_base;
+	bool (*find_name)(duk_context *ctx, const char *name);
 	struct kind *kinds;
 	int kind_count, window_kind;
 };
@@ -116,6 +117,33 @@ static void rejection(JSContext *js, JSValueConst promise, JSValueConst reason, 
 	}
 }
 
+/* <p id="total"> can be called "total" in a script. An object in the prototype chain of the window that has these */
+static int names_get(JSContext *js, JSPropertyDescriptor *d, JSValueConst obj, JSAtom prop)
+{
+	duk_context *ctx = JS_GetContextOpaque(js);
+	(void)obj;
+	if (ctx == NULL || ctx->find_name == NULL || JS_AtomGetKind(js, prop) != JS_ATOM_KIND_STRING || __JS_AtomIsTaggedInt(prop))
+		return 0;
+	const char *name = JS_AtomToCString(js, prop);
+	if (name == NULL)
+		return -1;
+	bool found = ctx->find_name(ctx, name);
+	JS_FreeCString(js, name);
+	if (!found)
+		return 0;
+	JSValue v = ctx->stack[--ctx->top];
+	if (d != NULL) {
+		d->flags = JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE;
+		d->value = v;
+		d->getter = d->setter = JS_UNDEFINED;
+	} else {
+		JS_FreeValue(js, v);
+	}
+	return 1;
+}
+static JSClassExoticMethods names_methods = { .get_own_property = names_get };
+static const JSClassDef names_def = { "WindowProperties", .exotic = &names_methods };
+
 struct myos_js_engine *myos_js_engine_new(void *udata, bool (*too_long)(void *udata))
 {
 	struct myos_js_engine *e = calloc(1, sizeof(*e));
@@ -133,6 +161,8 @@ struct myos_js_engine *myos_js_engine_new(void *udata, bool (*too_long)(void *ud
 	JS_SetRuntimeOpaque(e->rt, e);
 	JS_NewClassID(e->rt, &e->host_class);
 	JS_NewClass(e->rt, e->host_class, &def);
+	JS_NewClassID(e->rt, &e->names_class);
+	JS_NewClass(e->rt, e->names_class, &names_def);
 	JS_SetMaxStackSize(e->rt, 3 << 20); /* our programs have 8 MB */
 	JS_SetInterruptHandler(e->rt, interrupt, e);
 	JS_SetCanBlock(e->rt, false);
@@ -452,6 +482,17 @@ void myos_js_seal(duk_context *ctx)
 		}
 		JS_FreePropertyEnum(js, names, n);
 	}
+}
+
+void myos_js_names(duk_context *ctx, bool (*find)(duk_context *ctx, const char *name))
+{
+	if (ctx->window_kind < 0)
+		return;
+	JSObject *window = ctx->kinds[ctx->window_kind].proto;
+	JSValue names = JS_NewObjectProtoClass(ctx->js, window->shape->proto != NULL ? JS_MKPTR(JS_TAG_OBJECT, window->shape->proto) : JS_NULL, ctx->engine->names_class);
+	JS_SetPrototype(ctx->js, JS_MKPTR(JS_TAG_OBJECT, window), names);
+	JS_FreeValue(ctx->js, names);
+	ctx->find_name = find;
 }
 
 void *myos_js_private(duk_context *ctx, duk_idx_t idx, const char *proto_name)

@@ -27,7 +27,8 @@ From `https://codeload.github.com/netsurf-browser/<name>/tar.gz/refs/tags/releas
 
 Each package keeps its own `COPYING` / `LICENSE.md`.
 
-JavaScript engine: Duktape (MIT, `netsurf/content/handlers/javascript/duktape/duktape.c`), shipped inside the NetSurf release.
+JavaScript engine: QuickJS-ng (MIT, `third_party/quickjs`), since 2026-12-23. Duktape, which NetSurf ships with, is taken out of this folder;
+NetSurf's bindings still use Duktape's API, which `myos/js_myos.c` provides on top of QuickJS.
 
 **GPL note:** `netsurf.elf` is NetSurf (GPL v2) linked with our libc and the MIT libraries, so that program as a whole is GPL v2:
 anyone who gets `netsurf.elf` must be able to get its source (all of it is in this folder + `user/libc` + `tools/build_netsurf.py`).
@@ -43,6 +44,15 @@ The kernel is a separate program; it only runs netsurf.elf, like Linux runs a GP
 - `relayout_myos.c` — lays the page out again after a script changed the DOM (upstream NetSurf lays out once, so nothing a script did later was visible). Keeps form controls, focus and fetched images; several changes share one relayout; the pause between two grows with their cost.
 - `thai_myos.c`, `thai_myos.h` — Thai text: marks take no width, and where a line of Thai may end (rules, no dictionary).
 - `address_myos.c` — address bar: words become a web search (FrogFind), Thai addresses are shown in Thai.
+- `js_myos.c` — Duktape's API on top of QuickJS: every page is a context of its own; objects of the page carry a C pointer scripts cannot reach, and a table made before any script runs decides which browser function may touch which object.
+- `modern.js` — today's browser API, written in JavaScript on top of NetSurf's bindings: fetch, XMLHttpRequest, custom elements, shadow roots (as a child with scoped styles), MutationObserver, URL, storage, history, events, Intl (English) ...
+- `script_myos.c/.h` — the C half of it: loading with the rules between sites (CORS, cookies, redirects), modules and import maps, boxes and styles, events, address bar.
+- `selector_myos.c/.h` — CSS selectors for `querySelector()` and `matches()`.
+- `css_myos.c/.h` — rewrites modern CSS into what LibCSS understands (`@layer`, nesting, `:is()`, `calc()`, `oklch()`, media ranges, logical properties ...).
+- `csspage_myos.c/.h` — custom properties (`var()`): style sheets that use them are written again for each page.
+- `grid_myos.c/.h`, `paint_myos.c/.h` — CSS grid; round corners, shadows, gradients, see-through colours, object-fit.
+- `svgdraw_myos.c/.h`, `svg_myos.c/.h` — SVG pictures, as files and inside the page.
+- `font_myos.c`, `download_myos.c`, `menu_myos.h` — smooth text, downloads, the menus in the top bar.
 - `welcome.html` — our home page (replaces `res/welcome.html`).
 - `icons/` — toolbar pictures for the dark theme (drawn by `tools/art/netsurf.html`).
 - `host/` — getopt/unistd shims to build `convert_font` and nsgenbind on Windows; `nsgenbind_lexers.c` + `*-lexer.h` = hand-written scanners that replace flex.
@@ -87,13 +97,23 @@ JavaScript (2026-12-22), all marked `myos` in the source:
 - `netsurf/content/handlers/html/` — hooks for the relayout: `html.c`, `private.h`, `html.h`, `dom_event.c`, `css.c`, `object.c`, `forms.c`, `form.c`, `form_internal.h`, `box_special.c`, `box_textarea.c`, `box_construct.c/.h`, `box_manipulate.c`; also `../css/select.c/.h` and `desktop/textarea.c/.h`.
 - `box.h`, `box_construct.c`, `interaction.c` — a click on text goes to the element the text is in (was the enclosing block, so `onclick` on links never ran); `preventDefault()` / `return false` stops links and form buttons.
 - `javascript/duktape/HTMLElement.bnd` + `generics.js` — `element.style` reads and writes the `style` attribute (was an empty dummy).
-- `javascript/duktape/duk_custom.h` — `Date.now()` in milliseconds.
+
+Modern pages (2026-12-23), marked `myos` in the source:
+
+- `libcss/` — 15 properties of our own (`-myos-*`, text values): `src/parse/properties/myos_text.c`, `src/select/properties/myos_text.c`, `css_computed_myos_text()`, `select_config.py` and the files it generates.
+- `libdom/src/utils/validate.c` — attribute names follow HTML, not XML (`@click`, `.value`); `src/events/dispatch.c` — changing text that is in no element crashed.
+- `netsurf/content/handlers/css/` (`css.c/.h`, `utils.h`), `html/css.c`, `html/layout.c`, `layout_flex.c`, `redraw.c`, `box_construct.c`, `box_inspect.c`, `box_special.c`, `image/image.c`, `frontends/framebuffer/framebuffer.c` — grid, `gap`, `order`, `justify-content`, `display: contents`, closed `<details>`, painting, inline SVG, `srcset`; `<style>` in a template or taken out of the page no longer counts; `res/default.css` knows younger elements.
+- `html/script.c`, `html/html.c`, `html/dom_event.c` — modules, import maps, `nomodule`, load/error events; async scripts no longer hold up the first display.
+- `html/interaction.c`, `box_textarea.c`, `form.c`, `object.c` — mouse, key, focus, input, change and submit events.
+- `desktop/frames.c/.h`, `browser_private.h` — iframes survive a relayout, and scripts can add some.
+- `javascript/duktape/` — `dukky.c` (one context per page), `duktape.h` (now ours), `generics.js` (written again), `Window.bnd`, `Console.bnd`; `EventTarget.bnd`: a second listener replaced the first and none could be removed; several `.bnd` files and `nsgenbind/src/duk-libdom-generated.c`: text with letters beyond ASCII was cut short. `polyfill.js` and `duk_*.h` are gone.
 
 ## JavaScript: what works and what does not
 
-Works: ES5 + a few ES6 parts (Duktape), DOM changes, innerHTML, document.write while loading, events, timers, `element.style`.
-A script that runs longer than 10 seconds is stopped; the page freezes until then.
+Works: ES2023 with modules and `import()`, `fetch`, XMLHttpRequest, promises, custom elements, observers, `localStorage` (one file per site in
+`~/.netsurf/storage`), history, forms and their events, iframes. Sites checked: GitHub, MDN, BBC News, Wikipedia, DuckDuckGo, react.dev, vuejs.org, python.org.
+A script that runs longer than 10 seconds is stopped; the page freezes until then. Test pages: `tools/webtest`.
 
-Does not work: modern syntax (`let` in all forms, arrow functions, template strings, classes, modules, async), `fetch`/XMLHttpRequest,
-`localStorage`, `input`/`change`/`submit` events, canvas beyond the basics, relayout of pages with frames or iframes.
-So sites built as JavaScript apps (YouTube, Facebook, Gmail) still do not work here.
+Does not work: video and sound, canvas beyond the basics, WebGL, WebSocket (never connects), workers, WebAssembly, WebP and AVIF pictures,
+web fonts, CSS animations and `:hover`, custom properties set on elements other than `<html>` and `<body>`, synchronous XMLHttpRequest, reading into iframes.
+YouTube starts but shows no list of videos.

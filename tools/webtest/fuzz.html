@@ -1,0 +1,18 @@
+<!doctype html><meta charset=utf-8><title>fuzz</title><div id=box><form id=f><input id=i value=1><select><option>a</select><textarea>t</textarea></form><table><tr><td>1</table><svg width=9 height=9><path d="M0 0h9"/></svg><img src=x></div><p id=o></p>
+<script>
+let seed=+(new URLSearchParams(location.search).get("s")||1);const R=n=>{seed=(seed*1103515245+12345)&0x7fffffff;return (seed>>8)%n};
+const skip=/^(reload|assign|replace|submit|requestSubmit|go|back|forward|open|href|location|write|writeln|alert|stop|close|setInterval|constructor|onbeforeunload|debugger|requestAnimationFrame|requestIdleCallback)$/;
+const mk=()=>[document,document.body,document.createElement("div"),document.createTextNode("ก"),document.createComment("c"),document.createDocumentFragment(),i,f,document.querySelector("svg"),document.querySelector("select"),document.querySelector("td"),new Event("x"),new MouseEvent("click"),document.body.childNodes,document.body.children,i.classList,i.style,i.attributes,document.implementation,navigator,console,window,new URL("http://a/b"),new Proxy(document.body,{}),Object.create(i),document.createElement("canvas"),document.createElement("iframe"),{nodeType:1},null,undefined,"x",-1,1e99,NaN,[],()=>{},"\uffff\uffffNETSURF_DUKTAPE_PRIVATE",{toString(){throw 1}},Symbol("s"),2n**70n];
+const protos=[];for(const n of Object.getOwnPropertyNames(window)){let v;try{v=window[n]}catch(e){continue}if(typeof v==="function"&&v.prototype)protos.push(v.prototype)}
+let calls=0,round=0;const real={st:setTimeout,fetch:window.fetch};
+function step(){const t=Date.now();let pool=mk();while(Date.now()-t<200){const p=protos[R(protos.length)],names=Object.getOwnPropertyNames(p);if(!names.length)continue;const n=names[R(names.length)];if(skip.test(n)||/^on/.test(n))continue;
+ let d;try{d=Object.getOwnPropertyDescriptor(p,n)}catch(e){continue}
+ const self=pool[R(pool.length)],a=Array.from({length:R(4)},()=>pool[R(pool.length)]);calls++;
+ try{if(d.set&&R(2))d.set.call(self,a[0]);else if(d.get)pool[R(pool.length)]=d.get.call(self);else if(typeof d.value==="function"){const r=d.value.apply(self,a);if(r&&typeof r.catch==="function")r.catch(()=>{});pool[R(pool.length)]=r}}catch(e){}
+ if(R(300)===0){try{Object.setPrototypeOf(pool[R(30)],protos[R(protos.length)])}catch(e){}}
+ if(R(500)===0)pool=mk()}
+ round++;if(!document.body||!document.getElementById("o")){try{const b=document.body||document.documentElement;b.insertAdjacentHTML("beforeend",'<p id=o></p>')}catch(e){}}
+ if(round%10===0)real.fetch("http://10.0.2.2:8095/fz"+location.search.slice(3),{method:"POST",mode:"no-cors",body:round+" rounds "+calls+" calls"});
+ if(round<120)real.st(step,5)}
+real.st(step,500);
+</script>

@@ -6,7 +6,7 @@ A Unix-like x86_64 operating system written from scratch in Rust, as a learning 
 - Kernel: preemptive multitasking, own heap, ring-3 programs with system calls, ATA/AHCI/NVMe/USB (xHCI) drivers with USB hubs, ext4 with a journal and whole-disk encryption (LUKS; Linux can open the disk), FAT32 and exFAT, signed updates of the OS itself
 - Users: login screen, Linux-style accounts, groups and file permissions, sudo
 - Desktop: windows, Dock, Files, Terminal, Text Editor, Task Manager, Settings, App Store (signed apps), Bluetooth keyboards, mice and headphones, sound (HD Audio, mixer, WAV/FLAC/MP3 music player), zip files, web downloads, Thai font and keyboard
-- Network: own TCP/IP stack, HTTPS (rustls), text browser, NetSurf with basic JavaScript
+- Network: own TCP/IP stack, HTTPS (rustls), text browser, NetSurf with modern CSS and JavaScript (QuickJS), IPv6
 - Boots from BIOS (GRUB) and UEFI (own loader)
 
 ## Build (Windows)
@@ -26,7 +26,8 @@ Trying it on a real PC: [docs/real-hardware.md](docs/real-hardware.md) (Thai). D
 
 | Part | Licence |
 |---|---|
-| `third_party/netsurf` (NetSurf 3.11 and its libraries, Duktape, nsgenbind) | NetSurf GPL v2, the rest MIT, see [its README](third_party/netsurf/README.md) |
+| `third_party/netsurf` (NetSurf 3.11 and its libraries, nsgenbind) | NetSurf GPL v2, the rest MIT, see [its README](third_party/netsurf/README.md) |
+| `third_party/quickjs` (QuickJS-ng) | MIT, see [its README](third_party/quickjs/README.md) |
 | `user/lua` (Lua 5.4.7) | MIT |
 | `store/linux-tools-*.pkg` (BusyBox 1.38.0 and musl 1.2.6, built by Alpine Linux) | GPL v2 and MIT, see [the notices](third_party/linux-tools/LICENSES.txt) |
 | `src/font_thai.rs` (GNU Unifont) | GPL v2+ with font exception / OFL |

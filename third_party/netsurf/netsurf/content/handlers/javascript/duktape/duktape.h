@@ -75,6 +75,8 @@ bool myos_js_module(duk_context *ctx, const char *text, size_t length, const cha
 void myos_js_import(duk_context *ctx, const char *url);
 /* call when the prototypes are made and before any script runs */
 void myos_js_seal(duk_context *ctx);
+/* find() pushes the element with this name and returns true */
+void myos_js_names(duk_context *ctx, bool (*find)(duk_context *ctx, const char *name));
 /* the private data if the object really is one of these (PROTO_NAME(...)), else NULL */
 void *myos_js_private(duk_context *ctx, duk_idx_t idx, const char *proto_name);
 void myos_js_push_prototype(duk_context *ctx, int i);	/* undefined after the last one */

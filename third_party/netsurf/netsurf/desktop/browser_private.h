@@ -247,6 +247,7 @@ struct browser_window {
 
 	/** [iframe_count] iframes */
 	int iframe_count;
+	int iframes_room; /* myos */
 	struct browser_window *iframes;
 
 	/** browser window child of root browser window which has input focus */

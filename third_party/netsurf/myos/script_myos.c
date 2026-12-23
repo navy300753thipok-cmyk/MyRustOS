@@ -1596,8 +1596,23 @@ static duk_ret_t n_prototypes(duk_context *ctx)
 	return 1;
 }
 
+static bool find_name(duk_context *ctx, const char *name)
+{
+	struct page *p = page_of(ctx);
+	dom_string *s = NULL;
+	dom_element *e = NULL;
+	if (p == NULL || p->closed || p->c->document == NULL || dom_string_create((const uint8_t *)name, strlen(name), &s) != DOM_NO_ERR) return false;
+	dom_document_get_element_by_id(p->c->document, s, &e);
+	dom_string_unref(s);
+	if (e == NULL) return false;
+	dukky_push_node(ctx, (dom_node *)e);
+	dom_node_unref(e);
+	return true;
+}
+
 static duk_ret_t n_ready(duk_context *ctx)
 {
+	myos_js_names(ctx, find_name);
 	duk_dup(ctx, 0);
 	duk_put_global_string(ctx, HOOKS);
 	duk_dup(ctx, 1);

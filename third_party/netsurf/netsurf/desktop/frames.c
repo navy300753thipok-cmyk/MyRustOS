@@ -188,6 +188,44 @@ nserror browser_window_invalidate_iframe(struct browser_window *bw)
 	return NSERROR_OK;
 }
 
+#define BW_MORE_IFRAMES 16
+
+/* myos: an iframe that a script put into the page. false = no more room */
+bool browser_window_add_iframe(struct browser_window *bw, struct content_html_iframe *cur)
+{
+	struct browser_window *window;
+	struct rect rect;
+
+	/* how many there may be was decided when the list was made */
+	if (bw->iframes == NULL)
+		return false;
+	if (bw->iframe_count >= bw->iframes_room)
+		return false;
+	window = &(bw->iframes[bw->iframe_count++]);
+	browser_window_initialise_common(BW_CREATE_NONE, window, NULL);
+	window->browser_window_type = BROWSER_WINDOW_IFRAME;
+	window->scrolling = cur->scrolling;
+	window->border = cur->border;
+	window->border_colour = cur->border_colour;
+	window->no_resize = true;
+	window->margin_width = cur->margin_width;
+	window->margin_height = cur->margin_height;
+	window->scale = bw->scale;
+	if (cur->name != NULL)
+		window->name = strdup(cur->name);
+	window->box = cur->box;
+	window->parent = bw;
+	window->box->iframe = window;
+	box_bounds(window->box, &rect);
+	browser_window_set_position(window, rect.x0, rect.y0);
+	browser_window_set_dimensions(window, rect.x1 - rect.x0, rect.y1 - rect.y0);
+	browser_window_handle_scrollbars(window);
+	if (cur->url != NULL)
+		browser_window_navigate(window, cur->url, hlcache_handle_get_url(bw->current_content),
+				BW_NAVIGATE_UNVERIFIABLE, NULL, NULL, bw->current_content);
+	return true;
+}
+
 /* exported function documented in desktop/frames.h */
 nserror browser_window_create_iframes(struct browser_window *bw)
 {
@@ -218,11 +256,12 @@ nserror browser_window_create_iframes(struct browser_window *bw)
 	for (cur = iframe; cur; cur = cur->next) {
 		iframes++;
 	}
-	bw->iframes = calloc(iframes, sizeof(*bw));
+	bw->iframes = calloc(iframes + BW_MORE_IFRAMES, sizeof(*bw)); /* myos: with room for more */
 	if (!bw->iframes) {
 		return NSERROR_NOMEM;
 	}
 	bw->iframe_count = iframes;
+	bw->iframes_room = iframes + BW_MORE_IFRAMES;
 
 	index = 0;
 	for (cur = iframe; cur; cur = cur->next) {
