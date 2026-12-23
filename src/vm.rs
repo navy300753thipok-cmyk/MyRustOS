@@ -294,10 +294,14 @@ impl Space {
                 Step::Need { handle, index, write } => {
                     // อ่านไฟล์โดยไม่ถือกุญแจ แล้ววนกลับไปวาง (ระหว่างนั้น thread อื่นอาจเปลี่ยนทุกอย่างไปแล้ว)
                     match handle.pin(index, write) {
-                        Ok((pin, length)) => offer = Some(Offer { handle, index, pin, length: length as u64 }),
+                        Ok((pin, length)) => offer = Some(Offer { handle, index, pin, length: length as u64, write }),
                         Err(FsError::TooBig) if hungry < 10 => {
                             hungry += 1;
                             reclaim(8 << 20);
+                        }
+                        // ที่บนดิสก์ไม่พอ: ที่ของไฟล์ที่เพิ่งลบ/เขียนทับจะคืนมาหลังบันทึก ลองอีกครั้ง ยังไม่พอจริง = SIGBUS
+                        Err(FsError::DiskFull) if hungry < 2 => {
+                            hungry = if crate::fs::save_pending() { hungry + 1 } else { 2 };
                         }
                         Err(FsError::Stopped) => return Err(Fault::Stopped),
                         Err(_) => return Err(Fault::Bus),
@@ -328,6 +332,7 @@ struct Offer {
     index: u32,
     pin: Arc<Pin>,
     length: u64, // เนื้อไฟล์จริงในชิ้นนี้
+    write: bool, // จองที่บนดิสก์ให้แล้ว เขียนได้
 }
 
 enum Step {
@@ -665,6 +670,25 @@ impl AddressSpace {
         // เขียนหน้าที่วางไว้แบบห้ามเขียน
         let frame = value & ADDRESS;
         let cached = value & CACHED != 0;
+        if let Kind::File { handle, offset, .. } = &region.kind {
+            if region.shared && cached {
+                // เขียนไฟล์ร่วมครั้งแรก: fs.rs ต้องจองที่บนดิสก์ก่อน แล้วเปิดให้เขียนทั้งชิ้น
+                let at = offset + (page - start);
+                let (index, inside) = ((at / CHUNK) as u32, at % CHUNK);
+                let Some(_) = offer.filter(|o| o.write && o.index == index && Arc::ptr_eq(&o.handle, handle)) else {
+                    return Ok(Step::Need { handle: handle.clone(), index, write: true });
+                };
+                let first = page - inside.min(page - start);
+                for at in (first..(page - inside + CHUNK).min(region.end)).step_by(PAGE as usize) {
+                    if let Some(slot) = self.entry(at) {
+                        if unsafe { slot.read_volatile() } & (PRESENT | CACHED) == PRESENT | CACHED {
+                            atomic(slot).fetch_or(WRITABLE, Ordering::SeqCst);
+                        }
+                    }
+                }
+                return Ok(Step::Done);
+            }
+        }
         if region.shared || !cached && frame != zero_page() && frame != sink_page() && crate::heap::frame_users(frame) == 1 {
             // เป็นของเราคนเดียวแล้ว (หรือตั้งใจใช้ร่วม): เปิดให้เขียนได้เลย
             unsafe { slot.write_volatile(value | WRITABLE) };
@@ -730,7 +754,7 @@ impl AddressSpace {
                     return Ok(Step::Done);
                 }
                 // ชิ้นนี้อยู่ใน RAM แล้วทั้งชิ้น: วางหน้าข้าง ๆ ให้ด้วย (fault-around)
-                let bits = bits | CACHED | if region.shared { may_write } else { 0 };
+                let bits = bits | CACHED | if region.shared && offer.write { may_write } else { 0 };
                 let first = page - inside.min(page - start);
                 let last = (page - inside + offer.length.next_multiple_of(PAGE)).min(region.end);
                 for at in (first..last).step_by(PAGE as usize) {
@@ -859,17 +883,22 @@ impl AddressSpace {
     fn report_written(&mut self) {
         let ranges: Vec<(u64, u64)> = self.regions.iter().filter(|(_, r)| is_writable_file(r)).map(|(&s, r)| (s, r.end)).collect();
         let mut chunks: BTreeMap<u64, Arc<Pin>> = BTreeMap::new();
+        let mut closed = false;
         for (start, end) in ranges {
+            // ปิดสิทธิ์เขียนไปด้วย: เขียนครั้งต่อไปจะ fault มาจองที่บนดิสก์ใหม่ (touch)
             for (_, slot) in self.filled(start, end) {
                 let value = unsafe { slot.read_volatile() };
-                if value & (CACHED | DIRTY) == CACHED | DIRTY {
-                    atomic(slot).fetch_and(!DIRTY, Ordering::SeqCst);
-                    chunks.extend(self.pin_at(value & ADDRESS));
+                if value & CACHED != 0 && value & (WRITABLE | DIRTY) != 0 {
+                    closed = true;
+                    let value = atomic(slot).fetch_and(!(DIRTY | WRITABLE), Ordering::SeqCst);
+                    if value & DIRTY != 0 {
+                        chunks.extend(self.pin_at(value & ADDRESS));
+                    }
                 }
             }
         }
-        if !chunks.is_empty() {
-            // ให้ทุกคอร์ลืมว่าหน้านี้ dirty อยู่แล้ว ไม่งั้นการเขียนครั้งต่อไปจะไม่ติดบิตให้เห็น
+        if closed {
+            // ให้ทุกคอร์ลืมว่าหน้านี้เคยเขียนได้และ dirty อยู่แล้ว ไม่งั้นการเขียนครั้งต่อไปจะไม่มีใครเห็น
             tasks::flush_everywhere(self.cr3());
             chunks.into_values().for_each(crate::fs::written_by_map);
         }

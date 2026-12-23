@@ -989,7 +989,10 @@ impl RamFs {
         if c.on_disk(i) > 0 && !c.chunks.borrow().contains_key(&i) {
             return Ok(None);
         }
-        if write && c.on_disk(i) == 0 && !c.chunks.borrow().contains_key(&i) {
+        // โปรแกรมจะเขียนชิ้นนี้: จองที่บนดิสก์ตั้งแต่ตอนนี้ (ตอนบันทึกค่อยรู้ว่าเต็ม = สายไป โปรแกรมเขียนไปแล้ว)
+        // เขียนทับของเดิมก็ต้องจอง: ของใหม่ลงที่ใหม่ก่อน ค่อยคืนที่เดิม
+        let reserve = write && !c.chunks.borrow().get(&i).is_some_and(|chunk| chunk.dirty);
+        if reserve {
             self.check_quota(self.nodes[&id].meta.uid, CHUNK as u64, 0)?;
             if !self.disk_room(CHUNK) {
                 return Err(FsError::DiskFull);
@@ -1014,7 +1017,11 @@ impl RamFs {
         }
         self.loaded.set(true);
         chunk.used.set(tick);
-        Ok(chunk.pin.clone().map(|pin| (pin, len)))
+        let pin = chunk.pin.clone();
+        if let Some(pin) = pin.as_ref().filter(|_| reserve) {
+            self.mark_written(pin);
+        }
+        Ok(pin.map(|pin| (pin, len)))
     }
 
     // โปรแกรมเขียนชิ้นนี้ผ่าน mmap แล้ว

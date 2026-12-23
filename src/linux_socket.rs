@@ -424,7 +424,7 @@ fn message(fd: u64, address: u64, flags: u64, sending: bool) -> Result<i64, i64>
     }
     let parts: Vec<(u64, u64)> = user_slice(table, count * 16).ok_or(-EFAULT)?.chunks_exact(16).map(|p| (u64_at(p, 0).unwrap_or(0), u64_at(p, 8).unwrap_or(0))).collect();
     if let Some(Object::Pair { .. }) = object(fd) {
-        return Ok(vector(fd, table, count, if sending { write } else { read }));
+        return Ok(vector(fd, table, count, None, if sending { write } else { read }));
     }
     let socket = socket_of(fd)?;
     if sending {

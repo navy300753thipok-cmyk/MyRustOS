@@ -213,6 +213,49 @@ static void memory_tests(void) {
     S1(3, fd);
 }
 
+/* locks on parts of a file: between programs (fcntl) and between openings (flock) */
+typedef struct { short kind, from; int pad; long start, length; int pid, pad2; } Range;
+static long lock_range(long fd, int command, int kind, long start, long length, Range *out) {
+    Range r = {0};
+    r.kind = kind, r.start = start, r.length = length;
+    long e = S3(72, fd, command, &r);
+    if (out) *out = r;
+    return e;
+}
+static void lock_tests(void) {
+    Range r;
+    long fd = S3(2, "ltlock", 0x242, 0644), child, me = S0(39);
+    long e = lock_range(fd, 5, 1, 0, 0, &r);
+    check("nobody holds a lock on a new file", e == 0 && r.kind == 2, r.kind);
+    lock_range(fd, 6, 1, 100, 100, 0);
+    child = S0(57);
+    if (!child) {
+        int good = lock_range(fd, 6, 1, 150, 10, 0) == -11 && lock_range(fd, 6, 1, 200, 10, 0) == 0 && lock_range(fd, 6, 0, 0, 100, 0) == 0;
+        lock_range(fd, 5, 0, 0, 0, &r);
+        S1(60, good && r.kind == 1 && r.start == 100 && r.length == 100 && r.pid == me ? 7 : 1);
+    }
+    e = status_of(child);
+    check("fcntl locks keep another program out", e == 7 << 8, e);
+    lock_range(fd, 6, 2, 120, 20, 0);
+    child = S0(57);
+    if (!child) S1(60, lock_range(fd, 6, 1, 120, 20, 0) == 0 && lock_range(fd, 6, 1, 119, 1, 0) == -11 && lock_range(fd, 6, 1, 140, 1, 0) == -11 ? 7 : 1);
+    e = status_of(child);
+    check("unlocking the middle leaves both ends", e == 7 << 8, e);
+    child = S0(57);
+    if (!child) S1(60, lock_range(fd, 7, 1, 100, 1, 0) == 0 ? 7 : 1); /* waits */
+    long nap[2] = {0, 60000000};
+    S2(35, nap, 0);
+    long other = S3(2, "ltlock", 0, 0);
+    S1(3, other); /* closing any opening of the file drops all locks of the program (POSIX) */
+    e = status_of(child);
+    check("a waiting program gets the lock when it is given back", e == 7 << 8, e);
+    other = S3(2, "ltlock", 2, 0);
+    check("flock belongs to one opening", S2(73, fd, 2) == 0 && S2(73, other, 6) == -11 && S2(73, fd, 8) == 0 && S2(73, other, 5) == 0 && S2(73, fd, 5) == 0 && S2(73, fd, 6) == -11, 0);
+    S1(3, other);
+    check("and goes away with it", S2(73, fd, 6) == 0, 0);
+    S1(3, fd), S1(87, "ltlock");
+}
+
 static void socket_tests(void) {
     static u8 data[65536], back[65536];
     int door = S3(41, 2, 1, 0);
@@ -522,6 +565,7 @@ __attribute__((used)) static void start(u64 *sp) {
     }
     thread_tests();
     memory_tests();
+    lock_tests();
     socket_tests();
     say(failed ? "SOME TESTS FAILED\n" : "all Linux tests passed\n");
     S1(231, failed ? 1 : 0);

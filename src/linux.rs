@@ -280,6 +280,166 @@ fn add_fd(object: Object, flags: u64, lowest: usize) -> i64 {
     })
 }
 
+// ---------- ล็อกไฟล์ (fcntl และ flock) ----------
+// โปรแกรมที่ใช้ไฟล์เดียวกัน (เช่น SQLite) ตกลงกันว่าใครอ่าน/เขียนช่วงไหนได้ เคอร์เนลแค่จดว่าใครถืออะไร ไม่ได้ห้าม read/write
+
+#[derive(Clone, Copy, PartialEq)]
+enum Owner {
+    Program(u32), // fcntl: เป็นของทั้งโปรแกรม ปิด fd ไหนของไฟล์นี้ก็ตาม = หลุดหมด (กติกาแปลก ๆ ของ POSIX)
+    Opened(usize), // flock และ fcntl แบบ OFD: เป็นของการเปิดครั้งนั้น (ที่อยู่ของ File) ลูกที่ fork ใช้ร่วมกัน
+}
+
+#[derive(Clone, Copy)]
+struct Lock {
+    file: u64,
+    owner: Owner,
+    whole: bool, // flock: คนละชุดกับ fcntl ไม่ขวางกัน
+    start: u64,
+    end: u64, // ไม่รวม
+    write: bool,
+}
+
+static LOCKS: SpinLock<Vec<Lock>> = SpinLock::new(Vec::new());
+
+impl Lock {
+    // ล็อกของคนอื่นที่ขวางอันนี้
+    fn blocker(&self, all: &[Lock]) -> Option<Lock> {
+        all.iter().find(|l| l.file == self.file && l.whole == self.whole && l.owner != self.owner && l.start < self.end && self.start < l.end && (l.write || self.write)).copied()
+    }
+
+    // แทนที่ล็อกเดิมของเราในช่วงนี้ (hold = false: ปล่อย) ล็อกเดิมที่ยาวกว่าเหลือหัวกับท้ายไว้
+    fn apply(&self, all: &mut Vec<Lock>, hold: bool) {
+        let mut rest = Vec::new();
+        all.retain(|l| {
+            let ours = l.file == self.file && l.whole == self.whole && l.owner == self.owner && l.start < self.end && self.start < l.end;
+            if ours && l.start < self.start {
+                rest.push(Lock { end: self.start, ..*l });
+            }
+            if ours && l.end > self.end {
+                rest.push(Lock { start: self.end, ..*l });
+            }
+            !ours
+        });
+        all.append(&mut rest);
+        if hold {
+            all.push(*self);
+        }
+    }
+
+    // รอจนได้ (wait_for = false: ไม่ได้ตอบ EAGAIN ทันที)
+    fn take(&self, wait_for: bool) -> i64 {
+        loop {
+            let seen = tasks::event_count();
+            {
+                let mut all = LOCKS.lock();
+                if self.blocker(&all).is_none() {
+                    self.apply(&mut all, true);
+                    break;
+                }
+            }
+            if !wait_for {
+                return -EAGAIN;
+            }
+            if let Err(e) = wait(seen, u64::MAX) {
+                return e;
+            }
+        }
+        tasks::notify_event(); // เปลี่ยนจากเขียนเป็นอ่าน: คนอื่นอาจเข้าได้แล้ว
+        0
+    }
+}
+
+// ปล่อยล็อกที่ตรงเงื่อนไข แล้วปลุกคนที่รอ
+fn unlock(which: impl Fn(&Lock) -> bool) {
+    let mut all = LOCKS.lock();
+    let before = all.len();
+    all.retain(|l| !which(l));
+    let changed = all.len() != before;
+    drop(all);
+    if changed {
+        tasks::notify_event();
+    }
+}
+
+// โปรแกรมปิด fd นี้เอง
+fn unlock_closed(object: &Object) {
+    if let Object::File(file) = object {
+        let (number, me) = (file.lock().handle.number(), Owner::Program(tasks::current_process()));
+        unlock(|l| l.file == number && l.owner == me);
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let me = Owner::Opened(self as *const File as usize);
+        LOCKS.lock().retain(|l| l.owner != me); // คนที่รออยู่ตื่นมาดูเองทุก 50 ms
+    }
+}
+
+// fcntl 5 F_GETLK, 6 F_SETLK, 7 F_SETLKW และ 36-38 แบบ OFD  struct flock: ชนิด, นับจากไหน, เริ่ม, ยาว, pid
+fn record_lock(file: &Arc<SpinLock<File>>, command: u64, address: u64) -> i64 {
+    let Some(raw) = user_slice(address, 32).map(|b| b.to_vec()) else { return -EFAULT };
+    let (kind, whence) = (u16::from_le_bytes([raw[0], raw[1]]), u16::from_le_bytes([raw[2], raw[3]]));
+    let (offset, length) = (u64_at(&raw, 8).unwrap_or(0) as i64, u64_at(&raw, 16).unwrap_or(0) as i64);
+    let (number, from, readable, writable, opened) = {
+        let f = file.lock();
+        let from = match whence { 0 => 0, 1 => f.pos as i64, 2 => f.handle.len() as i64, _ => return -EINVAL };
+        (f.handle.number(), from, f.readable, f.writable, &*f as *const File as usize)
+    };
+    let Some(at) = from.checked_add(offset) else { return -EINVAL };
+    let (start, end) = match length {
+        0 => (at, i64::MAX),
+        1.. => (at, at.saturating_add(length)),
+        _ => (at.saturating_add(length), at),
+    };
+    if start < 0 || kind > 2 {
+        return -EINVAL;
+    }
+    let owner = if command >= 36 { Owner::Opened(opened) } else { Owner::Program(tasks::current_process()) };
+    let lock = Lock { file: number, owner, whole: false, start: start as u64, end: end as u64, write: kind == 1 };
+    match command {
+        5 | 36 => {
+            let found = lock.blocker(&LOCKS.lock());
+            let Some(l) = found else { return put(address, &2u16.to_le_bytes()) }; // F_UNLCK = ไม่มีใครขวาง
+            let mut out = raw;
+            out[0..2].copy_from_slice(&(l.write as u16).to_le_bytes());
+            out[2..4].fill(0);
+            out[8..16].copy_from_slice(&l.start.to_le_bytes());
+            out[16..24].copy_from_slice(&(if l.end == i64::MAX as u64 { 0 } else { l.end - l.start }).to_le_bytes());
+            out[24..28].copy_from_slice(&(if let Owner::Program(pid) = l.owner { pid } else { u32::MAX }).to_le_bytes());
+            put(address, &out)
+        }
+        _ if kind == 2 => {
+            lock.apply(&mut LOCKS.lock(), false);
+            tasks::notify_event();
+            0
+        }
+        _ if kind == 0 && !readable || kind == 1 && !writable => -EBADF,
+        _ => lock.take(command == 7 || command == 38),
+    }
+}
+
+// flock(fd, 1 อ่านร่วม | 2 คนเดียว | 8 ปล่อย, +4 = ไม่รอ)
+fn flock(fd: u64, how: u64) -> i64 {
+    match object(fd) {
+        Some(Object::File(file)) => {
+            let (number, opened) = { let f = file.lock(); (f.handle.number(), &*f as *const File as usize) };
+            let lock = Lock { file: number, owner: Owner::Opened(opened), whole: true, start: 0, end: u64::MAX, write: how & 3 == 2 };
+            match how & 11 {
+                8 => {
+                    lock.apply(&mut LOCKS.lock(), false);
+                    tasks::notify_event();
+                    0
+                }
+                1 | 2 => lock.take(how & 4 == 0),
+                _ => -EINVAL,
+            }
+        }
+        Some(_) => 0,
+        None => -EBADF,
+    }
+}
+
 fn flush(file: &SpinLock<File>) -> i64 {
     let handle = file.lock().handle.clone(); // ปล่อยกุญแจก่อนเขียนดิสก์
     simple(handle.flush())
@@ -311,6 +471,7 @@ fn close_all(fds: Vec<Option<Fd>>) {
 
 // โปรแกรม pid จบแล้วด้วยสถานะนี้: บอกแม่ และจัดการลูกที่เหลือ
 fn finish(pid: u32, status: u32) {
+    unlock(|l| l.owner == Owner::Program(pid));
     {
         let mut all = STATES.lock();
         let Some(i) = all.iter().position(|s| s.pid == pid) else { return };
@@ -626,6 +787,8 @@ pub fn memory_signal(context: &mut Context, address: u64, bus: bool) -> bool {
     });
     if ready {
         deliver(context, u64::MAX);
+    } else {
+        state(|s| { s.killed.get_or_insert(signal); }); // แม่ที่ wait อยู่จะเห็นว่าตายเพราะ signal ไหน
     }
     ready
 }
@@ -830,6 +993,7 @@ fn wait4(target: i32, status: u64, options: u64, usage: u64) -> i64 {
             if let Some(i) = done {
                 let s = all.swap_remove(i);
                 drop(all);
+                tasks::clear_away(s.pid);
                 if status != 0 && put(status, &s.ended.unwrap_or(0).to_le_bytes()) < 0 || usage != 0 && put(usage, &[0; 144]) < 0 {
                     return -EFAULT;
                 }
@@ -941,6 +1105,7 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
         s.actions.iter_mut().filter(|a| a.handler > 1).for_each(|a| *a = Action::default());
         s.fds.iter_mut().filter(|f| f.as_ref().is_some_and(|f| f.cloexec)).map(|f| f.take()).collect::<Vec<_>>()
     });
+    closed.iter().flatten().for_each(|f| unlock_closed(&f.object));
     close_all(closed);
     tasks::rename(fs::base_name(&argv[0]));
     let cr3 = space.cr3;
@@ -1639,7 +1804,7 @@ fn print(bytes: &[u8]) {
 }
 
 // readv/writev: ตารางของ (ที่อยู่, ความยาว) หลายก้อนในคำสั่งเดียว
-fn vector(fd: u64, table: u64, count: u64, one: fn(u64, u64, u64, Option<u64>) -> i64) -> i64 {
+fn vector(fd: u64, table: u64, count: u64, at: Option<u64>, one: fn(u64, u64, u64, Option<u64>) -> i64) -> i64 {
     if count > 1024 {
         return -EINVAL;
     }
@@ -1651,7 +1816,7 @@ fn vector(fd: u64, table: u64, count: u64, one: fn(u64, u64, u64, Option<u64>) -
         if length == 0 {
             continue;
         }
-        let n = one(fd, address, length, None);
+        let n = one(fd, address, length, at.map(|at| at + total as u64));
         if n < 0 {
             return if total > 0 { total } else { n };
         }
@@ -1942,7 +2107,10 @@ fn file_control(fd: u64, command: u64, argument: u64) -> i64 {
             state(|s| s.fds[fd as usize].as_mut().map(|f| f.flags = f.flags & 3 | argument & !3));
             0
         }
-        5 | 6 | 7 => 0, // ล็อกไฟล์: ไม่มีใครแย่ง
+        5 | 6 | 7 | 36 | 37 | 38 => match &entry.object {
+            Object::File(file) => record_lock(file, command, argument),
+            _ => -EINVAL,
+        },
         _ => -EINVAL,
     }
 }
@@ -1963,6 +2131,7 @@ fn duplicate(old: u64, new: u64, flags: u64) -> i64 {
         s.fds[new as usize].replace(entry)
     });
     if let Some(f) = before {
+        unlock_closed(&f.object);
         close_object(f.object);
     }
     new as i64
@@ -2247,6 +2416,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         3 => match state(|s| s.fds.get_mut(a as usize).and_then(|f| f.take())) {
             Some(fd) => {
                 socket::forget_fd(a);
+                unlock_closed(&fd.object);
                 let result = close_object(fd.object); // socket: คนสุดท้ายที่ถืออยู่ = วางสาย
                 crate::net::poll();
                 tasks::notify_event();
@@ -2292,8 +2462,15 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         16 => control(a, b as u32 as u64, c),
         17 => read(a, b, c, Some(d)),
         18 => write(a, b, c, Some(d)),
-        19 => vector(a, b, c, read),
-        20 => vector(a, b, c, write),
+        19 => vector(a, b, c, None, read),
+        20 => vector(a, b, c, None, write),
+        // p...v มีตำแหน่ง, p...v2 มีธงด้วย (0x20 = ไม่ต่อท้าย ซึ่งเราทำอยู่แล้ว) ตำแหน่ง -1 = ต่อจากเดิม
+        295 | 296 if d > i64::MAX as u64 => -EINVAL,
+        295 => vector(a, b, c, Some(d), read),
+        296 => vector(a, b, c, Some(d), write),
+        327 | 328 if f & !0x20 != 0 => -95, // EOPNOTSUPP
+        327 => vector(a, b, c, Some(d).filter(|&d| d != u64::MAX), read),
+        328 => vector(a, b, c, Some(d).filter(|&d| d != u64::MAX), write),
         21 => access(HERE, a, b),
         269 | 439 => access(a, b, c),
         22 => make_pipe(a, 0),
@@ -2398,6 +2575,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             put(a, &out)
         }
         72 => file_control(a, b, c),
+        73 => flock(a, b),
         76 | 77 => {
             // truncate / ftruncate
             if b as usize > fs::MAX_FILE {
@@ -2530,7 +2708,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         137 | 138 => {
             // statfs: ขนาดดิสก์ (หน่วย 4096)
             let (used, capacity) = crate::storage::info().map_or((0, 64 << 20), |d| (d.used as u64, d.capacity as u64));
-            let free = capacity.saturating_sub(used) / PAGE;
+            let free = crate::storage::free().unwrap_or(capacity.saturating_sub(used)) / PAGE;
             put(b, &words(&[0xEF53, PAGE, capacity / PAGE, free, free, 65536, 60000, 0, 255, PAGE, 0, 0, 0, 0, 0]))
         }
         157 => 0,
