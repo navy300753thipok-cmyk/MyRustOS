@@ -368,22 +368,119 @@ impl Settings {
         let label = if s.searching { "Searching..." } else { "Search again" };
         c.blend_round(r, 6, if s.searching { SELECT.now() } else { BUTTON.now() }, 255);
         c.draw_text(r.x + (r.w - text_width(label)) / 2, r.y + 7, label, TEXT.now());
-        c.draw_text(b.x, b.y + 110, &format!("Devices nearby ({})", s.devices.len()), TEXT.now());
-        let rows = ((b.h - 170) / 36).max(1) as usize;
-        for (i, d) in s.devices.iter().take(rows).enumerate() {
-            let top = b.y + 134 + i as i32 * 36;
-            c.fill_rect(Rect::new(b.x, top, 28, 28), d.kind.color());
-            c.draw_char(b.x + 10, top + 6, crate::gfx::to_font_byte(d.kind.letter()), WHITE, None);
-            c.draw_text(b.x + 38, top - 1, &crate::desktop::fit_text(&d.title(), b.w - 90), TEXT.now());
-            c.draw_text(b.x + 38, top + 14, &format!("{}  {}", d.kind.name(), if d.le { "Bluetooth LE" } else { "Bluetooth" }), DIM.now());
+        if let Some((good, text)) = &s.message {
+            c.draw_text(r.right() + 14, r.y + 7, &crate::desktop::fit_text(text, b.right() - r.right() - 14), if *good { GOOD.now() } else { BAD.now() });
+        }
+        if let Some(code) = &s.passkey {
+            // ต้องเห็นชัด: ผู้ใช้กำลังมองจอแล้วพิมพ์บนอีกเครื่อง
+            let card = Rect::new(b.x, b.y + 104, b.w, 64);
+            c.blend_round(card, 8, ACCENT, 255);
+            c.draw_text(card.x + 16, card.y + 12, "Type this on the keyboard you are connecting,", WHITE);
+            c.draw_text(card.x + 16, card.y + 34, "then press Enter on it", WHITE);
+            c.draw_text_scaled(card.right() - 130, card.y + 16, code, WHITE, 2);
+        }
+        for (r, row) in self.bluetooth_rows() {
+            let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
+            let (kind, title, detail, near) = match row {
+                BlueRow::Title(text) => {
+                    c.draw_text(r.x, r.y + 12, text, DIM.now());
+                    continue;
+                }
+                BlueRow::Mine(i) => {
+                    let Some(m) = s.mine.get(i) else { continue };
+                    let mut detail = String::from(match m.power {
+                        bluetooth::Power::On => "Connected",
+                        bluetooth::Power::Connecting => "Connecting...",
+                        bluetooth::Power::Off => "Not connected",
+                    });
+                    if let Some(level) = m.battery {
+                        detail.push_str(&format!("  battery {}%", level));
+                    }
+                    (m.kind, m.name.clone(), detail, None)
+                }
+                BlueRow::Near(i) => {
+                    let Some(d) = s.devices.get(i) else { continue };
+                    let detail = if can_connect(d.kind) { String::from(d.kind.name()) } else { format!("{} (not supported yet)", d.kind.name()) };
+                    (d.kind, d.title(), detail, Some(d.rssi))
+                }
+            };
+            c.fill_rect(Rect::new(r.x, r.y, 28, 28), kind.color());
+            c.draw_char(r.x + 10, r.y + 6, crate::gfx::to_font_byte(kind.letter()), WHITE, None);
+            c.draw_text(r.x + 38, r.y - 1, &crate::desktop::fit_text(&title, r.w - 260), TEXT.now());
+            c.draw_text(r.x + 38, r.y + 14, &detail, DIM.now());
             // แท่งสัญญาณ: -50 dBm = ใกล้มาก, -90 = ไกล
-            for bar in 0..4 {
-                let h = 5 + bar * 4;
-                let on = d.rssi as i32 >= -88 + bar * 11;
-                c.fill_rect(Rect::new(b.right() - 30 + bar * 6, top + 22 - h, 4, h), if on { GOOD.now() } else { LINE.now() });
+            if let Some(rssi) = near {
+                for bar in 0..4 {
+                    let h = 5 + bar * 4;
+                    let on = rssi as i32 >= -88 + bar * 11;
+                    c.fill_rect(Rect::new(r.right() - 130 + bar * 6, r.y + 22 - h, 4, h), if on { GOOD.now() } else { LINE.now() });
+                }
+            }
+            for (k, label) in self.bluetooth_buttons(row).into_iter().enumerate() {
+                button(c, blue_button(r, k), label, false);
             }
         }
-        c.draw_text(b.x, b.bottom() - 14, "Connecting to devices is still being built", DIM.now());
+    }
+
+    // แถวทั้งหมดของหน้า Bluetooth ใช้ทั้งวาดและคลิก (นับจากมุมแอป)
+    fn bluetooth_rows(&self) -> Vec<(Rect, BlueRow)> {
+        let (b, s) = (self.body(), &self.bluetooth);
+        let mut out = Vec::new();
+        let mut y = b.y + if s.passkey.is_some() { 176 } else { 100 };
+        let mut add = |row: BlueRow| {
+            if y + 30 <= b.bottom() {
+                out.push((Rect::new(b.x, y, b.w, 30), row));
+            }
+            y += 36;
+        };
+        if !s.mine.is_empty() {
+            add(BlueRow::Title("My devices"));
+            (0..s.mine.len()).for_each(|i| add(BlueRow::Mine(i)));
+        }
+        add(BlueRow::Title("Nearby"));
+        let new = |d: &bluetooth::Found| !s.mine.iter().any(|m| m.address == d.address);
+        s.devices.iter().enumerate().filter(|(_, d)| new(d)).for_each(|(i, _)| add(BlueRow::Near(i)));
+        out
+    }
+
+    fn bluetooth_buttons(&self, row: BlueRow) -> Vec<&'static str> {
+        let s = &self.bluetooth;
+        match row {
+            BlueRow::Mine(i) => match s.mine.get(i) {
+                Some(m) if s.busy == Some(m.address) => alloc::vec!["..."],
+                Some(m) => alloc::vec!["Remove", if m.power == bluetooth::Power::Off { "Connect" } else { "Disconnect" }],
+                None => Vec::new(),
+            },
+            BlueRow::Near(i) => match s.devices.get(i) {
+                Some(d) if s.busy == Some(d.address) => alloc::vec!["Pairing..."],
+                Some(d) if can_connect(d.kind) && s.busy.is_none() => alloc::vec!["Connect"],
+                _ => Vec::new(),
+            },
+            BlueRow::Title(_) => Vec::new(),
+        }
+    }
+
+    fn click_bluetooth(&mut self, x: i32, y: i32) {
+        if self.search_rect().contains(x, y) {
+            bluetooth::search();
+            return;
+        }
+        for (r, row) in self.bluetooth_rows() {
+            let Some(label) = self.bluetooth_buttons(row).into_iter().enumerate().find(|(k, _)| blue_button(r, *k).contains(x, y)).map(|b| b.1) else { continue };
+            let s = &self.bluetooth;
+            let (address, le) = match row {
+                BlueRow::Mine(i) => (s.mine[i].address, s.mine[i].le),
+                BlueRow::Near(i) => (s.devices[i].address, s.devices[i].le),
+                BlueRow::Title(_) => return,
+            };
+            match label {
+                "Connect" => bluetooth::connect(address, le),
+                "Disconnect" => bluetooth::disconnect(address),
+                "Remove" => bluetooth::forget(address),
+                _ => {}
+            }
+            return;
+        }
     }
 
     fn click_sound(&mut self, x: i32, y: i32) {
@@ -499,9 +596,7 @@ impl Settings {
                 }
             }
             Page::Bluetooth => {
-                if self.search_rect().contains(x, y) {
-                    bluetooth::search();
-                }
+                self.click_bluetooth(x, y);
             }
             Page::Personalization => {
                 if let Some(i) = (0..WALLPAPERS.len()).find(|&i| self.paper_rect(i).contains(x, y)) {
@@ -1063,6 +1158,23 @@ impl Settings {
 
 fn size(bytes: usize) -> String {
     netsettings::size(bytes as u64)
+}
+
+#[derive(Clone, Copy)]
+enum BlueRow {
+    Title(&'static str),
+    Mine(usize), // ลำดับใน Info.mine
+    Near(usize), // ลำดับใน Info.devices
+}
+
+fn blue_button(row: Rect, k: usize) -> Rect {
+    Rect::new(row.right() - 92 - k as i32 * 100, row.y, 92, 28)
+}
+
+// Other = อุปกรณ์ที่ไม่บอกชนิด: ให้ลองได้ ถ้าไม่ใช่แป้น/เมาส์จะบอกเอง
+fn can_connect(kind: bluetooth::DeviceKind) -> bool {
+    use bluetooth::DeviceKind::*;
+    matches!(kind, Keyboard | Mouse | Other)
 }
 
 fn button(c: &mut Canvas, r: Rect, label: &str, primary: bool) {

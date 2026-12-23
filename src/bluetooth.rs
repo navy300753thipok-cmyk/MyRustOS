@@ -9,8 +9,8 @@
 
 use crate::gfx::Rgb;
 use crate::spin::SpinLock;
+use crate::bt_host::{self, Host};
 use crate::{tasks, usb};
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -96,14 +96,14 @@ pub struct Found {
     pub name: String, // ว่าง = ยังไม่รู้ชื่อ
     pub kind: DeviceKind,
     pub rssi: i8,
+    random: bool,     // ชนิดที่อยู่ (LE)
     seen: u32,        // เจอในรอบค้นหาที่เท่าไร
     asked: bool,      // ถามชื่อไปแล้ว
 }
 
 impl Found {
     pub fn address_text(&self) -> String {
-        let a = &self.address;
-        format!("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", a[5], a[4], a[3], a[2], a[1], a[0])
+        bt_host::text(&self.address)
     }
 
     pub fn title(&self) -> String {
@@ -111,15 +111,37 @@ impl Found {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Power {
+    Off, // ไม่อยู่ใกล้ หรือปิดอยู่
+    Connecting,
+    On,
+}
+
+// เครื่องที่จับคู่แล้ว
+#[derive(Clone, PartialEq)]
+pub struct Mine {
+    pub address: [u8; 6],
+    pub le: bool,
+    pub name: String,
+    pub kind: DeviceKind,
+    pub power: Power,
+    pub battery: Option<u8>,
+}
+
 #[derive(Clone, PartialEq, Default)]
 pub struct Info {
+    pub mine: Vec<Mine>,
+    pub busy: Option<[u8; 6]>,           // กำลังเชื่อมต่อเครื่องนี้ตามที่ผู้ใช้สั่ง
+    pub passkey: Option<String>,         // เลขที่ต้องพิมพ์บนคีย์บอร์ดที่กำลังจับคู่
+    pub message: Option<(bool, String)>, // ผลของคำสั่งล่าสุด (สำเร็จไหม, ข้อความ)
     pub ready: bool,
     pub searching: bool,
     pub status: String,
     pub devices: Vec<Found>,
 }
 
-static STATE: SpinLock<Info> = SpinLock::new(Info { ready: false, searching: false, status: String::new(), devices: Vec::new() });
+pub static STATE: SpinLock<Info> = SpinLock::new(Info { mine: Vec::new(), busy: None, passkey: None, message: None, ready: false, searching: false, status: String::new(), devices: Vec::new() });
 static SEARCH: AtomicBool = AtomicBool::new(false);
 
 pub fn info() -> Info {
@@ -134,77 +156,31 @@ pub fn search() {
     SEARCH.store(true, Ordering::Release);
 }
 
-// ---------- HCI ----------
-
 const RESET: u16 = 0x0C03;
 const INQUIRY: u16 = 0x0401;
 const REMOTE_NAME: u16 = 0x0419;
 
-struct Hci {
-    partial: Vec<u8>, // event ที่ยังมาไม่ครบ (หนึ่ง event ถูกหั่นเป็นหลาย packet ได้)
-    waiting: VecDeque<(u8, Vec<u8>)>,
+// ---------- สิ่งที่ผู้ใช้สั่ง ----------
+
+enum Ask {
+    Connect([u8; 6], bool),
+    Disconnect([u8; 6]),
+    Forget([u8; 6]),
 }
 
-impl Hci {
-    // event ถัดไป (รหัส, ข้อมูล) รอไม่เกิน ticks
-    fn event(&mut self, ticks: u64) -> Option<(u8, Vec<u8>)> {
-        if let Some(e) = self.waiting.pop_front() {
-            return Some(e);
-        }
-        self.receive(ticks)
-    }
+static ASKED: SpinLock<Vec<Ask>> = SpinLock::new(Vec::new());
 
-    fn receive(&mut self, ticks: u64) -> Option<(u8, Vec<u8>)> {
-        let end = crate::pic::ticks() + ticks;
-        loop {
-            while let Some((is_event, data)) = usb::bluetooth_receive() {
-                if !is_event {
-                    continue; // ข้อมูล ACL: ใช้ตอนเชื่อมต่อแล้ว (ขั้นถัดไป)
-                }
-                self.partial.extend_from_slice(&data);
-                if self.partial.len() >= 2 && self.partial.len() >= 2 + self.partial[1] as usize {
-                    let whole = core::mem::take(&mut self.partial);
-                    return Some((whole[0], whole[2..2 + whole[1] as usize].to_vec()));
-                }
-            }
-            if crate::pic::ticks() >= end {
-                return None;
-            }
-            tasks::sleep(1);
-        }
-    }
+// เครื่องที่จับคู่แล้ว = ต่อกลับ, เครื่องใหม่ = จับคู่ (ผลขึ้นใน Info.message)
+pub fn connect(address: [u8; 6], le: bool) {
+    ASKED.lock().push(Ask::Connect(address, le));
+}
 
-    fn send(&mut self, opcode: u16, params: &[u8]) -> bool {
-        let mut packet = Vec::with_capacity(3 + params.len());
-        packet.extend_from_slice(&opcode.to_le_bytes());
-        packet.push(params.len() as u8);
-        packet.extend_from_slice(params);
-        usb::bluetooth_send(&packet, true)
-    }
+pub fn disconnect(address: [u8; 6]) {
+    ASKED.lock().push(Ask::Disconnect(address));
+}
 
-    // ส่งคำสั่งแล้วรอคำตอบ: คืนข้อมูลหลังไบต์สถานะ (None = ไม่ตอบ หรือสถานะไม่ใช่ 0)
-    fn command(&mut self, opcode: u16, params: &[u8]) -> Option<Vec<u8>> {
-        if !self.send(opcode, params) {
-            return None;
-        }
-        let end = crate::pic::ticks() + 200;
-        while crate::pic::ticks() < end {
-            let Some((code, data)) = self.receive(20) else { continue };
-            match code {
-                // Command Complete: [คิวว่าง, opcode, สถานะ, ผล...]
-                0x0E if data.len() >= 3 && data[1..3] == opcode.to_le_bytes() => {
-                    return if data.get(3).copied().unwrap_or(0) == 0 { Some(data.get(4..).unwrap_or(&[]).to_vec()) } else { None };
-                }
-                // Command Status: [สถานะ, คิวว่าง, opcode] (งานยาว ผลมาเป็น event อื่นทีหลัง)
-                0x0F if data.len() >= 4 && data[2..4] == opcode.to_le_bytes() => {
-                    return if data[0] == 0 { Some(Vec::new()) } else { None };
-                }
-                _ if self.waiting.len() < 64 => self.waiting.push_back((code, data)),
-                _ => {}
-            }
-        }
-        None
-    }
+pub fn forget(address: [u8; 6]) {
+    ASKED.lock().push(Ask::Forget(address));
 }
 
 // ---------- รายชื่ออุปกรณ์ ----------
@@ -231,7 +207,7 @@ fn read_advert(data: &[u8]) -> (String, Option<DeviceKind>) {
     (name, kind)
 }
 
-fn remember(address: &[u8], le: bool, rssi: i8, name: String, kind: Option<DeviceKind>, round: u32) {
+fn remember(address: &[u8], le: bool, random: bool, rssi: i8, name: String, kind: Option<DeviceKind>, round: u32) {
     let Ok(address) = <[u8; 6]>::try_from(address) else { return };
     let mut s = STATE.lock();
     match s.devices.iter().position(|d| d.address == address && d.le == le) {
@@ -239,6 +215,7 @@ fn remember(address: &[u8], le: bool, rssi: i8, name: String, kind: Option<Devic
             let d = &mut s.devices[i];
             d.seen = round;
             d.rssi = rssi;
+            d.random = random;
             if !name.is_empty() {
                 d.name = name;
             }
@@ -246,11 +223,24 @@ fn remember(address: &[u8], le: bool, rssi: i8, name: String, kind: Option<Devic
                 d.kind = kind;
             }
         }
-        None if s.devices.len() < 64 => s.devices.push(Found { address, le, name, kind: kind.unwrap_or(DeviceKind::Other), rssi, seen: round, asked: false }),
+        None if s.devices.len() < 64 => s.devices.push(Found { address, le, name, kind: kind.unwrap_or(DeviceKind::Other), rssi, random, seen: round, asked: false }),
         None => {}
     }
     // ของที่น่าจะใช้ได้ (มีชื่อ รู้ชนิด) ขึ้นก่อน แล้วเรียงตามความใกล้ แบบขั้นละ 10 dBm ไม่ให้แถวสลับไปมา
     s.devices.sort_by_key(|d| (d.name.is_empty(), d.kind == DeviceKind::Other, -(d.rssi as i32) / 10));
+}
+
+// แค่อ่านว่าใครประกาศตัว (ฟังเงียบ ๆ รอเครื่องที่จับคู่แล้วกลับมา ไม่ใช่การค้นหา)
+fn adverts(data: &[u8]) -> Vec<(u8, [u8; 6], bool)> {
+    let mut out = Vec::new();
+    let mut at = 2;
+    while let Some(head) = data.get(at..at + 9) {
+        if let Ok(address) = <[u8; 6]>::try_from(&head[2..8]) {
+            out.push((head[0], address, head[1] & 1 == 1));
+        }
+        at += 10 + head[8] as usize;
+    }
+    out
 }
 
 // คืน true = การค้นหาแบบ Classic จบแล้ว
@@ -262,14 +252,14 @@ fn handle(code: u8, data: &[u8], round: u32) -> bool {
             for d in data[1..].chunks_exact(14).take(data[0] as usize) {
                 let (class, rssi) = if code == 0x02 { (&d[9..12], -70) } else { (&d[8..11], d[13] as i8) };
                 let class = u32::from_le_bytes([class[0], class[1], class[2], 0]);
-                remember(&d[..6], false, rssi, String::new(), Some(DeviceKind::from_class(class)), round);
+                remember(&d[..6], false, false, rssi, String::new(), Some(DeviceKind::from_class(class)), round);
             }
         }
         0x2F if data.len() >= 15 => {
             // Extended Inquiry Result: หนึ่งเครื่อง + ข้อมูลประกาศตัว (มีชื่อมาด้วย)
             let class = u32::from_le_bytes([data[9], data[10], data[11], 0]);
             let (name, _) = read_advert(&data[15..]);
-            remember(&data[1..7], false, data[14] as i8, name, Some(DeviceKind::from_class(class)), round);
+            remember(&data[1..7], false, false, data[14] as i8, name, Some(DeviceKind::from_class(class)), round);
         }
         0x07 if data.len() >= 7 && data[0] == 0 => {
             // Remote Name: ชื่อจบด้วยศูนย์
@@ -287,7 +277,7 @@ fn handle(code: u8, data: &[u8], round: u32) -> bool {
                 let length = head[8] as usize;
                 let Some(body) = data.get(at + 9..at + 10 + length) else { break };
                 let (name, kind) = read_advert(&body[..length]);
-                remember(&head[2..8], true, body[length] as i8, name, kind, round);
+                remember(&head[2..8], true, head[1] & 1 == 1, body[length] as i8, name, kind, round);
                 at += 10 + length;
             }
         }
@@ -298,7 +288,7 @@ fn handle(code: u8, data: &[u8], round: u32) -> bool {
 
 // ---------- งาน "bluetooth" ----------
 
-fn start(hci: &mut Hci) -> Option<String> {
+fn start(hci: &mut Host) -> Option<String> {
     hci.command(RESET, &[]).or_else(|| hci.command(RESET, &[]))?;
     let version = hci.command(0x1001, &[]).filter(|v| v.len() >= 8)?;
     let address = hci.command(0x1009, &[]).filter(|a| a.len() >= 6)?;
@@ -325,11 +315,13 @@ fn start(hci: &mut Hci) -> Option<String> {
     let _ = hci.command(0x0C45, &[2]); // ค้นหาแล้วส่งชื่อมาด้วย (EIR)
     let _ = hci.command(0x0C6D, &[1, 0]); // เปิดฝั่ง LE
     let _ = hci.command(0x2001, &[0x1F, 0, 0, 0, 0, 0, 0, 0]);
-    let a = Found { address: address[..6].try_into().ok()?, le: false, name: String::new(), kind: DeviceKind::Other, rssi: 0, seen: 0, asked: false };
-    Some(format!("{} adapter, Bluetooth {}  ({})", maker, release, a.address_text()))
+    let address: [u8; 6] = address[..6].try_into().ok()?;
+    hci.prepare(address, maker == "Test");
+    Some(format!("{} adapter, Bluetooth {}  ({})", maker, release, bt_host::text(&address)))
 }
 
-fn search_once(hci: &mut Hci, round: u32) {
+fn search_once(hci: &mut Host, round: u32) {
+    hci.scan(false);
     // LE: ฟังแบบ active (ถามรายละเอียดเพิ่มด้วย) 4 วินาที ช่วงละ 60 ms ฟัง 30 ms
     let _ = hci.command(0x200B, &[1, 0x60, 0, 0x30, 0, 0, 0]);
     if hci.command(0x200C, &[1, 1]).is_some() {
@@ -383,8 +375,8 @@ fn search_once(hci: &mut Hci, round: u32) {
 
 // เรียกได้หลายครั้ง (มีอะแดปเตอร์ตั้งแต่บูต หรือเสียบทีหลัง) เริ่มงานแค่ครั้งแรก
 pub fn start_once() {
-    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if !STARTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STARTED.swap(true, Ordering::Relaxed) {
         if let Some(task) = crate::tasks::spawn("bluetooth", false, run) {
             crate::tasks::release(task);
         }
@@ -392,31 +384,102 @@ pub fn start_once() {
 }
 
 fn run() -> String {
-    let mut hci = Hci { partial: Vec::new(), waiting: VecDeque::new() };
-    let Some(status) = start(&mut hci) else {
-        serial_println!("bluetooth: the adapter does not answer");
-        STATE.lock().status = String::from("The Bluetooth adapter does not answer");
-        return String::new();
-    };
-    serial_println!("bluetooth: {}", status);
-    {
-        let mut s = STATE.lock();
-        s.status = status;
-        s.ready = true;
-    }
-    let mut round = 0;
-    search(); // เปิดเครื่องมาค้นหนึ่งรอบ
+    let mut hci = Host::new();
     loop {
+        // เสียบอะแดปเตอร์แล้ว: เริ่มใหม่ทั้งหมด (ถอดแล้วเสียบใหม่ก็มาที่นี่)
+        while !usb::has_bluetooth() {
+            tasks::sleep(50);
+        }
+        match start(&mut hci) {
+            Some(status) => {
+                serial_println!("bluetooth: {}", status);
+                let mut s = STATE.lock();
+                s.status = status;
+                s.ready = true;
+            }
+            None => {
+                serial_println!("bluetooth: the adapter does not answer");
+                STATE.lock().status = String::from("The Bluetooth adapter does not answer");
+            }
+        }
+        if STATE.lock().ready {
+            serve(&mut hci);
+        }
+        while usb::has_bluetooth() {
+            tasks::sleep(50);
+        }
+        serial_println!("bluetooth: the adapter is gone");
+        hci.forget_links();
+        let mut s = STATE.lock();
+        (s.ready, s.searching, s.busy, s.passkey) = (false, false, None, None);
+        s.devices.clear();
+        s.status.clear();
+    }
+}
+
+// ทำงานจนกว่าอะแดปเตอร์จะหายไป
+fn serve(hci: &mut Host) {
+    let (mut round, mut look) = (0, 0);
+    hci.tend(); // เปิดรายชื่อที่จับคู่ไว้ก่อน
+    if hci.bonds.is_empty() {
+        search(); // ยังไม่มีอุปกรณ์: ค้นให้หนึ่งรอบตอนเปิดเครื่อง
+    }
+    loop {
+        let now = crate::pic::ticks();
+        if now >= look {
+            look = now + 50;
+            if !usb::has_bluetooth() {
+                return;
+            }
+            hci.tend();
+        }
+        let asked = core::mem::take(&mut *ASKED.lock());
+        for ask in asked {
+            obey(hci, ask);
+        }
         if SEARCH.swap(false, Ordering::AcqRel) {
             round += 1;
             STATE.lock().searching = true;
-            search_once(&mut hci, round);
+            search_once(hci, round);
             STATE.lock().searching = false;
             continue;
         }
-        while let Some((code, data)) = hci.event(0) {
-            handle(code, &data, round);
+        // มีสายอยู่: เมาส์ส่งมาราวร้อยครั้งต่อวินาที ต้องถามทุก tick
+        if let Some((code, data)) = hci.event(if hci.busy() { 1 } else { 5 }) {
+            if code == 0x3E && data.first() == Some(&2) && hci.scanning {
+                for (kind, address, random) in adverts(&data) {
+                    hci.heard(kind, address, random);
+                }
+            } else {
+                handle(code, &data, round);
+            }
         }
-        tasks::sleep(10);
     }
+}
+
+fn obey(hci: &mut Host, ask: Ask) {
+    let (address, le) = match ask {
+        Ask::Disconnect(a) => return hci.disconnect(&a, false),
+        Ask::Forget(a) => return hci.disconnect(&a, true),
+        Ask::Connect(address, le) => (address, le),
+    };
+    {
+        let mut s = STATE.lock();
+        (s.busy, s.message, s.passkey) = (Some(address), None, None);
+    }
+    let found = STATE.lock().devices.iter().find(|d| d.address == address && d.le == le).cloned();
+    let (name, result) = match (hci.wake(&address), found) {
+        (Some(i), _) => (hci.bonds[i].name.clone(), hci.connect(i, None)),
+        (None, Some(d)) => (d.title(), hci.pair(address, d.random, le, d.title(), d.kind)),
+        (None, None) => (String::new(), Err(String::from("That device is not here any more"))),
+    };
+    if let Err(e) = &result {
+        serial_println!("bluetooth: {}: {}", name, e);
+    }
+    let mut s = STATE.lock();
+    (s.busy, s.passkey) = (None, None);
+    s.message = Some(match result {
+        Ok(()) => (true, format!("{} is connected", name)),
+        Err(e) => (false, e),
+    });
 }

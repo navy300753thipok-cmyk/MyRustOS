@@ -1,0 +1,14 @@
+[package]
+name = "bttest"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+aes = { version = "0.9", default-features = false }
+p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true

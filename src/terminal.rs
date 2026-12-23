@@ -115,7 +115,7 @@ Disks: df, mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow wr
   growdisk (use the free space after the end), cryptdisk (is the disk encrypted?)
   quota, repquota, setquota NAME SIZE [FILES]   how much disk a user may use
 Sound: play FILE.wav/.flac/.mp3, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
-Bluetooth: bluetooth (list devices nearby), bluetooth search
+Bluetooth: bluetooth (list devices), bluetooth search | connect NAME | disconnect NAME | remove NAME
 User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  ./FILE [ARGS]  (Ctrl+C stops)
 Linux programs (64-bit, PIE): ./FILE works too, linuxtest checks the support
@@ -1696,11 +1696,36 @@ impl Terminal {
                 }
             }
             "bluetooth" => {
-                if args == "search" {
-                    crate::bluetooth::search();
-                }
                 let s = crate::bluetooth::info();
+                let (verb, who) = args.split_once(' ').unwrap_or((args, ""));
+                let same = |name: &str, address: &[u8; 6]| !who.is_empty() && (name.eq_ignore_ascii_case(who) || crate::bt_host::text(address).eq_ignore_ascii_case(who));
+                let mine = s.mine.iter().find(|m| same(&m.name, &m.address)).map(|m| (m.address, m.le));
+                let near = s.devices.iter().find(|d| same(&d.name, &d.address)).map(|d| (d.address, d.le));
+                match (verb, mine, near) {
+                    ("", ..) => {}
+                    ("search", ..) => crate::bluetooth::search(),
+                    ("connect", Some((a, le)), _) | ("connect", None, Some((a, le))) => {
+                        crate::bluetooth::connect(a, le);
+                        let _ = writeln!(self, "connecting; see Settings > Bluetooth (a keyboard asks for a code shown there)");
+                        return;
+                    }
+                    ("disconnect", Some((a, _)), _) => return crate::bluetooth::disconnect(a),
+                    ("remove", Some((a, _)), _) => return crate::bluetooth::forget(a),
+                    ("connect" | "disconnect" | "remove", ..) => return self.error("bluetooth: no such device"),
+                    _ => return self.error("usage: bluetooth [search | connect NAME | disconnect NAME | remove NAME]"),
+                }
                 let _ = writeln!(self, "{}{}", s.status, if s.searching { "  (searching)" } else { "" });
+                for m in &s.mine {
+                    let state = match m.power {
+                        crate::bluetooth::Power::On => "connected",
+                        crate::bluetooth::Power::Connecting => "connecting",
+                        crate::bluetooth::Power::Off => "paired",
+                    };
+                    let _ = writeln!(self, "* {}  {:<10}  {:<10}  {}", crate::bt_host::text(&m.address), state, m.kind.name(), m.name);
+                }
+                if let Some((_, text)) = &s.message {
+                    let _ = writeln!(self, "{}", text);
+                }
                 for d in &s.devices {
                     let _ = writeln!(self, "  {}  {:>4} dBm  {:<10}  {}", d.address_text(), d.rssi, d.kind.name(), d.title());
                 }

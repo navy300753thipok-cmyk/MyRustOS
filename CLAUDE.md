@@ -37,8 +37,12 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
   - `src/music.rs` ถอด WAV/FLAC เอง | `src/player.rs` แอป Music (เปิด .wav/.flac จาก Files หรือ `play FILE`) ถอดในงาน "music" | `sound.rs` beep/play ใช้การ์ดเสียงถ้ามี ไม่มีใช้ PC speaker
   - หน้าจอ: ไอคอนลำโพงบนแถบบน (ลากแถบ, ล้อเมาส์, ปุ่มปิดเสียง), Settings > Sound (Test speakers, เลือกช่อง, ความดังรายโปรแกรม), แป้น Volume, คำสั่ง `volume`; ค่าของแต่ละคนใน `sound.cfg`
   - syscall 46 audio_open 47 audio_write (รอ) 48 audio_control (`myos_audio_*` ใน myos.h) ตัวอย่าง `user/tone/tone.c`
-- **Bluetooth ส่วนที่ 1 (2026-12-22)**: `usb.rs` `Kind::Bluetooth` (event/ACL ขาเข้า `Listener` วาง buffer ไว้ 16 ใบ ใบละ packet) + `src/bluetooth.rs` ชั้น HCI + ค้นหา LE และ Classic, หน้า Settings > Bluetooth, คำสั่ง `bluetooth [search]` | ยังเชื่อมต่อ/จับคู่ไม่ได้ (ถัดไป: L2CAP, SMP, GATT/HID)
-  - ทดสอบใน QEMU ด้วยอะแดปเตอร์จำลอง `tools/btsim.py PORT [--bad|--mute]` ผ่าน usb-redir (วิธีใช้อยู่ต้นไฟล์)
+- **Bluetooth ส่วนที่ 1 (2026-12-22)**: `usb.rs` `Kind::Bluetooth` (event/ACL ขาเข้า `Listener` วาง buffer ไว้ 16 ใบ ใบละ packet) + `src/bluetooth.rs` ชั้น HCI + ค้นหา LE และ Classic, หน้า Settings > Bluetooth, คำสั่ง `bluetooth [search]`
+  - **ส่วนที่ 2 (2026-12-23)**: `src/bt_host.rs` (สาย ACL, L2CAP, จับคู่ SMP/SSP, GATT, SDP, HID, ต่อกลับเอง) | `src/bt_crypto.rs` สูตรของมาตรฐาน + `src/bt_hid.rs` อ่าน report descriptor (สองไฟล์นี้ไม่พึ่งเคอร์เนล ทดสอบ `cd tools/bttest; cargo run --release`)
+  - งานเดียวทำทุกอย่าง: รออะไรก็ตามต้องรอผ่าน `pump` (`wait_event`/`wait_link`) ไม่งั้นแป้น/เมาส์ของเครื่องอื่นค้าง | ใน `on_event`/`on_acl` ใช้ `send` ห้ามใช้ `command` (รอซ้อน)
+  - **ความปลอดภัย ห้ามผ่อน**: จับคู่เฉพาะเครื่องที่ผู้ใช้กด, ไม่รับรายงานแป้นก่อนเข้ารหัส (`live && encrypted`), คนแปลกหน้าที่เรียกเข้ามาถูกปฏิเสธ, กุญแจไม่ตรง = ไม่จับคู่ใหม่เอง | กุญแจอยู่ใน `/etc/bluetooth.cfg` (600)
+  - เลขจับคู่ออก serial เฉพาะกับอะแดปเตอร์จำลอง (ผู้ผลิต 0xFFFF)
+  - ทดสอบใน QEMU ด้วยอะแดปเตอร์จำลอง `tools/btsim.py PORT [--bad|--mute|--drop|--wrong] --serial ไฟล์ log` (อุปกรณ์ 5 แบบใน `btpeers.py` ทุกตัวแอบส่งแป้นก่อนเข้ารหัส) ผ่าน usb-redir (วิธีใช้อยู่ต้นไฟล์)
 - `src/pci.rs` config space ใช้พอร์ตร่วมกันสองพอร์ต: ทุกการอ่าน/เขียนถือกุญแจ `PORTS`
 - **โปรแกรม Linux ขั้นที่ 1 (2026-12-22)**: `src/linux.rs` = ล่าม system call ของ Linux x86-64 (119 เลข) รันไฟล์ ELF ของ Linux โดยไม่แก้
   - ทางเข้า: คำสั่ง `syscall` → `linux_syscall_entry` (interrupts.rs, swapgs + `PER_CPU`, ทุกคอร์เรียก `enable_syscall`) สร้างเฟรมเหมือน interrupt เวกเตอร์ 0x81 → `process::trap` เส้นเดียวกับ int 0x80; `syscall_entry` แยกภาษาด้วยเวกเตอร์

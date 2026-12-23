@@ -1288,6 +1288,21 @@ fn keyboard_report(previous: &[u8; 8], report: &[u8; 8]) {
     }
 }
 
+// ---------- ให้ Bluetooth ใช้คิวเดียวกัน ----------
+
+pub fn push_key(usage: u8, released: bool) {
+    let code = if (0xE0..=0xE7).contains(&usage) { MODIFIERS[usage as usize - 0xE0] } else { usage_code(usage) };
+    push_code(code, released);
+}
+
+pub fn push_code(code: u16, released: bool) {
+    send_code(&mut INPUT.lock(), code, released);
+}
+
+pub fn push_mouse(event: MouseEvent) {
+    INPUT.lock().push_back(Input::Mouse(event));
+}
+
 // ---------- ให้ bluetooth.rs ใช้อะแดปเตอร์ ----------
 
 static BLUETOOTH_IN: SpinLock<VecDeque<(bool, Vec<u8>)>> = SpinLock::new(VecDeque::new());

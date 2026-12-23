@@ -6,13 +6,19 @@ it answers USB requests like a Bluetooth dongle and plays a few made-up devices 
   python tools/btsim.py 7070
   qemu ... -device qemu-xhci,id=x -chardev socket,id=bt,host=127.0.0.1,port=7070 -device usb-redir,bus=x.0,chardev=bt
 
-Only listens on this computer. Options: --bad (also sends broken packets), --mute (never answers commands)
+Only listens on this computer. Options: --bad (also sends broken packets), --mute (never answers commands),
+--serial FILE (the serial log of the machine: the keyboards read the code to type there), --wrong (types a wrong code),
+--drop (every device goes out of range once, a few seconds after it was used)
+The devices themselves are in btpeers.py.
 """
+import os
 import socket
 import struct
 import sys
 import threading
 import time
+
+from btpeers import Link, peers
 
 HELLO, CONNECT, RESET, IFACE, EPS, SET_CONF, GET_CONF, CONF_STATUS = 0, 1, 3, 4, 5, 6, 7, 8
 SET_ALT, GET_ALT, ALT_STATUS, START_INT, STOP_INT, INT_STATUS = 9, 10, 11, 15, 16, 17
@@ -40,8 +46,6 @@ def address(text):
 
 
 LE = [  # address, rssi, advertising data
-    ("C0:11:22:33:44:01", -45, ad(1, b"\x06") + ad(0x19, b"\xc2\x03") + ad(9, b"Test Mouse")),
-    ("C0:11:22:33:44:02", -62, ad(1, b"\x06") + ad(0x19, b"\xc1\x03") + ad(9, "คีย์บอร์ด".encode())),
     ("5A:00:00:00:00:03", -91, ad(0xFF, b"\x4c\x00\x10\x05")),
 ]
 CLASSIC = [  # address, rssi, class, name, sends its name while searching?
@@ -56,6 +60,71 @@ class Adapter:
         self.lock = threading.Lock()
         self.listening = False
         self.scanning = False
+        self.peers = PEERS
+        self.links = {}
+        self.wanted = None  # LE connection the computer waits for
+        self.asks, self.queued = [], []  # USB: waiting reads of the bulk pipe, data nobody asked for yet
+        self.pages = False
+        self.auth = {}
+        for p in self.peers:
+            p.link = None
+
+    # ---------- links ----------
+
+    def acl(self, data):
+        with self.lock:
+            self.queued += [data[i:i + 64] for i in range(0, len(data), 64)]
+        self.flush()
+
+    def flush(self):
+        with self.lock:
+            while self.asks and self.queued:
+                (ident, ep, stream), part = self.asks.pop(0), self.queued.pop(0)
+                self.sock.sendall(struct.pack("<IIQ", BULK, 10 + len(part), ident) + struct.pack("<BBHIH", ep, 0, len(part), stream, 0) + part)
+
+    def begin(self, peer):
+        handle = 0x40 + self.peers.index(peer)
+        peer.link = self.links[handle] = Link(self, peer, handle)
+        peer.link_owner = address("00:DE:AD:BE:EF:00") + b"\x00"
+        return peer.link
+
+    def start_life(self, link):
+        threading.Thread(target=link.peer.live, args=(link,), daemon=True).start()
+
+    def lose(self, link, why):
+        if link.open:
+            link.open = False
+            self.links.pop(link.handle, None)
+            link.peer.link = None
+            self.event(0x05, struct.pack("<BHB", 0, link.handle, why))
+            if not link.peer.le and why == 8:
+                self.later(3, lambda: self.call(link.peer))
+
+    def call(self, peer):
+        """a Classic device calls the computer"""
+        print(f"[{peer.name.decode()}] calls, computer listens: {self.pages}", flush=True)
+        if self.pages and not peer.link:
+            self.calling = peer
+            self.event(0x04, peer.address + b"\x40\x05\x00\x01")
+
+    def le_connect(self):
+        """the device the computer wants is there"""
+        for p in self.peers:
+            if p.le and self.wanted == p.air()[0] and not p.link:
+                self.wanted = None
+                a, kind = p.air()
+                link = self.begin(p)
+                self.event(0x3E, struct.pack("<BBHBB", 1, 0, link.handle, 0, kind) + a + struct.pack("<HHHB", 12, 0, 500, 0))
+                self.start_life(link)
+
+    def encrypt(self, link, key_id, key):
+        want = link.key or link.peer.bond
+        if want == (key_id, key):
+            link.encrypted = True
+            self.event(0x08, struct.pack("<BHB", 0, link.handle, 1))
+        else:
+            print(f"[{link.peer.name.decode()}] KEYS DIFFER", flush=True)
+            self.event(0x08, struct.pack("<BHB", 6, link.handle, 0))
 
     def send(self, kind, ident, data):
         with self.lock:
@@ -96,6 +165,11 @@ class Adapter:
         while self.scanning:
             for a, rssi, data in LE:
                 self.event(0x3E, bytes([2, 1, 0, 1]) + address(a) + bytes([len(data)]) + data + bytes([rssi & 255]))
+            for p in self.peers:
+                if p.le and not p.link:
+                    a, kind = p.air()
+                    data = ad(1, b"\x06") + ad(0x19, b"\xc1\x03" if p.keyboard else b"\xc2\x03") + ad(9, p.name)
+                    self.event(0x3E, bytes([2, 1, 0, kind]) + a + bytes([len(data)]) + data + bytes([p.rssi & 255]))
             if "--bad" in self.flags:
                 self.event(0x3E, b"\x02\x09\x00\x01" + address("BA:D0:00:00:00:01") + b"\xf0\x20")  # says 240 bytes, has 1
                 self.event(0x3E, b"\x02\x01\x00\x01" + address("BA:D0:00:00:00:02") + b"\x03\xff\x09AB")  # broken inside
@@ -105,6 +179,10 @@ class Adapter:
             time.sleep(0.5)
 
     def inquiry(self):
+        for p in self.peers:
+            if not p.le and not p.link:
+                cod = b"\x40\x05\x00" if p.keyboard else b"\x80\x05\x00"
+                self.event(0x2F, b"\x01" + p.address + b"\x01\x00" + cod + b"\x00\x00" + bytes([p.rssi & 255]) + ad(9, p.name).ljust(240, b"\0"))
         for a, rssi, cod, name, tells in CLASSIC:
             head = address(a) + b"\x01\x00" + cod.to_bytes(3, "little") + b"\x00\x00" + bytes([rssi & 255])
             if tells:
@@ -119,7 +197,14 @@ class Adapter:
         print(f"hci {opcode:04x} {params[:12].hex()}", flush=True)
         if "--mute" in self.flags:
             return
-        if opcode == 0x1001:
+        if opcode == 0x0C03:  # reset: every connection is gone, also those of an adapter that was pulled out
+            for p in self.peers:
+                if p.link:
+                    p.link.open = False
+                    p.link = None
+            self.links, self.scanning = {}, False
+            self.complete(opcode)
+        elif opcode == 0x1001:
             self.complete(opcode, b"\x00" + struct.pack("<BHBHH", 8, 0, 8, 0xFFFF, 0))
         elif opcode == 0x1009:
             self.complete(opcode, b"\x00" + address("00:DE:AD:BE:EF:00"))
@@ -135,8 +220,108 @@ class Adapter:
             self.status(opcode)
             name = next((n for a, _, _, n, _ in CLASSIC if address(a) == params[:6]), b"")
             self.later(0.3, lambda: self.event(0x07, b"\x00" + params[:6] + name.ljust(248, b"\0")))
+        elif opcode == 0x1005:
+            self.complete(opcode, b"\0" + struct.pack("<HBHH", 100, 0, 4, 0))
+        elif opcode == 0x2002:
+            self.complete(opcode, b"\0" + struct.pack("<HB", 27, 3))
+        elif opcode == 0x0C1A:
+            self.pages = params[0] & 2 != 0
+            if self.pages:  # somebody the computer never met calls: it must refuse
+                for p in self.peers:
+                    if not p.le and p.bond and not p.link:
+                        self.later(3, lambda p=p: self.call(p))
+                self.later(4, lambda: self.event(0x04, address("66:66:66:66:66:66") + b"\x40\x05\x00\x01"))
+            self.complete(opcode)
+        elif opcode == 0x200D:
+            self.status(opcode)
+            self.wanted = params[6:12]
+            self.later(0.2, self.le_connect)
+        elif opcode == 0x200E:
+            self.complete(opcode)
+            if self.wanted:
+                self.wanted = None
+                self.event(0x3E, struct.pack("<BBHBB", 1, 2, 0, 0, 0) + bytes(6) + bytes(7))
+        elif opcode == 0x2019:
+            self.status(opcode)
+            link = self.links.get(struct.unpack("<H", params[:2])[0])
+            if link:
+                self.later(0.05, lambda: self.encrypt(link, params[10:12] + params[2:10], params[12:28]))
+        elif opcode == 0x2013:
+            print("timing", params.hex(), flush=True)
+            self.status(opcode)
+        elif opcode == 0x0406:
+            self.status(opcode)
+            link = self.links.get(struct.unpack("<H", params[:2])[0])
+            if link:
+                self.later(0.05, lambda: self.lose(link, 0x16))
+        elif opcode in (0x0405, 0x0409):
+            self.status(opcode)
+            p = next((p for p in self.peers if p.address == params[:6] and not p.le and not p.link), None)
+
+            def answer():
+                if p:
+                    link = self.begin(p)
+                    self.event(0x03, struct.pack("<BH", 0, link.handle) + p.address + b"\x01\x00")
+                    self.start_life(link)
+                else:
+                    self.event(0x03, b"\x04\0\0" + params[:6] + b"\x01\x00")
+            self.later(0.2, answer)
+        elif opcode == 0x040A:
+            print("REFUSED", params[:6][::-1].hex(), flush=True)
+            self.status(opcode)
+        elif opcode == 0x0411:
+            self.status(opcode)
+            link = self.links[struct.unpack("<H", params[:2])[0]]
+            self.auth[link.peer.address] = link
+            self.event(0x17, link.peer.address)
+        elif opcode in (0x040B, 0x040C, 0x042B, 0x042C, 0x042D, 0x0434):
+            self.complete(opcode, b"\0" + params[:6])
+            link = self.auth.get(params[:6])
+            if link:
+                self.later(0.05, lambda: self.authenticate(link, opcode, params[6:]))
+        elif opcode == 0x0413:
+            self.status(opcode)
+            link = self.links[struct.unpack("<H", params[:2])[0]]
+            link.encrypted = True
+            self.event(0x08, struct.pack("<BHB", 0, link.handle, 1))
+        elif opcode == 0x1408:
+            self.complete(opcode, b"\0" + params[:2] + b"\x10")
         else:
             self.complete(opcode)
+
+    def authenticate(self, link, opcode, rest):
+        """Classic pairing happens inside the two adapters: this is both of them"""
+        p = link.peer
+        done = lambda status: self.event(0x06, struct.pack("<BH", status, link.handle))
+        if opcode == 0x040B:
+            if p.bond and p.bond[1] == rest[:16]:
+                p.say("knows this computer")
+                done(0)
+            else:
+                done(6)
+        elif opcode == 0x040C:
+            self.event(0x31, p.address)
+        elif opcode == 0x042B:
+            self.event(0x32, p.address + (b"\x02" if p.keyboard else b"\x03") + b"\0\x05")
+            if p.keyboard:
+                assert rest[0] == 0, "the computer must show the code"
+                self.event(0x3B, p.address + struct.pack("<I", 420137))
+                self.later(3, lambda: self.finish(link, "--wrong" not in self.flags))
+            else:
+                self.event(0x33, p.address + struct.pack("<I", 123456))
+        elif opcode == 0x042C:
+            self.finish(link, True)
+        else:
+            done(5)
+
+    def finish(self, link, good):
+        p = link.peer
+        self.event(0x36, bytes([0 if good else 5]) + p.address)
+        if good:
+            p.bond = (b"", os.urandom(16))
+            self.event(0x18, p.address + p.bond[1] + b"\x05")
+            p.say("PAIRED (classic)")
+        self.event(0x06, struct.pack("<BH", 0 if good else 5, link.handle))
 
     def guard(self, work):
         def run():
@@ -178,7 +363,22 @@ class Adapter:
                 ep, _, length, stream, high = struct.unpack("<BBHIH", data[:10])
                 if ep & 0x80 == 0:
                     self.send(BULK, ident, struct.pack("<BBHIH", ep, 0, length, stream, high))
-                # bulk in: nothing to say yet, leave it waiting
+                    body = data[10:]
+                    head, size = struct.unpack("<HH", body[:4])
+                    assert size == len(body) - 4 and size <= (27 if head & 0xFFF in self.links and self.links[head & 0xFFF].peer.le else 100), "bad piece"
+                    self.event(0x13, struct.pack("<BHH", 1, head & 0xFFF, 1))
+                    if head & 0xFFF in self.links:
+                        self.links[head & 0xFFF].took(head >> 12, body[4:])
+                else:
+                    with self.lock:
+                        self.asks.append((ident, ep, stream))
+                    self.flush()
+            elif kind == CANCEL:
+                with self.lock:
+                    mine = [a for a in self.asks if a[0] == ident]
+                    self.asks = [a for a in self.asks if a[0] != ident]
+                for a in mine:
+                    self.send(BULK, ident, struct.pack("<BBHIH", a[1], 1, 0, a[2], 0))
             elif kind == RESET:
                 self.scanning = False
 
@@ -195,16 +395,23 @@ class Adapter:
         self.send(CONTROL, ident, struct.pack("<BBBBHHH", ep, request, rtype, status, value, index, size) + reply)
 
 
+PEERS = peers(sys.argv[2:])  # outside the adapter: they remember their pairing when the computer restarts
+
+
+def serve(sock):
+    try:
+        Adapter(sock, sys.argv[2:]).run()
+    except (EOFError, OSError):
+        print("QEMU left", flush=True)
+
+
 def main():
     server = socket.create_server(("127.0.0.1", int(sys.argv[1])))
     while True:
         sock, _ = server.accept()
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         print("QEMU connected", flush=True)
-        try:
-            Adapter(sock, sys.argv[2:]).run()
-        except (EOFError, OSError):
-            print("QEMU left", flush=True)
+        threading.Thread(target=serve, args=(sock,), daemon=True).start()
 
 
 if __name__ == "__main__":
