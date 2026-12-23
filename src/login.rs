@@ -37,6 +37,7 @@ pub struct Login {
     message: String,
     waiting: Option<Answer>,
     retry_at: u64,
+    away: bool, // แค่ล็อกหน้าจอ: หน้าต่างของคนนี้ยังเปิดอยู่ข้างหลัง คนอื่นเข้าไม่ได้
 }
 
 impl Login {
@@ -53,7 +54,20 @@ impl Login {
             message: String::new(),
             waiting: None,
             retry_at: 0,
+            away: false,
         }
+    }
+
+    // ล็อกหน้าจอของคนนี้ (ปลดได้ด้วยรหัสของเขาเท่านั้น)
+    pub fn lock(name: &str) -> Login {
+        let mut login = Login::new();
+        login.users.retain(|u| u.name == name);
+        login.away = true;
+        login
+    }
+
+    pub fn is_lock(&self) -> bool {
+        self.away
     }
 
     // เริ่มที่บัญชีนี้ (หลัง log out = คนที่เพิ่งออก)
@@ -271,7 +285,7 @@ impl Login {
         }
         let b = self.button(p);
         c.blend_round(b, 8, if self.waiting.is_some() { EDGE } else { ACCENT }, 255);
-        let label = if self.locked { "Unlock" } else if self.setup { "Create account" } else { "Log in" };
+        let label = if self.locked || self.away { "Unlock" } else if self.setup { "Create account" } else { "Log in" };
         c.draw_text(b.x + (b.w - text_width(label)) / 2, b.y + 9, label, TEXT);
         let (note, color) = if !self.message.is_empty() {
             (self.message.as_str(), if self.waiting.is_some() { DIM } else { ERROR })
@@ -280,7 +294,7 @@ impl Login {
         } else if keyboard::thai_mode() {
             ("Keyboard: Thai  (` switches)", DIM)
         } else {
-            (if self.locked { "Forgot it? Type the recovery key" } else { "Enter = log in" }, DIM)
+            (if self.locked { "Forgot it? Type the recovery key" } else if self.away { "Locked. Your windows are still open" } else { "Enter = log in" }, DIM)
         };
         c.draw_text(p.x + (p.w - text_width(note)) / 2, p.bottom() - 34, note, color);
     }

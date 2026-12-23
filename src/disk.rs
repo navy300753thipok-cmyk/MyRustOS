@@ -58,6 +58,10 @@ impl Disk {
         }
     }
 
+    pub fn is_usb(&self, drive: u32) -> bool {
+        matches!(self, Disk::Usb(d) if d.drive == drive)
+    }
+
     // อ่านหลาย sector ต่อกัน (buffer ยาวเป็นจำนวนเท่าของ 512) ดิสก์แบบ DMA ทำทีเดียวได้เร็วกว่ามาก
     pub fn read_sectors(&self, lba: u32, buffer: &mut [u8]) -> Result<(), DiskError> {
         check_range(lba, buffer.len(), self.sectors())?;
@@ -101,6 +105,17 @@ impl Disk {
             Disk::Usb(_) => Ok(()), // USB stick เขียนลงจริงเมื่อคำสั่งเขียนจบ
         }
     }
+}
+
+// แฟลชไดรฟ์ที่เสียบเข้ามาตอนเปิดเครื่องอยู่ (usb::watch)
+pub fn add_usb(drive: u32, sectors: u32) -> Arc<Disk> {
+    let disk = Arc::new(Disk::Usb(UsbDisk::new(drive, sectors)));
+    DISKS.lock().push(disk.clone());
+    disk
+}
+
+pub fn remove_usb(drive: u32) {
+    DISKS.lock().retain(|d| !d.is_usb(drive));
 }
 
 fn check_range(lba: u32, bytes: usize, sectors: u32) -> Result<(), DiskError> {

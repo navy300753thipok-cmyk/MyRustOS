@@ -46,6 +46,7 @@ pub struct Files {
     problem: Option<fs::FsError>, // เปิดโฟลเดอร์นี้ไม่ได้เพราะอะไร
     pub dir: String,       // โฟลเดอร์ที่ดูอยู่ ("" = ราก)
     entries: Vec<Entry>,   // ของข้างใน (ก๊อปมาจาก FS แล้ว ไม่ต้องล็อกตอนวาด)
+    drives: Vec<String>,   // แฟลชไดรฟ์ที่เสียบอยู่ (แสดงต่อจาก Home)
     places: Vec<String>,   // โฟลเดอร์ชั้นบนสุด (แสดงใน sidebar)
     selected: Option<usize>, // แถวที่ "เคอร์เซอร์" อยู่ (ใช้กับ Open/Rename/Shift+คลิก)
     chosen: Vec<String>,     // ชื่อทุกแถวที่ถูกเลือก (เลือกหลายแถวได้ด้วย Ctrl/Shift+คลิก, Ctrl+A)
@@ -66,6 +67,7 @@ impl Files {
             problem: None,
             dir: String::from(dir),
             entries: Vec::new(),
+            drives: Vec::new(),
             places: Vec::new(),
             selected: None,
             chosen: Vec::new(),
@@ -113,6 +115,7 @@ impl Files {
             // retain = เก็บเฉพาะตัวที่เงื่อนไขจริง (ซ่อนไฟล์ตั้งค่า .cfg)
             self.entries = fs.list_dir(&self.dir);
             self.entries.retain(|e| !fs::is_hidden(&e.name));
+            self.drives = crate::fat::names();
             self.places = fs.list_dir(&self.home).into_iter().filter(|e| e.is_dir && !fs::is_hidden(&e.name)).map(|e| e.name).collect();
         }
         self.selected = selected_name.and_then(|n| self.entries.iter().position(|e| e.name == n));
@@ -181,9 +184,9 @@ impl Files {
         Rect::new(self.width - 108, 6, 100, 28)
     }
 
-    // แถวใน sidebar: 0 = Home (บ้าน), ต่อไปเป็นโฟลเดอร์ในบ้าน, แล้ว Trash, แถวสุดท้าย = Computer (ราก)
+    // แถวใน sidebar: 0 = Home (บ้าน), แฟลชไดรฟ์, โฟลเดอร์ในบ้าน, แล้ว Trash, แถวสุดท้าย = Computer (ราก)
     fn place_count(&self) -> usize {
-        self.places.len() + 3
+        self.drives.len() + self.places.len() + 3
     }
 
     fn place_rect(&self, k: usize) -> Rect {
@@ -191,14 +194,15 @@ impl Files {
     }
 
     fn place_path(&self, k: usize) -> Option<String> {
-        if k == 0 {
-            Some(self.home.clone())
-        } else if k == self.places.len() + 1 {
-            Some(self.bin.clone())
-        } else if k == self.places.len() + 2 {
-            Some(String::new())
-        } else {
-            self.places.get(k - 1).map(|n| fs::join(&self.home, n))
+        let Some(k) = k.checked_sub(1) else { return Some(self.home.clone()) };
+        if let Some(name) = self.drives.get(k) {
+            return Some(fs::join(fs::MOUNT_DIR, name));
+        }
+        let k = k - self.drives.len();
+        match self.places.get(k) {
+            Some(name) => Some(fs::join(&self.home, name)),
+            None if k == self.places.len() => Some(self.bin.clone()),
+            None => Some(String::new()),
         }
     }
 
@@ -371,6 +375,8 @@ impl Files {
             Key::Char('\n') => return self.selected.and_then(|i| self.open(i)),
             Key::Char('\u{8}') => self.go_up(), // Backspace = ขึ้นไปโฟลเดอร์แม่
             Key::Delete => return self.delete_selected(),
+            Key::F(2) => return self.selected.and_then(|i| self.path_of(i)).and_then(|_| { self.start_rename(); None }),
+            Key::F(5) => self.refresh(),
             _ => {}
         }
         None
@@ -627,7 +633,8 @@ impl Files {
         c.fill_rect(Rect::new(ox, oy + TOOLBAR_H, SIDEBAR_W, area.h - TOOLBAR_H), SIDE.now());
         c.fill_rect(Rect::new(ox + SIDEBAR_W - 1, oy + TOOLBAR_H, 1, area.h - TOOLBAR_H), LINE.now());
         c.draw_text(ox + 12, oy + TOOLBAR_H + 8, "Places", DIM.now());
-        let trash_row = self.places.len() + 1;
+        let drives = self.drives.len();
+        let trash_row = drives + self.places.len() + 1;
         for k in 0..self.place_count() {
             let row = r(self.place_rect(k));
             if row.bottom() > area.bottom() - STATUS_H {
@@ -641,6 +648,10 @@ impl Files {
             }
             if k == trash_row {
                 draw_trash(c, row.x + 10, row.y + 3);
+            } else if (1..=drives).contains(&k) {
+                // แท่ง USB: ตัวแท่งกับหัวเสียบ
+                c.blend_round(Rect::new(row.x + 8, row.y + 8, 11, 9), 2, crate::theme::ACCENT, 255);
+                c.fill_rect(Rect::new(row.x + 19, row.y + 10, 5, 5), DIM.now());
             } else {
                 draw_folder(c, row.x + 8, row.y + 5, 16, k == 0);
             }

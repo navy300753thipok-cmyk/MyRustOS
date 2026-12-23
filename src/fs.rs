@@ -294,9 +294,17 @@ pub fn written_by_map(pin: Arc<Pin>) {
     WRITTEN.lock().push(pin);
 }
 
+// เลขรุ่นของเนื้อ ไม่ซ้ำกันทั้งระบบ: บันทึกเสร็จแล้วเลขยังเท่าเดิม = ไม่มีใครแก้ระหว่างนั้น
+// ห้ามนับแยกต่อชิ้น: ไฟล์ที่ถูกเขียนใหม่ทั้งไฟล์ระหว่างบันทึกได้ชิ้นใหม่ ถ้าเริ่มนับใหม่จะได้เลขซ้ำของเก่า
+// แล้วของใหม่ถูกเข้าใจว่าบันทึกแล้ว (เคยทำข้อมูลหายเงียบ ๆ)
+fn next_stamp() -> u32 {
+    static LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
 impl Chunk {
     fn new(data: Data, dirty: bool, used: u64) -> Chunk {
-        Chunk { data, dirty, stamp: 0, pin: None, used: Cell::new(used) }
+        Chunk { data, dirty, stamp: if dirty { next_stamp() } else { 0 }, pin: None, used: Cell::new(used) }
     }
 
     fn is_pinned(&self) -> bool {
@@ -310,7 +318,7 @@ impl Chunk {
 
     // แก้เนื้อ: work ได้ทั้งชิ้น ยาวอย่างน้อย len
     fn edit(&mut self, len: usize, work: impl FnOnce(&mut Vec<u8>)) {
-        self.stamp = self.stamp.wrapping_add(1);
+        self.stamp = next_stamp();
         if self.is_pinned() {
             // SAFETY: ถือกุญแจ FS อยู่ (เคอร์เนลแก้ทีละคน) ความยาวไม่เปลี่ยน (เต็ม 64 KB แล้ว) จึงไม่มีการย้ายที่
             // โปรแกรมที่ mmap ไว้อาจอ่าน/เขียนพร้อมกันได้ ซึ่งเป็นความหมายของ MAP_SHARED อยู่แล้ว
@@ -899,7 +907,7 @@ impl RamFs {
                 Some(chunk) if chunk.data.as_slice() == part => Chunk { stamp: chunk.stamp, ..Chunk::new(chunk.stable(), chunk.dirty, chunk.used.get()) },
                 _ => {
                     added += on_disk_size(part.len());
-                    { let stamp = old.get(&(i as u32)).map_or(0, |c| c.stamp.wrapping_add(1)); Chunk { stamp, ..Chunk::new(if part.len() == data.len() { data.clone() } else { Arc::new(part.to_vec()) }, true, self.clock.get()) } }
+                    { let stamp = next_stamp(); Chunk { stamp, ..Chunk::new(if part.len() == data.len() { data.clone() } else { Arc::new(part.to_vec()) }, true, self.clock.get()) } }
                 }
             };
             c.chunks.get_mut().insert(i as u32, chunk);
@@ -1029,7 +1037,7 @@ impl RamFs {
         let Some(Node { body: Body::File(c), .. }) = self.nodes.get_mut(&pin.id) else { return };
         let hole = c.on_disk(pin.index) == 0;
         let Some(chunk) = c.chunks.get_mut().get_mut(&pin.index).filter(|chunk| chunk.pin.as_ref().is_some_and(|p| Arc::ptr_eq(p, pin))) else { return };
-        chunk.stamp = chunk.stamp.wrapping_add(1);
+        chunk.stamp = next_stamp();
         let new = !core::mem::replace(&mut chunk.dirty, true);
         c.dirty = true;
         let room = c.room + if hole && new { CHUNK as u64 } else { 0 };

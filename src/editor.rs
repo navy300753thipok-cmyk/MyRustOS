@@ -181,7 +181,9 @@ impl Editor {
         match key {
             Key::Ctrl('f') => return self.open_find(false),
             Key::Ctrl('h') => return self.open_find(true),
-            Key::Ctrl('r') => return self.run_file(),
+            Key::Ctrl('r') | Key::F(5) => return self.run_file(),
+            Key::F(3) if self.find.is_some() => return self.step(crate::keyboard::shift_held()),
+            Key::F(3) => return self.open_find(false),
             // Esc ปิดแถบค้นหาก่อน กดอีกครั้งจึงปิดหน้าต่าง
             Key::Escape if self.find.is_some() => return self.close_find(),
             _ => {}

@@ -450,6 +450,7 @@ __attribute__((used)) static void start(u64 *sp) {
     S3(1, fd3, "gh", 2), S3(1, fd, "ij", 2), S3(1, fd3, "kl", 2);
     check("O_APPEND always writes at the end", S4(17, fd2, buffer, 100, 0) == 10 && buffer[6] == 'i' && buffer[8] == 'k', st.size);
     check("shrink and grow gives zeros", S2(77, fd, 3) == 0 && S2(77, fd, 200000) == 0 && S4(17, fd2, buffer, 100, 0) == 100 && buffer[2] == 'c' && buffer[3] == 0 && buffer[99] == 0 && S4(17, fd2, buffer, 100, 199990) == 10, 0);
+    check("truncate by name", S2(76, "lt5", 7) == 0 && S2(5, fd2, &st) == 0 && st.size == 7 && S2(76, "lt5", 200000) == 0 && S2(76, "no such file", 1) == -2, st.size);
     S0(162);
     check("the same after saving it", S4(17, fd2, buffer, 100, 0) == 100 && buffer[2] == 'c' && buffer[3] == 0, 0);
     check("a hole of 3 GB costs nothing", S4(18, fd, "end", 3, 3L << 30) == 3 && S2(5, fd, &st) == 0 && st.size == (3L << 30) + 3 && S4(17, fd2, buffer, 100, 3L << 30) == 3 && buffer[2] == 'd' && S4(17, fd2, buffer, 9, 1L << 30) == 9 && buffer[8] == 0, st.size);

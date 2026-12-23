@@ -58,7 +58,7 @@ pub enum Page {
 
 const PAGES: [(Page, &str, Icon, &str); 9] = [
     // หน้า, ชื่อ, ไอคอน, คำอื่นที่คนอาจพิมพ์ค้น
-    (Page::Accounts, "Accounts", Icon::Accounts, "user password login"),
+    (Page::Accounts, "Accounts", Icon::Accounts, "user password login lock"),
     (Page::Display, "Display", Icon::Display, "screen resolution monitor"),
     (Page::Personalization, "Personalization", Icon::Palette, "wallpaper background theme font text dark light"),
     (Page::Network, "Network", Icon::Network, "internet dns ip lan wifi"),
@@ -539,6 +539,8 @@ impl Settings {
                 ];
                 self.form = Some(Form { kind: Kind::AddAccount, fields, admin: false, focus: 0 });
                 self.message = None;
+            } else if self.account_button(1 + self.is_admin as usize).contains(x, y) {
+                crate::autolock::next();
             }
             return;
         }
@@ -897,7 +899,7 @@ impl Settings {
         c.draw_text(b.x, y, "USB sticks and other FAT disks", TEXT.now());
         let volumes = crate::fat::summary();
         if volumes.is_empty() {
-            c.draw_text(b.x, y + 24, "None found (plug in before starting the computer)", DIM.now());
+            c.draw_text(b.x, y + 24, "None found (plug one in and it shows up here)", DIM.now());
         }
         for (i, (name, detail)) in volumes.iter().take(4).enumerate() {
             let row = y + 26 + i as i32 * 40;
@@ -926,6 +928,11 @@ impl Settings {
             if self.is_admin {
                 button(c, at(self.account_button(1)), "Add an account", false);
             }
+            let lock = match crate::autolock::minutes() {
+                0 => String::from("Lock by itself: never"),
+                m => format!("Lock after {} minutes", m),
+            };
+            button(c, at(self.account_button(1 + self.is_admin as usize)), &lock, false);
         }
         self.draw_message(c, b);
     }

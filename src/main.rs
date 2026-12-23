@@ -71,6 +71,8 @@ mod mem;
 mod mouse;
 mod net;
 mod nvme;
+mod png;
+mod autolock;
 mod nic;
 mod netsettings;
 mod e1000;
@@ -185,9 +187,11 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
         tasks::release(task);
     }
     if usb::has_bluetooth() {
-        if let Some(task) = tasks::spawn("bluetooth", false, bluetooth::run) {
-            tasks::release(task);
-        }
+        bluetooth::start_once();
+    }
+    // งาน "usb": เสียบ/ถอดอุปกรณ์ขณะเปิดเครื่อง
+    if let Some(task) = tasks::spawn("usb", false, usb::watch) {
+        tasks::release(task);
     }
     acpi::init(multiboot_info); // วิธีปิดเครื่องของเครื่องนี้
     if let Some(task) = tasks::spawn("powerbutton", false, acpi::watch_button) {
@@ -365,6 +369,11 @@ fn run_desktop(mut screen: Screen) -> ! {
             desktop.screen_resized(width, height);
         }
         desktop.present(&screen);
+        if let Some(area) = desktop.take_shot() {
+            let area = area.intersect(screen.bounds());
+            let picture = screen.picture(area);
+            desktop.save_shot(picture, area);
+        }
 
         // ไม่มีงานแล้ว: หลับจนกว่าจะมี interrupt (timer ปลุกอย่างช้า 1/100 วินาที)
         tasks::wait_for_work(ps2::has_data);

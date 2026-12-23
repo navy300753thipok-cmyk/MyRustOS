@@ -17,6 +17,7 @@
 //   เราแปลงเป็นรหัสแบบ PS/2 แล้วส่งให้โค้ดคีย์บอร์ด/เมาส์เดิม (ภาษาไทย Ctrl Alt ใช้ได้ทันที)
 // - แฟลชไดรฟ์ใช้ "Bulk-Only Transport": ห่อคำสั่ง SCSI (READ(10), WRITE(10)) ในซอง CBW 31 ไบต์
 //   ส่งข้อมูล แล้วรับซองตอบ CSW 13 ไบต์
+// - เสียบ/ถอดระหว่างใช้งาน: งานเบื้องหลัง "usb" ดูบิต "มีอะไรต่ออยู่" ของทุกช่อง 5 ครั้งต่อวินาที (watch)
 // - เราไม่ใช้ interrupt ของ USB: desktop ถาม (poll) ทุกรอบ ~100 ครั้งต่อวินาที เร็วพอสำหรับคน
 
 use crate::ahci::zeroed_box;
@@ -25,8 +26,10 @@ use crate::port::inb;
 use crate::spin::SpinLock;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 // ---------- ข้อมูลที่ส่งให้ desktop ----------
 
@@ -192,6 +195,10 @@ impl Listener {
 
 struct Device {
     slot: u8,
+    port: u8,
+    broken: bool, // ท่อเสีย (สายหลวม สัญญาณรบกวน): ต้องเริ่มคุยใหม่ทั้งตัว
+    drive: u32,   // แฟลชไดรฟ์: เลขประจำตัวที่ disk.rs ใช้ (0 = ไม่ใช่)
+    identity: Vec<u8>, // แฟลชไดรฟ์: ยี่ห้อ รุ่น หมายเลขเครื่อง (ใช้รู้ว่าเป็นอันเดิม)
     ep0: Ring,
     input: Box<Context>,
     output: Box<Context>,
@@ -212,6 +219,35 @@ pub struct Xhci {
     devices: Vec<Device>,
     command_done: Option<[u32; 4]>,
     transfers: Vec<[u32; 4]>, // event ของการส่งข้อมูลที่ยังไม่มีใครมารับ
+    slot_ports: [u8; 256],    // ช่องอุปกรณ์ → รูเสียบ (0 = ไม่มี)
+    opening: u8,              // ช่องที่กำลังเปิดใช้อยู่ (ทำไม่สำเร็จต้องคืน)
+    ports: Vec<Port>,
+    lost: Vec<Lost>,
+}
+
+// รูเสียบหนึ่งรู ตามที่งาน watch เห็น
+#[derive(Clone, Copy, Default)]
+struct Port {
+    since: u64, // เริ่มลองได้ตั้งแต่เวลานี้ (เสียบแล้วหน้าสัมผัสยังเด้ง รอให้นิ่งก่อน)
+    tries: u8,
+}
+
+// แฟลชไดรฟ์ที่เพิ่งหลุด: อันเดิมเสียบกลับภายใน 1 นาที = ใช้ต่อได้เลย (มือปัดโดนตอนบูตจาก USB ไฟล์ไม่หาย)
+// นานกว่านั้นอาจถูกเอาไปแก้ที่เครื่องอื่น สิ่งที่เราจำไว้ใน RAM ไม่ตรงแล้ว ห้ามใช้ต่อ
+struct Lost {
+    identity: Vec<u8>,
+    sectors: u32,
+    drive: u32,
+    at: u64,
+}
+
+const SAME_DRIVE: u64 = 60 * crate::pic::TIMER_HZ;
+static NEXT_DRIVE: AtomicU32 = AtomicU32::new(1);
+
+enum News {
+    Drive(u32),
+    Gone(u32),
+    Bluetooth,
 }
 
 fn reg(address: usize) -> u32 {
@@ -250,6 +286,7 @@ const PORT_CONNECTED: u32 = 1 << 0;
 const PORT_ENABLED: u32 = 1 << 1;
 const PORT_RESET: u32 = 1 << 4;
 const PORT_POWER: u32 = 1 << 9;
+const PORT_CONNECT_CHANGE: u32 = 1 << 17; // มีการเสียบ/ถอดตั้งแต่ล้างครั้งก่อน
 const PORT_RESET_CHANGE: u32 = 1 << 21;
 // บิตที่ "เขียน 1 = ล้าง" (ห้ามเขียนกลับไปโดยไม่ตั้งใจ) + บิต enabled (เขียน 1 = ปิดช่อง)
 const PORT_WRITE_MASK: u32 = !(PORT_ENABLED | 0x00FE_0000);
@@ -349,6 +386,10 @@ impl Xhci {
             devices: Vec::new(),
             command_done: None,
             transfers: Vec::new(),
+            slot_ports: [0; 256],
+            opening: 0,
+            ports: alloc::vec![Port::default(); max_ports + 1],
+            lost: Vec::new(),
         })
     }
 
@@ -368,7 +409,7 @@ impl Xhci {
                         self.transfers.push(event);
                     }
                 }
-                _ => {} // port status change ฯลฯ ยังไม่ใช้ (เสียบใหม่ระหว่างใช้งาน = ยังไม่รองรับ)
+                _ => {} // port status change: งาน watch ดูจากรีจิสเตอร์ของช่องเอง
             }
         }
         if any {
@@ -404,6 +445,10 @@ impl Xhci {
                 let event = self.transfers.remove(i);
                 return Some((event[2] >> 24, event[2] & 0xFF_FFFF));
             }
+            let port = self.slot_ports[slot as usize] as usize;
+            if port > 0 && reg(self.port_address(port)) & PORT_CONNECTED == 0 {
+                return None; // ถูกดึงออกไปแล้ว ไม่ต้องรอจนหมดเวลา
+            }
             delay_us(20);
         }
         None
@@ -411,33 +456,124 @@ impl Xhci {
 
     // ---------- อุปกรณ์ ----------
 
+    fn port_address(&self, port: usize) -> usize {
+        self.op + PORTS + (port - 1) * 0x10
+    }
+
     fn scan_ports(&mut self) {
         for port in 1..=self.max_ports {
-            let address = self.op + PORTS + (port - 1) * 0x10;
+            let address = self.port_address(port);
             let status = reg(address);
             if status & PORT_POWER == 0 {
                 set_reg(address, (status & PORT_WRITE_MASK) | PORT_POWER);
                 delay_ms(20);
             }
-            if reg(address) & PORT_CONNECTED == 0 {
-                continue;
+            set_reg(address, (reg(address) & PORT_WRITE_MASK) | PORT_CONNECT_CHANGE);
+            if reg(address) & PORT_CONNECTED != 0 {
+                self.open_port(port, false);
             }
-            if reg(address) & PORT_ENABLED == 0 {
-                // USB 2: ต้อง reset ช่องก่อนถึงจะใช้ได้ (USB 3 เปิดเองหลังเจรจาสาย)
-                let status = reg(address);
-                set_reg(address, (status & PORT_WRITE_MASK) | PORT_RESET);
-                wait_ms(200, || reg(address) & PORT_RESET_CHANGE != 0);
-                let status = reg(address);
-                set_reg(address, (status & PORT_WRITE_MASK) | PORT_RESET_CHANGE);
-                delay_ms(20); // ให้อุปกรณ์พักหลัง reset ตามสเปก
-            }
+        }
+    }
+
+    // เริ่มคุยกับอุปกรณ์ที่ช่องนี้ reset = เคยคุยแล้วพัง บังคับให้เริ่มใหม่
+    fn open_port(&mut self, port: usize, reset: bool) -> bool {
+        let address = self.port_address(port);
+        if reset || reg(address) & PORT_ENABLED == 0 {
+            // USB 2: ต้อง reset ช่องก่อนถึงจะใช้ได้ (USB 3 เปิดเองหลังเจรจาสาย)
             let status = reg(address);
-            if status & PORT_ENABLED == 0 {
+            set_reg(address, (status & PORT_WRITE_MASK) | PORT_RESET);
+            wait_ms(200, || reg(address) & PORT_RESET_CHANGE != 0);
+            let status = reg(address);
+            set_reg(address, (status & PORT_WRITE_MASK) | PORT_RESET_CHANGE);
+            delay_ms(20); // ให้อุปกรณ์พักหลัง reset ตามสเปก
+        }
+        let status = reg(address);
+        if status & PORT_ENABLED == 0 {
+            return false;
+        }
+        let speed = ((status >> 10) & 0xF) as u8;
+        self.opening = 0;
+        match self.attach(port as u8, speed) {
+            Some(device) => {
+                self.devices.push(device);
+                true
+            }
+            None => {
+                self.release_slot(self.opening);
+                false
+            }
+        }
+    }
+
+    // คืนช่องอุปกรณ์ให้ตัวควบคุม (Disable Slot): หลังจากนี้มันไม่แตะหน่วยความจำของอุปกรณ์นั้นอีก
+    fn release_slot(&mut self, slot: u8) -> bool {
+        if slot == 0 {
+            return true;
+        }
+        let done = self.command([0, 0, 0, (10 << 10) | ((slot as u32) << 24)]).is_some();
+        self.dcbaa.0[slot as usize] = 0;
+        self.slot_ports[slot as usize] = 0;
+        self.transfers.retain(|e| (e[3] >> 24) as u8 != slot);
+        done
+    }
+
+    // อุปกรณ์หายไป (หรือต้องเริ่มใหม่)
+    fn detach(&mut self, index: usize, news: &mut Vec<News>) {
+        let device = self.devices.swap_remove(index);
+        match &device.kind {
+            // แป้นที่กดค้างอยู่ตอนดึงสาย: ปล่อยให้ ไม่งั้น Shift/Ctrl ค้างตลอด
+            Kind::Keyboard { previous, .. } => keyboard_report(previous, &[0; 8]),
+            Kind::Mouse { .. } => INPUT.lock().push_back(Input::Mouse(MouseEvent { dx: 0, dy: 0, wheel: 0, buttons: Buttons { left: false, right: false, middle: false } })),
+            Kind::Storage { sectors, .. } => {
+                self.lost.retain(|l| l.identity != device.identity);
+                self.lost.push(Lost { identity: device.identity.clone(), sectors: *sectors, drive: device.drive, at: crate::pic::ticks() });
+                news.push(News::Gone(device.drive));
+            }
+            _ => {}
+        }
+        serial_println!("usb: port {} is empty now", device.port);
+        if !self.release_slot(device.slot) {
+            core::mem::forget(device); // ตัวควบคุมไม่ตอบ: อาจยังเขียนหน่วยความจำก้อนนี้อยู่ ยอมเสียไปดีกว่าให้คนอื่นใช้
+        }
+    }
+
+    // เทียบสิ่งที่ต่ออยู่จริงกับที่เรารู้จัก (งาน watch เรียก 5 ครั้งต่อวินาที)
+    fn check_ports(&mut self, news: &mut Vec<News>) {
+        self.poll_events();
+        let now = crate::pic::ticks();
+        for port in 1..=self.max_ports {
+            let address = self.port_address(port);
+            let status = reg(address);
+            if status == u32::MAX {
+                return; // ตัวควบคุมหายไปจากบัส
+            }
+            let connected = status & PORT_CONNECTED != 0;
+            let changed = status & PORT_CONNECT_CHANGE != 0; // ถอดแล้วเสียบใหม่เร็วกว่าที่เราดู ก็ยังเห็นจากบิตนี้
+            if changed {
+                set_reg(address, (status & PORT_WRITE_MASK) | PORT_CONNECT_CHANGE);
+                self.ports[port] = Port { since: now + 15, tries: 0 };
+            }
+            let known = self.devices.iter().position(|d| d.port as usize == port);
+            let mut reset = false;
+            if let Some(i) = known {
+                reset = self.devices[i].broken;
+                if connected && !changed && !reset {
+                    continue;
+                }
+                self.detach(i, news);
+            }
+            let p = self.ports[port];
+            if !connected || now < p.since || p.tries >= 3 {
                 continue;
             }
-            let speed = ((status >> 10) & 0xF) as u8;
-            if let Some(device) = self.attach(port as u8, speed) {
-                self.devices.push(device);
+            self.ports[port] = Port { since: now + 50, tries: p.tries + 1 };
+            if self.open_port(port, reset || p.tries > 0) {
+                self.ports[port].tries = 0;
+                match self.devices.last() {
+                    Some(Device { kind: Kind::Storage { sectors, .. }, drive, .. }) if *sectors > 0 => news.push(News::Drive(*drive)),
+                    Some(Device { kind: Kind::Bluetooth { .. }, .. }) => news.push(News::Bluetooth),
+                    _ => {}
+                }
             }
         }
     }
@@ -449,7 +585,9 @@ impl Xhci {
     fn attach(&mut self, port: u8, speed: u8) -> Option<Device> {
         let event = self.command([0, 0, 0, 9 << 10])?; // Enable Slot
         let slot = (event[3] >> 24) as u8;
-        let mut device = Device { slot, ep0: Ring::new(), input: zeroed_box(), output: zeroed_box(), kind: Kind::Other };
+        self.opening = slot;
+        self.slot_ports[slot as usize] = port;
+        let mut device = Device { slot, port, broken: false, drive: 0, identity: Vec::new(), ep0: Ring::new(), input: zeroed_box(), output: zeroed_box(), kind: Kind::Other };
         self.dcbaa.0[slot as usize] = device.output.0.as_ptr() as u64;
         // ขนาด packet แรกของ endpoint 0 ตามความเร็ว (ความเร็ว 1 = Full, 2 = Low, 3 = High, 4+ = Super)
         let mut max_packet = match speed {
@@ -580,13 +718,40 @@ impl Xhci {
             let out_ring = Ring::new();
             self.configure(&device, &[(in_dci, 6, in_size, 0, in_ring.address()), (out_dci, 2, out_size, 0, out_ring.address())], speed)?;
             device.kind = Kind::Storage { in_dci, in_ring, out_dci, out_ring, buffer: big, tag: 1, sectors: 0 };
+            device.identity = self.identity(&mut device);
             let sectors = self.storage_start(&mut device);
             serial_println!("usb: port {} USB drive, {} MB", port, sectors as u64 * 512 >> 20);
             if let Kind::Storage { sectors: s, .. } = &mut device.kind {
                 *s = sectors;
             }
+            let now = crate::pic::ticks();
+            let same = self.lost.iter().position(|l| l.identity == device.identity && l.sectors == sectors && now - l.at < SAME_DRIVE);
+            device.drive = match same {
+                Some(i) => self.lost.swap_remove(i).drive,
+                None => NEXT_DRIVE.fetch_add(1, Ordering::Relaxed),
+            };
         }
         Some(device)
+    }
+
+    // ยี่ห้อ + รุ่น + หมายเลขเครื่อง ไม่มีหมายเลข (ของถูกบางอัน) = ใช้รูเสียบแทน ต้องกลับรูเดิมถึงนับว่าอันเดิม
+    fn identity(&mut self, device: &mut Device) -> Vec<u8> {
+        let port = device.port;
+        let mut buffer: Box<Small> = zeroed_box();
+        if self.control(device, 0x80, 6, 0x0100, 0, Some((&mut buffer.0[..18], true))).is_none() {
+            return alloc::vec![port];
+        }
+        let mut out = buffer.0[8..14].to_vec();
+        let serial = buffer.0[16];
+        buffer.0.fill(0);
+        let found = serial != 0 && self.control(device, 0x80, 6, 0x0300 | serial as u16, 0x0409, Some((&mut buffer.0[..64], true))).is_some();
+        let length = (buffer.0[0] as usize).min(64);
+        if found && length > 2 {
+            out.extend_from_slice(&buffer.0[2..length]);
+        } else {
+            out.push(port);
+        }
+        out
     }
 
     // Configure Endpoint: (dci, ชนิด, ขนาด packet, interval จาก descriptor, ที่อยู่วง)
@@ -706,7 +871,11 @@ impl Xhci {
                 _ => {}
             }
         }
-        self.queue_report(&mut device);
+        if code == 1 || code == 13 {
+            self.queue_report(&mut device);
+        } else {
+            device.broken = true; // ขอรายงานต่อบนท่อที่หยุดแล้วไม่ได้ผล: ถอด หรือให้ watch เริ่มใหม่
+        }
         self.devices.push(device);
         true
     }
@@ -841,8 +1010,8 @@ impl Xhci {
         Some(())
     }
 
-    fn storage_io(&mut self, slot: u8, lba: u32, data: &mut [u8], write: bool) -> Option<()> {
-        let index = self.devices.iter().position(|d| d.slot == slot)?;
+    fn storage_io(&mut self, drive: u32, lba: u32, data: &mut [u8], write: bool) -> Option<()> {
+        let index = self.devices.iter().position(|d| d.drive == drive && !d.broken)?;
         let mut device = self.devices.swap_remove(index);
         let mut result = Some(());
         for (i, chunk) in data.chunks_mut(65536).enumerate() {
@@ -858,6 +1027,7 @@ impl Xhci {
                 }
             }
             if self.scsi(&mut device, &command, chunk.len(), write).is_none() {
+                device.broken = true;
                 result = None;
                 break;
             }
@@ -903,7 +1073,7 @@ const USAGE_TO_SET1: [u16; 0x64] = [
     0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, // 1-0
     0x1C, 0x01, 0x0E, 0x0F, 0x39, 0x0C, 0x0D, 0x1A, 0x1B, 0x2B, 0x2B, 0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3A, // Enter .. Caps
     0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x57, 0x58, // F1-F12
-    0, 0x46, 0, 0xE052, 0xE047, 0xE049, 0xE053, 0xE04F, 0xE051, // PrtSc ScrLk Pause Ins Home PgUp Del End PgDn
+    0xE037, 0x46, 0, 0xE052, 0xE047, 0xE049, 0xE053, 0xE04F, 0xE051, // PrtSc ScrLk Pause Ins Home PgUp Del End PgDn
     0xE04D, 0xE04B, 0xE050, 0xE048, // ขวา ซ้าย ลง ขึ้น
     0x45, 0xE035, 0x37, 0x4A, 0x4E, 0xE01C, // NumLock, แป้นตัวเลข / * - + Enter
     0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49, 0x52, 0x53, // แป้นตัวเลข 1-9 0 .
@@ -976,26 +1146,62 @@ pub fn bluetooth_send(data: &[u8], command: bool) -> bool {
 
 // ---------- ให้ disk.rs ใช้แฟลชไดรฟ์ ----------
 
-// (ตัวควบคุม, ช่องอุปกรณ์, จำนวน sector) ของแฟลชไดรฟ์ทุกอัน
-pub fn drives() -> Vec<(usize, u8, u32)> {
+// (เลขประจำตัว, จำนวน sector) ของแฟลชไดรฟ์ทุกอัน
+pub fn drives() -> Vec<(u32, u32)> {
     let controllers = CONTROLLERS.lock();
     let mut out = Vec::new();
-    for (i, c) in controllers.iter().enumerate() {
-        for d in &c.devices {
-            if let Kind::Storage { sectors, .. } = d.kind {
-                if sectors > 0 {
-                    out.push((i, d.slot, sectors));
-                }
+    for d in controllers.iter().flat_map(|c| &c.devices) {
+        if let Kind::Storage { sectors, .. } = d.kind {
+            if sectors > 0 {
+                out.push((d.drive, sectors));
             }
         }
     }
     out
 }
 
-pub fn drive_io(controller: usize, slot: u8, lba: u32, data: &mut [u8], write: bool) -> bool {
+pub fn drive_io(drive: u32, lba: u32, data: &mut [u8], write: bool) -> bool {
     let mut controllers = CONTROLLERS.lock();
-    match controllers.get_mut(controller) {
-        Some(c) => c.storage_io(slot, lba, data, write).is_some(),
-        None => false,
+    let Some(c) = controllers.iter_mut().find(|c| c.devices.iter().any(|d| d.drive == drive)) else { return false };
+    c.storage_io(drive, lba, data, write).is_some()
+}
+
+// ---------- เสียบ/ถอดขณะเปิดเครื่อง ----------
+
+// งานเบื้องหลัง: ทำทั้งชีวิตเครื่อง (คีย์บอร์ด/เมาส์ใช้ได้เองทันทีที่ check_ports เปิดมันขึ้นมา)
+pub fn watch() -> String {
+    let count = CONTROLLERS.lock().len();
+    let mut news = Vec::new();
+    while count > 0 {
+        crate::tasks::sleep(20);
+        for i in 0..count {
+            CONTROLLERS.lock()[i].check_ports(&mut news);
+        }
+        // ปล่อยกุญแจก่อน: ข้างในนี้ต้องอ่านไดรฟ์
+        for item in news.drain(..) {
+            match item {
+                News::Drive(drive) => {
+                    let Some((_, sectors)) = drives().into_iter().find(|d| d.0 == drive) else { continue };
+                    let text = crate::fat::plugged(crate::disk::add_usb(drive, sectors));
+                    let text = if crate::storage::is_on(drive) { String::from("Your files are back, everything is being saved again") } else { text };
+                    *crate::vm::NOTICE.lock() = Some(text);
+                }
+                News::Gone(drive) => {
+                    let ours = crate::storage::is_on(drive);
+                    let names = crate::fat::unplugged(drive);
+                    crate::disk::remove_usb(drive);
+                    let text = if ours {
+                        Some(String::from("Your files are on the USB drive you removed! Put it back now"))
+                    } else {
+                        names.first().map(|n| alloc::format!("USB drive {} was removed", n))
+                    };
+                    if text.is_some() {
+                        *crate::vm::NOTICE.lock() = text;
+                    }
+                }
+                News::Bluetooth => crate::bluetooth::start_once(),
+            }
+        }
     }
+    String::new()
 }

@@ -2582,9 +2582,12 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
                 return -EFBIG;
             }
             if number == 76 {
-                return path(HERE, a, &|p| match FS.lock().check(p, fs::W).and_then(|_| fs::open_handle(p)) {
-                    Ok(h) => simple(h.set_len(b as usize).and_then(|_| h.flush())),
-                    Err(e) => errno(e),
+                return path(HERE, a, &|p| {
+                    let allowed = FS.lock().check(p, fs::W); // แยกบรรทัด: กุญแจต้องคืนก่อน open_handle ซึ่งขอกุญแจเดียวกัน
+                    match allowed.and_then(|_| fs::open_handle(p)) {
+                        Ok(h) => simple(h.set_len(b as usize).and_then(|_| h.flush())),
+                        Err(e) => errno(e),
+                    }
                 });
             }
             match object(a) {

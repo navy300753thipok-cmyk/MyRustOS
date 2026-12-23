@@ -381,7 +381,17 @@ fn search_once(hci: &mut Hci, round: u32) {
     STATE.lock().devices.retain(|d| d.seen + 1 >= round);
 }
 
-pub fn run() -> String {
+// เรียกได้หลายครั้ง (มีอะแดปเตอร์ตั้งแต่บูต หรือเสียบทีหลัง) เริ่มงานแค่ครั้งแรก
+pub fn start_once() {
+    static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !STARTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        if let Some(task) = crate::tasks::spawn("bluetooth", false, run) {
+            crate::tasks::release(task);
+        }
+    }
+}
+
+fn run() -> String {
     let mut hci = Hci { partial: Vec::new(), waiting: VecDeque::new() };
     let Some(status) = start(&mut hci) else {
         serial_println!("bluetooth: the adapter does not answer");

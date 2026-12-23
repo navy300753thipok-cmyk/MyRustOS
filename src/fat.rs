@@ -55,6 +55,7 @@ pub struct Volume {
     pub kind: Kind,
     pub writable: bool,           // ผู้ใช้สั่ง mount -w แล้ว
     pub no_write: Option<&'static str>, // เหตุผลที่ห้ามเขียนเด็ดขาด
+    gone: bool, // ไดรฟ์ถูกถอดไปแล้ว (เก็บช่องไว้: ที่อื่นอ้างถึง volume ด้วยลำดับ ลบออกแล้วลำดับจะเลื่อนไปโดนอันอื่น)
     disk: Arc<Disk>,
     start: u32, // sector แรกของพาร์ทิชันบนดิสก์
     cluster_sectors: u32,
@@ -200,7 +201,7 @@ pub fn scan(disks: &[Arc<Disk>]) {
         base.truncate(16);
         let mut name = base.clone();
         let mut n = 2;
-        while volumes.iter().any(|o| o.name == name) {
+        while volumes.iter().any(|o| !o.gone && o.name == name) {
             name = alloc::format!("{}{}", base, n);
             n += 1;
         }
@@ -263,6 +264,7 @@ impl Volume {
             kind,
             writable: false,
             no_write,
+            gone: false,
             disk,
             start,
             cluster_sectors,
@@ -947,7 +949,7 @@ fn fat_now() -> (u32, u32) {
 const CHUNK: usize = 256 * 1024;
 
 pub fn index_of(name: &str) -> Option<usize> {
-    VOLUMES.lock().iter().position(|v| v.name == name)
+    VOLUMES.lock().iter().position(|v| !v.gone && v.name == name)
 }
 
 pub fn read_file(volume: usize, path: &str) -> Result<Vec<u8>, FsError> {
@@ -1045,6 +1047,7 @@ pub fn summary() -> Vec<(String, String)> {
     VOLUMES
         .lock()
         .iter()
+        .filter(|v| !v.gone)
         .map(|v| {
             let mode = if v.no_write.is_none() && v.writable { "read and write" } else { "read-only" };
             let name = alloc::format!("{}  {}  \"{}\"", v.name, crate::files::size_text(v.size_bytes() as usize), v.label);
@@ -1058,6 +1061,7 @@ pub fn describe() -> Vec<String> {
     VOLUMES
         .lock()
         .iter()
+        .filter(|v| !v.gone)
         .map(|v| {
             let mode = match (v.no_write, v.writable) {
                 (Some(why), _) => alloc::format!("read-only ({})", why),
@@ -1071,7 +1075,7 @@ pub fn describe() -> Vec<String> {
 
 pub fn set_writable(name: &str, on: bool) -> Result<(), &'static str> {
     let mut volumes = VOLUMES.lock();
-    let v = volumes.iter_mut().find(|v| v.name == name).ok_or("no such volume (see mount)")?;
+    let v = volumes.iter_mut().find(|v| !v.gone && v.name == name).ok_or("no such volume (see mount)")?;
     if on {
         if let Some(why) = v.no_write {
             return Err(why);
@@ -1082,5 +1086,29 @@ pub fn set_writable(name: &str, on: bool) -> Result<(), &'static str> {
 }
 
 pub fn names() -> Vec<String> {
-    VOLUMES.lock().iter().map(|v| v.name.clone()).collect()
+    VOLUMES.lock().iter().filter(|v| !v.gone).map(|v| v.name.clone()).collect()
+}
+
+// เสียบแฟลชไดรฟ์เข้ามา: หา FAT บนนั้น คืนข้อความบอกผู้ใช้
+pub fn plugged(disk: Arc<Disk>) -> String {
+    let before = VOLUMES.lock().len();
+    scan(&[disk]);
+    let names: Vec<String> = VOLUMES.lock()[before..].iter().map(|v| v.name.clone()).collect();
+    crate::fs::FS.lock().touch(); // หน้าต่าง Files ที่เปิดอยู่จะเห็นเอง
+    match names.first() {
+        Some(name) => alloc::format!("USB drive {} is ready, open it in Files", name),
+        None => String::from("USB drive found, but there is nothing on it My Rust OS can open (it needs FAT32)"),
+    }
+}
+
+// ถอดออกไปแล้ว คืนชื่อที่หายไป
+pub fn unplugged(drive: u32) -> Vec<String> {
+    let mut names = Vec::new();
+    for v in VOLUMES.lock().iter_mut().filter(|v| !v.gone && v.disk.is_usb(drive)) {
+        v.gone = true;
+        v.cache = None;
+        names.push(v.name.clone());
+    }
+    crate::fs::FS.lock().touch();
+    names
 }

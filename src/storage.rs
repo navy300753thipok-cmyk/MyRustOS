@@ -197,6 +197,11 @@ pub fn info() -> Option<Info> {
     INFO.lock().clone()
 }
 
+// ไฟล์ของเราอยู่บนแฟลชไดรฟ์อันนี้ไหม
+pub fn is_on(drive: u32) -> bool {
+    READER.lock().as_ref().is_some_and(|(part, _)| part.disk.is_usb(drive))
+}
+
 // มีดิสก์แต่ใช้ไม่ได้ เพราะอะไร (ให้คำสั่ง df และ Settings บอกผู้ใช้)
 pub fn problem() -> Option<&'static str> {
     *PROBLEM.lock()
@@ -212,7 +217,60 @@ pub fn give_up(why: &'static str) {
 }
 
 pub fn with_volume<R>(work: impl FnOnce(&mut Volume<Part>) -> R) -> Option<R> {
-    VOLUME.lock().as_mut().map(work)
+    let mut guard = VOLUME.lock();
+    let v = guard.as_mut()?;
+    refresh(v).ok()?;
+    Some(work(v))
+}
+
+// ---------- หลังบันทึกไม่สำเร็จ ----------
+// ไม่รู้แน่ว่าดิสก์อยู่สภาพไหน: อาจไม่มีอะไรเกิดเลย หรือชุดนั้นลงไปแล้วทั้งชุดแต่คำตอบหายระหว่างทาง (ไดรฟ์ USB ถูกดึง)
+// กติกา: ทิ้งทุกอย่างที่จำไว้ เปิดจากดิสก์ใหม่ (STALE) แล้วครั้งถัดไปถามดิสก์ว่าของแต่ละไฟล์อยู่ไหนจริง (Doubt)
+// ห้ามใช้ที่อยู่ที่ RAM จำ: ถ้าดิสก์เปลี่ยนไปแล้ว การ "คืนที่เดิม" จะเป็นการคืนซ้ำ ซึ่งอาจไปโดนที่ของไฟล์อื่น
+
+static STALE: AtomicBool = AtomicBool::new(false); // เปิดใหม่ยังไม่สำเร็จ (ไดรฟ์ยังไม่กลับมา)
+static DOUBT: SpinLock<Option<BTreeMap<u64, u32>>> = SpinLock::new(None); // เลข inode ที่จองไปในครั้งที่ล้มเหลว อาจมีจริงบนดิสก์แล้ว
+
+fn refresh(v: &mut Volume<Part>) -> Result<(), Error> {
+    if STALE.load(Ordering::Relaxed) {
+        let part = v.dev.clone();
+        let sectors = part.sectors;
+        *v = Volume::mount(part, sectors)?;
+        STALE.store(false, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+// แก้ชุดที่จะบันทึกให้ตรงกับที่อยู่บนดิสก์จริง (ต้องทำก่อนจองอะไรใหม่)
+fn reconcile(v: &mut Volume<Part>, changes: &mut Changes, tried: &BTreeMap<u64, u32>) -> Result<(), Error> {
+    let mut left = tried.clone();
+    for c in changes.nodes.iter_mut() {
+        let maybe = left.remove(&c.id);
+        if c.ino == 0 {
+            // ไฟล์ใหม่ที่จองเลขไว้ครั้งก่อน: ถ้าดิสก์รู้จักเลขนั้นแล้ว ใช้ต่อ ไม่สร้างซ้ำ
+            if let Some(ino) = maybe {
+                if v.attr(ino)?.mode != 0 {
+                    c.ino = ino;
+                }
+            }
+        }
+        if c.ino != 0 {
+            if let Work::File { extents, valid, .. } = &mut c.work {
+                *extents = Arc::new(v.extents(c.ino)?);
+                // ไม่เกินที่ RAM เชื่อว่าใช้ได้ (ไฟล์ที่ถูกตัดแล้วขยาย ส่วนหลังจุดตัดต้องเป็นศูนย์ ไม่ใช่ของเก่า)
+                *valid = (*valid).min(v.attr(c.ino)?.size as usize);
+            }
+        }
+    }
+    // ที่ลบไปแล้วบนดิสก์จริง ไม่ต้องลบอีก (เลขนั้นอาจกำลังจะเป็นของไฟล์ใหม่)
+    let mut dead = Vec::new();
+    for ino in core::mem::take(&mut changes.dead).into_iter().chain(left.into_values()) {
+        if v.attr(ino)?.mode != 0 && !dead.contains(&ino) {
+            dead.push(ino);
+        }
+    }
+    changes.dead = dead;
+    Ok(())
 }
 
 // เปิดดิสก์เดิมใหม่จากศูนย์ (ไม่ใช้อะไรที่จำไว้) เพื่ออ่านกลับมาตรวจ
@@ -263,7 +321,12 @@ fn now() -> u32 {
 pub fn save(changes: &mut Changes) -> Result<(u64, Vec<Option<Vec<Extent>>>), Error> {
     let mut guard = VOLUME.lock();
     let v = guard.as_mut().ok_or(Error::Io)?;
+    refresh(v)?;
+    let mut doubt = DOUBT.lock();
     let result = (|| {
+        if let Some(tried) = doubt.as_ref() {
+            reconcile(v, changes, tried)?;
+        }
         if CLOSED.load(Ordering::Relaxed) {
             v.set_in_use(true, now())?;
             CLOSED.store(false, Ordering::Relaxed);
@@ -272,16 +335,17 @@ pub fn save(changes: &mut Changes) -> Result<(u64, Vec<Option<Vec<Extent>>>), Er
     })();
     match result {
         Ok(done) => {
+            *doubt = None;
             publish(v);
             Ok(done)
         }
         Err(e) => {
+            let tried = doubt.get_or_insert_with(BTreeMap::new);
+            // เฉพาะไฟล์ใหม่ที่ RAM ยังไม่ถือว่ามีบนดิสก์: รายการนี้ใช้ลบของที่ไม่มีเจ้าของด้วย ห้ามมีไฟล์เดิมปน
+            tried.extend(changes.nodes.iter().filter(|c| c.ino != 0 && !changes.inos.contains_key(&c.id)).map(|c| (c.id, c.ino)));
             changes.nodes.iter_mut().for_each(|c| if !changes.inos.contains_key(&c.id) { c.ino = 0 });
-            let part = v.dev.clone();
-            let sectors = part.sectors;
-            if let Ok(again) = Volume::mount(part, sectors) {
-                *v = again;
-            }
+            STALE.store(true, Ordering::Relaxed);
+            let _ = refresh(v); // ไดรฟ์หายไป: ครั้งหน้าลองใหม่ ระหว่างนี้ไม่มีใครใช้ของที่ทำค้าง
             Err(e)
         }
     }
@@ -295,6 +359,7 @@ fn apply(v: &mut Volume<Part>, changes: &mut Changes) -> Result<(u64, Vec<Option
     let above = |inos: &BTreeMap<u64, u32>, id: u64| parents.get(&id).and_then(|dir| inos.get(dir)).copied().unwrap_or(ext4::ROOT);
     // 1) ของใหม่ทุกชิ้นได้เลข inode (แม่ถูกสร้างก่อนลูก เลขใน RAM จึงเรียงถูกอยู่แล้ว)
     let mut fresh = BTreeSet::new();
+    inos.extend(changes.nodes.iter().filter(|c| c.ino != 0).map(|c| (c.id, c.ino)));
     for c in changes.nodes.iter_mut().filter(|c| c.ino == 0) {
         c.ino = v.new_inode(above(&inos, c.id), &c.attr)?;
         inos.insert(c.id, c.ino);
@@ -340,7 +405,7 @@ fn apply(v: &mut Volume<Part>, changes: &mut Changes) -> Result<(u64, Vec<Option
                 place = Some(new);
             }
             Work::Link(target) => v.write_link(c.ino, &c.attr, target)?,
-            Work::Dir if fresh.contains(&c.id) => v.init_dir(c.ino, above(&inos, c.id), &c.attr)?,
+            Work::Dir if fresh.contains(&c.id) || v.attr(c.ino)?.size == 0 => v.init_dir(c.ino, above(&inos, c.id), &c.attr)?,
             _ => {}
         }
         places.push(place);
@@ -441,7 +506,7 @@ fn step(v: &mut Volume<Part>, now: u32) -> Result<(), Error> {
 pub fn close() -> bool {
     match VOLUME.lock().as_mut() {
         Some(v) if READY.load(Ordering::Relaxed) && !CLOSED.load(Ordering::Relaxed) => {
-            let good = v.set_in_use(false, now()).is_ok();
+            let good = refresh(v).is_ok() && v.set_in_use(false, now()).is_ok();
             CLOSED.store(good, Ordering::Relaxed);
             good
         }

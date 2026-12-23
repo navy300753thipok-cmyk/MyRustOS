@@ -481,6 +481,8 @@ enum Cursor {
 }
 
 pub struct Desktop {
+    touched: u64,          // แตะแป้นหรือเมาส์ครั้งล่าสุดเมื่อไร (autolock.rs)
+    shot: Option<Rect>,    // ขอถ่ายภาพส่วนนี้ของจอหลังวาดเสร็จ
     login: Option<Login>, // Some = ยังไม่มีใครล็อกอิน: เห็นแค่หน้าล็อกอิน
     user: String,         // ชื่อคนที่ล็อกอินอยู่
     home: String,         // บ้านของเขา (path เต็ม): ไอคอนบน desktop = ของในนี้
@@ -542,6 +544,8 @@ const NO_RECT: Rect = Rect::new(0, 0, 0, 0);
 impl Desktop {
     const fn new() -> Desktop {
         Desktop {
+            touched: 0,
+            shot: None,
             login: None,
             user: String::new(),
             home: String::new(),
@@ -653,11 +657,62 @@ impl Desktop {
         self.wallpaper = wallpaper::load();
         crate::letters::load();
         crate::theme_choice::load();
+        crate::autolock::load();
         audio::load_settings();
         crate::display::load();
         self.sync_icons();
         self.open(AppKind::Terminal);
         self.mark_all();
+    }
+
+    // ล็อกหน้าจอ: โปรแกรมทำงานต่อ แต่ไม่มีใครเห็นหรือกดอะไรได้จนกว่าจะใส่รหัส
+    fn lock(&mut self) {
+        if self.login.is_some() || self.user.is_empty() {
+            return;
+        }
+        if !users::has_password(&self.user) {
+            self.show_toast(String::from("Set a password first (Settings > Accounts)"));
+            return;
+        }
+        self.close_menu();
+        self.finish_switch();
+        self.start_open = false;
+        self.net_menu_open = false;
+        self.sound_menu_open = false;
+        self.drag = None;
+        self.snap = None;
+        self.anim = None;
+        self.login = Some(Login::lock(&self.user));
+        self.mark_all();
+    }
+
+    // ---------- ถ่ายภาพหน้าจอ ----------
+
+    pub fn take_shot(&mut self) -> Option<Rect> {
+        self.shot.take()
+    }
+
+    // บีบและบันทึกในงานเบื้องหลัง หน้าจอไม่ต้องรอ
+    pub fn save_shot(&mut self, picture: Vec<u8>, area: Rect) {
+        let folder = crate::fs::join(&self.home, "Pictures");
+        let t = rtc::now();
+        let name = alloc::format!("Screenshot {}-{:02}-{:02} {:02}.{:02}.{:02}.png", t.year, t.month, t.day, t.hour, t.minute, t.second);
+        let work = move || {
+            let data = crate::png::encode(area.w as usize, area.h as usize, &picture);
+            drop(picture);
+            let _ = crate::fs::mkdir_any(&folder); // มีอยู่แล้วก็ไม่เป็นไร
+            let path = crate::fs::FS.lock().free_name(&folder, &name);
+            let text = match crate::fs::store_any(&path, alloc::sync::Arc::new(data)) {
+                Ok(()) => alloc::format!("Saved in Pictures: {}", crate::fs::base_name(&path)),
+                Err(e) => alloc::format!("The picture was not saved: {}", e),
+            };
+            *crate::vm::NOTICE.lock() = Some(text);
+            String::new()
+        };
+        match crate::tasks::spawn("screenshot", false, work) {
+            Some(task) => crate::tasks::release(task),
+            None => self.show_toast(String::from("The system is too busy, try again")),
+        }
     }
 
     // ออกจากระบบ: ปิดทุกหน้าต่าง (terminal ปิด = โปรแกรมและงานที่สั่งจากมันหยุดด้วย) แล้วกลับไปหน้าล็อกอิน
@@ -1373,6 +1428,7 @@ impl Desktop {
     // ---------- เมาส์ ----------
 
     pub fn mouse(&mut self, event: &MouseEvent) {
+        self.touched = crate::pic::ticks();
         self.pointer_x = (self.pointer_x + event.dx).clamp(0, self.width - 1);
         self.pointer_y = (self.pointer_y - event.dy).clamp(0, self.height - 1); // dy บวก = ขึ้น
 
@@ -2016,6 +2072,7 @@ impl Desktop {
                 item("Restart", "", MenuCmd::Power(StartTarget::Restart), true),
                 item("Shut down", "", MenuCmd::Power(StartTarget::ShutDown), true),
                 separator(),
+                item("Lock screen", "Win+L", MenuCmd::Key(Key::Lock), true),
                 item("Log out", "", MenuCmd::Power(StartTarget::LogOut), true),
             ];
         }
@@ -2445,10 +2502,25 @@ impl Desktop {
     // ---------- แป้นพิมพ์ ----------
 
     pub fn key(&mut self, key: Key) {
+        self.touched = crate::pic::ticks();
         if let Some(login) = &mut self.login {
             login.key(key);
             self.mark_all();
             return;
+        }
+        // ใช้ได้ทุกเมื่อ แม้เมนูเปิดอยู่ (จะได้ถ่ายภาพเมนูได้)
+        match key {
+            Key::PrintScreen(window) => {
+                if crate::heap::free_bytes() < 48 << 20 {
+                    self.show_toast(String::from("Not enough memory for a picture of the screen"));
+                    return;
+                }
+                let area = self.active_window().filter(|_| window).and_then(|s| self.windows[s].as_ref()).map(|w| w.rect);
+                self.shot = Some(area.unwrap_or(Rect::new(0, 0, self.width, self.height)));
+                return;
+            }
+            Key::Lock => return self.lock(),
+            _ => {}
         }
         // เมนูคลิกขวาเปิดอยู่: แป้นอะไรก็ปิดเมนู (Esc ปิดแล้วจบ)
         if self.menu.is_some() && self.menu_key(key) {
@@ -2508,6 +2580,14 @@ impl Desktop {
             }
             Key::AltTab(back) => {
                 self.alt_tab(back);
+                return;
+            }
+            Key::F(11) => {
+                // เต็มพื้นที่ / กลับขนาดเดิม
+                if let Some(slot) = self.active_window().filter(|&s| self.windows[s].as_ref().is_some_and(|w| w.resizable())) {
+                    let big = matches!(&self.windows[slot], Some(w) if w.placement == Placement::Maximized);
+                    self.place(slot, if big { Placement::Normal } else { Placement::Maximized });
+                }
                 return;
             }
             Key::AltReleased => {
@@ -2600,7 +2680,7 @@ impl Desktop {
                         win.title = title;
                     }
                 }
-                App::User(u) => u.key(key),
+                App::User(u) => u.key(if win.kind == AppKind::NetSurf && key == Key::F(5) { Key::Ctrl('r') } else { key }),
                 App::Settings(s) => s.key(key),
                 App::TaskManager(t) => task_action = t.key(key),
                 App::Files(f) => {
@@ -2764,8 +2844,17 @@ impl Desktop {
                 self.mark_all();
             }
             if let Some(user) = user {
-                self.start_session(user);
+                if self.login.as_ref().is_some_and(|l| l.is_lock()) {
+                    self.login = None; // กลับมาที่หน้าต่างเดิม
+                    self.mark_all();
+                } else {
+                    self.start_session(user);
+                }
+                self.touched = crate::pic::ticks();
             }
+        } else if crate::autolock::due(self.touched) {
+            self.touched = crate::pic::ticks();
+            self.lock();
         }
         if let Some(text) = crate::vm::NOTICE.lock().take() {
             self.show_toast(text);

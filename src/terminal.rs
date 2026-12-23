@@ -95,7 +95,7 @@ const HELP: &str = "Commands:
   history           commands you typed before
   exit              close this terminal
   reboot            restart the computer
-  poweroff          turn off (works in QEMU)
+  poweroff          turn off the computer
   int3, crash       test CPU exceptions (crash stops the OS!)
   edit FILE         open FILE in the text editor
   view PICTURE      show a PNG/JPEG/BMP picture (Left/Right = next picture)
@@ -120,6 +120,7 @@ Linux programs (64-bit, PIE): ./FILE works too, linuxtest checks the support
 Apps: store (App Store), tools (commands from Linux Tools), cal [M Y], wallpaper [NAME]
 Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], netsurf [URL or words]
 Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears, PageUp/PageDown or wheel scrolls
+Desktop: PrtSc takes a picture of the screen (Alt+PrtSc: one window), Win+L locks it, F11 full size
 Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 ";
 
@@ -994,6 +995,7 @@ impl Terminal {
                     Key::PageUp => "\u{1b}[5~",
                     Key::PageDown => "\u{1b}[6~",
                     Key::Escape => "\u{1b}",
+                    Key::F(n @ 1..=12) => ["\u{1b}OP", "\u{1b}OQ", "\u{1b}OR", "\u{1b}OS", "\u{1b}[15~", "\u{1b}[17~", "\u{1b}[18~", "\u{1b}[19~", "\u{1b}[20~", "\u{1b}[21~", "\u{1b}[23~", "\u{1b}[24~"][n as usize - 1],
                     _ => return,
                 };
                 crate::process::send_input(pid, code);
@@ -2303,7 +2305,7 @@ impl Terminal {
             (None, _) => {
                 let lines = crate::fat::describe();
                 if lines.is_empty() {
-                    let _ = writeln!(self, "no FAT disks found (plug in a USB stick formatted as FAT32, then reboot)");
+                    let _ = writeln!(self, "no FAT disks found (plug in a USB stick formatted as FAT32)");
                 }
                 for line in lines {
                     let _ = writeln!(self, "{}", line);

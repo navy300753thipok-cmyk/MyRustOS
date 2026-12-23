@@ -29,6 +29,9 @@ pub enum Key {
     VolumeUp, // แป้นปรับเสียงบนคีย์บอร์ดแบบมัลติมีเดีย
     VolumeDown,
     VolumeMute,
+    F(u8),             // F1-F12
+    PrintScreen(bool), // ถ่ายภาพหน้าจอ (true = กด Alt ด้วย: เฉพาะหน้าต่างที่ใช้อยู่)
+    Lock,              // Windows + L
     LanguageChanged, // กด ` สลับภาษา (desktop วาดป้าย EN/TH ใหม่ แอปไม่ต้องทำอะไร)
     // แป้นของตัวจัดการหน้าต่าง (desktop รับเอง ไม่ส่งให้แอป)
     AltTab(bool),    // Alt+Tab (true = กด Shift ด้วย ถอยหลัง)
@@ -181,6 +184,7 @@ impl Keyboard {
                 0x30 => Some(Key::VolumeUp),
                 0x2E => Some(Key::VolumeDown),
                 0x20 => Some(Key::VolumeMute),
+                0x37 => Some(Key::PrintScreen(self.alt)),
                 0x1C => Some(Key::Char('\n')), // Enter บนแป้นตัวเลข
                 _ => None, // แป้นอื่น (เช่น Shift ปลอมที่ Print Screen ส่งมา) ไม่สนใจ
             };
@@ -221,9 +225,17 @@ impl Keyboard {
             return Some(Key::AltF4);
         }
 
+        match code {
+            0x26 if self.super_down => return Some(Key::Lock),
+            0x3B..=0x44 => return Some(Key::F(code - 0x3A)), // F1-F10
+            0x57 | 0x58 => return Some(Key::F(code - 0x4C)), // F11 F12
+            0x54 => return Some(Key::PrintScreen(true)),     // Alt+PrtSc ของ PS/2 ส่งรหัสของตัวเอง
+            _ => {}
+        }
+
         let index = code as usize;
         if index >= NORMAL.len() {
-            return None; // แป้นที่อยู่นอกตาราง เช่น F1-F12 ยังไม่รองรับ
+            return None; // แป้นที่อยู่นอกตาราง
         }
 
         // ` (ไม่กด Shift) = สลับภาษาไทย/อังกฤษ

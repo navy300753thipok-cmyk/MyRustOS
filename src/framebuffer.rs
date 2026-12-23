@@ -164,6 +164,20 @@ impl Screen {
         self.copy_to_front(&back[..self.width * self.height], r);
     }
 
+    // ภาพที่อยู่บนจอตอนนี้ (ไม่มีลูกศรเมาส์) เป็น RGB สามไบต์ต่อจุด
+    pub fn picture(&self, r: Rect) -> Vec<u8> {
+        let r = r.intersect(self.bounds());
+        let back = BACK_BUFFER.lock();
+        let mut out = Vec::with_capacity((r.w * r.h * 3) as usize);
+        let f = self.format;
+        for y in r.y..r.bottom() {
+            for &p in &back[y as usize * self.width + r.x as usize..][..r.w as usize] {
+                out.extend_from_slice(&[(p >> f.red_shift) as u8, (p >> f.green_shift) as u8, (p >> f.blue_shift) as u8]);
+            }
+        }
+        out
+    }
+
     fn copy_to_front(&self, back: &[u32], r: Rect) {
         let r = r.intersect(self.bounds());
         if r.is_empty() {
