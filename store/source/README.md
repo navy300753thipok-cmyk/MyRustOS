@@ -26,3 +26,14 @@ Their complete source code, with the build script of Alpine (it uses no patches)
 
 The rest of that package, and everything in `python-3.14.11.pkg`, has licences that do not ask for the source code
 (see `LICENSES.txt` inside each package).
+
+# Source code for git
+
+`git-2.56.1.pkg` contains git 2.56.1 as built by Alpine Linux 3.25 (x86_64), unchanged. git is licensed under the GNU GPL
+version 2, so its complete source code is here (Alpine uses no patches). It also contains the two LGPL libraries of the
+curl package; their source is listed above.
+
+| File | What it is | SHA-256 |
+|---|---|---|
+| `git-2.56.1.tar.xz` | the original release from https://www.kernel.org/pub/software/scm/git/ | `f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f` |
+| `alpine-git-APKBUILD` | build script from aports, branch 3.25-stable | |

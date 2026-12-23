@@ -1056,7 +1056,7 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
     }
     // pip เรียกตัวโหลดของ musl ตรง ๆ เพื่อถามรุ่น: ใช้ตัวที่อยู่ข้างโปรแกรมที่รันอยู่ ถ้า /lib ไม่มี
     if path.starts_with("lib/ld-musl-") && !FS.lock().exists(&path) {
-        path = fs::join(fs::parent(&state(|s| s.exe.clone())), fs::base_name(&path));
+        path = loader_near(&state(|s| s.exe.clone()), &path);
     }
     let mut file;
     let mut hops = 0;
@@ -1267,6 +1267,20 @@ pub fn split_words(line: &str) -> Vec<String> {
     words
 }
 
+// ตัวโหลดที่มากับชุดโปรแกรม: ข้าง ๆ โปรแกรม หรือโฟลเดอร์ที่ครอบอยู่ (git/git-core/git-remote-https ใช้ตัวใน git/)
+fn loader_near(exe: &str, name: &str) -> String {
+    let mut folder = fs::parent(exe);
+    let beside = fs::join(folder, fs::base_name(name));
+    for _ in 0..3 {
+        let path = fs::join(folder, fs::base_name(name));
+        if FS.lock().exists(&path) {
+            return path;
+        }
+        folder = fs::parent(folder);
+    }
+    beside
+}
+
 struct Program {
     space: Arc<Space>,
     start: u64,
@@ -1284,8 +1298,8 @@ fn build(file: &Arc<fs::Handle>, exe: &str, argv: &[String], envp: &[String]) ->
     let (mut start, mut interpreter_base) = (program.entry, 0);
     if let Some(name) = &program.interpreter {
         // ที่มาตรฐานก่อน (/lib/...) ไม่มีก็ดูข้าง ๆ ตัวโปรแกรม: ชุดจาก App Store พกตัวโหลดมาเอง จึงติดตั้งได้โดยไม่ใช้ sudo
-        let (usual, beside) = (fs::resolve("", name), fs::join(fs::parent(exe), fs::base_name(name)));
-        let path = if FS.lock().exists(&usual) { usual } else { beside };
+        let usual = fs::resolve("", name);
+        let path = if FS.lock().exists(&usual) { usual } else { loader_near(exe, name) };
         let loader = Arc::new(fs::open_handle(&path).map_err(|_| format!("this program needs {} (the Linux library loader), which is not installed", name))?);
         let loader = place(&space, &loader, &path, space.with(|m| m.base))?;
         (start, interpreter_base) = (loader.entry, loader.base);
@@ -2735,6 +2749,19 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             tasks::set_clear_tid(if a % 4 == 0 && user_slice(a, 4).is_some() { a } else { 0 });
             tasks::current_id() as i64
         }
+        // membarrier: ให้ทุก thread ของโปรแกรมเห็นการเขียนหน่วยความจำตรงกัน (0 = ถามว่าทำอะไรได้)
+        324 => match a {
+            0 => 1 << 3 | 1 << 4,
+            8 => {
+                let space = tasks::current_space();
+                if let Some(space) = space {
+                    tasks::flush_everywhere(space.cr3); // การขัดจังหวะคอร์อื่นเป็นกำแพงในตัว
+                }
+                0
+            }
+            16 => 0,
+            _ => -EINVAL,
+        },
         318 => match user_room(a, b.min(1 << 20)) {
             Some(out) => {
                 crate::random::fill(out);

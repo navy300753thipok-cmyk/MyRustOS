@@ -1,5 +1,5 @@
 MYSTORE1
-serial 1797950655
+serial 1798010308
 app calculator
 kind app
 name Calculator
@@ -48,6 +48,18 @@ art .....................................................####..........##....##.
 file curl-8.24.0.pkg
 size 4929973
 sha256 c65a44092c5ac7510cd97a74697127ef7b95500042480be9b2a7404a5cf6226a
+app git
+kind tools
+name git
+about Versions of your code, GitHub
+by git-scm.com
+version 2.56.1
+color 222 76 40
+accent 255 210 190
+art .....................................##..............##...............##...............##..............###.............#.##............#..##...........#...##..........#..............##..............##........................................................
+file git-2.56.1.pkg
+size 7963914
+sha256 a597f5b463277ee6884c94da48ca033f71cb00186fc4941f82c2dcc3e62a2348
 app python
 kind tools
 name Python
@@ -65,10 +77,10 @@ kind tools
 name Linux Tools
 about sh, vi, grep, find, awk
 by BusyBox
-version 1.38.0.1
+version 1.38.0.2
 color 52 58 78
 accent 120 230 140
 art .................................##############..#oooooooooooo#..#oooooooooooo#..#o++ooooooooo#..#oo++oooooooo#..#ooo++ooooooo#..#oo++oooooooo#..#o++ooooooooo#..#ooooo+++++oo#..#oooooooooooo#..#oooooooooooo#..##############.................................
-file linux-tools-1.38.0.1.pkg
-size 1500953
-sha256 8eb93a6366791bb3677c07c0720a8094b55c57063bf8841e6ba604aab85fae7f
+file linux-tools-1.38.0.2.pkg
+size 1500971
+sha256 cbab7c6574637f6f91443dc04f208083341cbbe0f78a02f60ade534b4be36dc9

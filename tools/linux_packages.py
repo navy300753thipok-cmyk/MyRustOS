@@ -34,6 +34,20 @@ CURL = {
     },
     "commands": "curl: curl\nenv CURL_CA_BUNDLE=$HERE/cert.pem\nenv LD_LIBRARY_PATH=$HERE/lib\n",
 }
+# git runs its helpers by name: git-remote-https is the same program as git-remote-http (links are not possible in a package)
+GIT = {
+    "apk": ["git-2.56.1-r0", "git-init-template-2.56.1-r0", "pcre2-10.49-r0", "libexpat-2.11.0-r0"] + CURL["apk"][1:],
+    "files": {
+        **{ours: theirs for ours, theirs in CURL["files"].items() if ours != "curl"},
+        "git": "usr/bin/git", "git-core/git-remote-http": "usr/libexec/git-core/git-remote-http", "git-core/git-remote-https": "usr/libexec/git-core/git-remote-http",
+        "lib/libpcre2-8.so.0": "usr/lib/libpcre2-8.so.0.16.1", "lib/libexpat.so.1": "usr/lib/libexpat.so.1.14.0",
+    },
+    # PAGER=cat: the Terminal scrolls back by itself (git config --global core.pager less changes it)
+    # the scripts of git need sh from Linux Tools; the editor for commit messages is its vi
+    "commands": "git: git git-receive-pack git-upload-pack git-upload-archive\nenv GIT_EXEC_PATH=$HERE/git-core\nenv GIT_TEMPLATE_DIR=$HERE/templates\nenv GIT_SSL_CAINFO=$HERE/cert.pem\n"
+                "env GIT_CONFIG_NOSYSTEM=1\nenv PAGER=cat\nenv LD_LIBRARY_PATH=$HERE/lib\n",
+}
+GIT_SCRIPTS = ("git-sh-setup", "git-sh-i18n", "git-sh-i18n--envsubst", "git-submodule", "git-filter-branch", "git-merge-octopus", "git-merge-one-file", "git-merge-resolve", "git-request-pull")
 PYTHON = {
     "apk": ["python3-3.14.11-r0", "musl-1.2.6-r7", "zlib-1.4-r0", "ca-certificates-bundle-20261020-r0", "libcrypto3-3.5.10-r0", "libssl3-3.5.10-r0",
             "libexpat-2.11.0-r0", "libbz2-1.0.8-r6", "libffi-3.8.3-r0", "xz-libs-5.8.5-r0", "mpdecimal-4.0.1-r0", "libncursesw-6.6_p20261114-r0",
@@ -96,13 +110,17 @@ def add_python(files, apk):
 
 def package(app):
     """The .pkg of this app, or None without the downloads."""
-    spec = {"curl": CURL, "python": PYTHON}[app]
+    spec = {"curl": CURL, "python": PYTHON, "git": GIT}[app]
     apk = read_apks(spec["apk"])
     if apk is None:
         return None
     files = {ours: apk[theirs] for ours, theirs in spec["files"].items()}
     if app == "python":
         add_python(files, apk)
+    if app == "git":
+        files |= {"git-core/" + name: apk["usr/libexec/git-core/" + name] for name in GIT_SCRIPTS}
+        top = "usr/share/git-core/templates/"
+        files |= {"templates/" + path[len(top):]: data for path, data in apk.items() if path.startswith(top)}
     files["commands"] = spec["commands"].encode()
     licenses = os.path.join(ROOT, "third_party", app, "LICENSES.txt")
     files["LICENSES.txt"] = open(licenses, "rb").read().replace(b"\r\n", b"\n")

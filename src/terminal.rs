@@ -119,7 +119,7 @@ Bluetooth: bluetooth (list devices), bluetooth search | connect NAME | disconnec
 User programs (ring 3, own memory, talk to the kernel by system calls):
   hello, count, segv, loop, chello, threads, paint, tone [HZ] [MS] (C), lua [FILE]  or  ./FILE [ARGS]  (Ctrl+C stops)
 Linux programs (64-bit, PIE): ./FILE works too, linuxtest checks the support
-Apps: store (App Store), tools (commands from Linux Tools), cal [M Y], wallpaper [NAME]
+Apps: store (App Store), store list | install NAME | remove NAME, tools (commands from Linux Tools), cal [M Y], wallpaper [NAME]
 Network: ifconfig, settings [PAGE], ping HOST, nslookup NAME, wget URL [FILE], netsurf [URL or words]
 Keys: Up/Down history, Tab completes, Ctrl+C cancels, Ctrl+L clears, PageUp/PageDown or wheel scrolls
 Desktop: PrtSc takes a picture of the screen (Alt+PrtSc: one window), Win+L locks it, F11 full size
@@ -1623,7 +1623,8 @@ impl Terminal {
             "mem" => self.mem(),
             "ps" => self.ps(),
             "calendar" | "clock" | "calculator" => self.request = Some(Request::App(String::from(command))),
-            "store" | "appstore" => self.request = Some(Request::Store),
+            "store" | "appstore" if args.is_empty() => self.request = Some(Request::Store),
+            "store" => self.store(args),
             "cal" => self.cal(args),
             "wallpaper" => {
                 if args.is_empty() {
@@ -2417,6 +2418,51 @@ impl Terminal {
             (false, true) if crate::swap::stop() => "swap is off (/swapfile can be deleted now)",
             (false, true) => "not enough memory to take everything back",
         }));
+    }
+
+    // store install git / store remove git / store list: เหมือนกดในหน้าต่าง App Store
+    fn store(&mut self, args: &str) {
+        let (verb, name) = args.split_once(' ').unwrap_or((args, ""));
+        let (verb, name) = (String::from(verb), String::from(name.trim()));
+        let same = |a: &crate::apps::AppInfo, name: &str| a.id.eq_ignore_ascii_case(name) || a.name.eq_ignore_ascii_case(name);
+        match (&*verb, name.is_empty()) {
+            ("list", true) => self.start_job("store list", || match crate::apps::catalog() {
+                Err(e) => e,
+                Ok(all) => {
+                    let have = crate::apps::installed();
+                    let line = |a: &crate::apps::AppInfo| {
+                        let state = match have.iter().find(|h| h.id == a.id) {
+                            None => "",
+                            Some(h) if crate::apps::newer(&a.version, &h.version) => "  (update available)",
+                            Some(_) => "  (installed)",
+                        };
+                        alloc::format!("  {:<12} {:<11} {}{}", a.id, a.version, a.about, state)
+                    };
+                    alloc::format!("\n{}", all.iter().map(line).collect::<Vec<_>>().join("\n"))
+                }
+            }),
+            ("install", false) => {
+                self.files_changed = true;
+                self.start_job(&alloc::format!("store install {}", name), move || {
+                    let found = crate::apps::catalog().and_then(|all| all.into_iter().find(|a| same(a, &name)).ok_or_else(|| alloc::format!("there is no \"{}\" in the store (store list)", name)));
+                    match found.and_then(|a| crate::apps::install(&a).map(|_| a)) {
+                        Ok(a) => alloc::format!("{} {} is installed", a.name, a.version),
+                        Err(e) => e,
+                    }
+                });
+            }
+            ("remove", false) => match crate::apps::installed().into_iter().find(|a| same(a, &name)) {
+                None => self.error("store: that is not installed"),
+                Some(a) => match crate::apps::remove(&a.id) {
+                    Ok(()) => {
+                        self.files_changed = true;
+                        let _ = writeln!(self, "{} is removed", a.name);
+                    }
+                    Err(e) => self.fs_error("store", &a.name, e),
+                },
+            },
+            _ => self.error("usage: store [list | install NAME | remove NAME]"),
+        }
     }
 
     fn os_update(&mut self, args: &str) {

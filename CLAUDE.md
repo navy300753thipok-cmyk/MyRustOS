@@ -46,6 +46,8 @@ OS แนว Unix เขียนด้วย Rust ทำเพื่อเร�
   - `tasks::relax`: งาน realtime ที่รอกุญแจลดเป็นงานธรรมดาชั่วคราว (เคยค้างทุกงานตอนเปิดเครื่อง)
   - เลขจับคู่ออก serial เฉพาะกับอะแดปเตอร์จำลอง (ผู้ผลิต 0xFFFF)
   - ทดสอบใน QEMU ด้วยอะแดปเตอร์จำลอง `tools/btsim.py PORT [--bad|--mute|--drop|--wrong] --serial ไฟล์ log` (อุปกรณ์ 5 แบบใน `btpeers.py` ทุกตัวแอบส่งแป้นก่อนเข้ารหัส) ผ่าน usb-redir (วิธีใช้อยู่ต้นไฟล์)
+- **git 2.56.1 ใน App Store (2026-12-23, จาก Alpine ไม่แก้ไฟล์)**: `GIT` ใน `tools/linux_packages.py` | GPL-2.0: ซอร์ส + APKBUILD อยู่ใน `store/source/` **เปลี่ยนรุ่น git ต้องเปลี่ยนซอร์สด้วยเสมอ** | `PAGER=cat` (Terminal เลื่อนย้อนเองได้), ตัวช่วย https อยู่ใน `git-core/` หาตัวโหลด musl จากโฟลเดอร์แม่ (`loader_near`) | git ที่เป็นสคริปต์ (submodule, filter-branch) ต้องมี Linux Tools | ไม่มี: ssh (ใช้ https + token), git gui, perl (`git add -p` ใช้ได้เพราะเป็น C) | คำสั่ง `store list|install|remove NAME` ใน Terminal
+  - ทดสอบ: 47 ขั้น (merge ชนกัน, rebase, stash, gc, fsck, worktree, push) + clone โปรเจกต์นี้ 47 MB 7,443 ไฟล์ใน OS เอง + push แบบถามชื่อ/รหัส
 - `src/pci.rs` config space ใช้พอร์ตร่วมกันสองพอร์ต: ทุกการอ่าน/เขียนถือกุญแจ `PORTS`
 - **โปรแกรม Linux ขั้นที่ 1 (2026-12-22)**: `src/linux.rs` = ล่าม system call ของ Linux x86-64 (119 เลข) รันไฟล์ ELF ของ Linux โดยไม่แก้
   - ทางเข้า: คำสั่ง `syscall` → `linux_syscall_entry` (interrupts.rs, swapgs + `PER_CPU`, ทุกคอร์เรียก `enable_syscall`) สร้างเฟรมเหมือน interrupt เวกเตอร์ 0x81 → `process::trap` เส้นเดียวกับ int 0x80; `syscall_entry` แยกภาษาด้วยเวกเตอร์
