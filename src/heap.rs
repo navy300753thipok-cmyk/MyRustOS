@@ -77,6 +77,19 @@ unsafe impl GlobalAlloc for KernelAllocator {
     }
 }
 
+// ก้อนยาว part ไบต์ ที่จบตรงขอบ whole พอดี (stack ของ thread: หาท้าย stack ได้จาก rsp เสมอไม่ว่าจะยาวเท่าไร)
+// ขอก้อนใหญ่ที่เริ่มตรงขอบ แล้วคืนส่วนต้นที่ไม่ใช้ทันที คืนก้อนนี้ด้วย dealloc ขนาด part
+pub fn tail_block(whole: usize, part: usize) -> Option<*mut u8> {
+    let ptr = unsafe { ALLOCATOR.alloc(Layout::from_size_align(whole, whole).ok()?) };
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        heap_of(ptr).lock().give_front(ptr, (whole - part) / PAGE);
+        Some(ptr.add(whole - part))
+    }
+}
+
 // ปัด x ขึ้นให้หาร align ลงตัว (align ต้องเป็นกำลังของ 2 เช่น 16 → ใช้ & กับ !(align-1) ได้)
 const fn align_up(x: usize, align: usize) -> usize {
     (x + align - 1) & !(align - 1)

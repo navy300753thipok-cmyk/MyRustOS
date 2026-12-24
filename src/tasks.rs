@@ -43,10 +43,12 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-pub const MAX_TASKS: usize = 128;
-pub const MAX_THREADS: usize = 64; // thread ต่อโปรแกรม (stack เคอร์เนลตัวละ 512 KiB)
+pub const MAX_TASKS: usize = 1024;
+pub const MAX_THREADS: usize = 768; // thread ต่อโปรแกรม
 // 512 KiB ต่องาน: งานเข้ารหัส HTTPS (rustls) ใช้ stack เยอะ ล้นแล้วชนหน้ากันชน = จบแค่งานนั้นพร้อมบอกสาเหตุ
 pub const STACK_SIZE: usize = 512 * 1024;
+// thread ของโปรแกรมใช้ stack เคอร์เนลแค่ตอนเรียก system call: วัดแล้วลึกสุด 18 KiB (linuxtest, NetSurf, git, Python)
+pub const USER_STACK: usize = 128 * 1024;
 pub const YIELD_VECTOR: u64 = 0x30;
 const DESKTOP: usize = 0;
 // ช่องท้ายตาราง: งาน idle ของแต่ละคอร์ (คอร์ 0 = MAX_TASKS, คอร์ 1 = MAX_TASKS + 1, ...)
@@ -108,7 +110,8 @@ struct Slot {
     name: StrBuf<24>,
     state: State,
     context: Context,
-    stack: *mut u8, // stack ของงาน (ขอจาก heap) null = ไม่มี/คืนแล้ว
+    stack: *mut u8, // หน้าล่างสุดของ stack (ขอจาก heap) null = ไม่มี/คืนแล้ว
+    stack_size: usize,
     killable: bool, // งานของผู้ใช้ สั่งหยุดได้ (งานระบบสั่งไม่ได้)
     stop: bool,     // มีคนขอให้หยุด งานต้องเช็กเองแล้วจบ (หยุดกะทันหันอาจทิ้งล็อกค้าง)
     detached: bool, // ไม่มีใครรอผล จบแล้วล้างช่องทิ้งได้เลย
@@ -147,6 +150,7 @@ impl Slot {
         // zeroed = เติม 0 ทุกไบต์ (unsafe เพราะไม่ใช่ทุก type ที่เป็น 0 ได้ แต่ตัวเลขล้วนเป็นได้)
         context: unsafe { core::mem::zeroed() },
         stack: core::ptr::null_mut(),
+        stack_size: 0,
         killable: false,
         stop: false,
         detached: false,
@@ -188,7 +192,8 @@ struct Core {
 }
 
 struct Scheduler {
-    slots: &'static mut [Slot], // SLOTS ช่อง จองจาก heap ใน init (เป็น static ตรง ๆ จะทำให้ไฟล์เคอร์เนลโตขึ้น 180 KB)
+    slots: &'static mut [Slot], // SLOTS ช่อง จองจาก heap ใน init (เป็น static ตรง ๆ จะทำให้ไฟล์เคอร์เนลโตขึ้นหลาย MB)
+    top: usize, // ช่องตั้งแต่ตรงนี้ไปว่างหมด: เลือกงานไม่ต้องไล่ดูพันช่องตอนมีงานไม่กี่สิบ
     cores: [Core; MAX_CPUS],
     turn: usize, // การวนรอบ (take_turn) ถึงช่องไหนแล้ว
     floor: u64,  // งานที่ถูกหยิบล่าสุดใช้เวลาไปเท่าไร: คนที่หลับมานานได้สิทธิ์คืนไม่เกินนี้ - ทุนเล็กน้อย
@@ -203,6 +208,7 @@ struct Scheduler {
 
 static mut SCHEDULER: Scheduler = Scheduler {
     slots: &mut [],
+    top: 1,
     cores: [Core { online: false, current: 0, apic_id: 0, since: 0, kicked: false }; MAX_CPUS],
     turn: 0,
     floor: 0,
@@ -321,6 +327,7 @@ pub fn init() {
         set_name(&mut idle.name, "idle");
         idle.state = State::Ready;
         idle.stack = idle_stack;
+        idle.stack_size = STACK_SIZE;
         idle.started = now;
         idle.context = new_context(idle_entry as *const () as u64, idle_stack, 0);
         s.next_id = 2;
@@ -330,38 +337,35 @@ pub fn init() {
     });
 }
 
-// เริ่มที่ address หาร 512 KiB ลงตัว: จาก rsp ตรงไหนก็หาต้น stack ได้ (ดู stack_word)
-const STACK_LAYOUT: Layout = match Layout::from_size_align(STACK_SIZE, STACK_SIZE) {
-    Ok(l) => l,
-    Err(_) => panic!(),
-};
-
-// หน้าล่างสุดเป็นหน้ากันชน ใช้ได้จริงจึงเป็น 508 KiB
-fn try_stack() -> Option<*mut u8> {
-    let stack = unsafe { alloc::alloc::alloc(STACK_LAYOUT) };
-    if stack.is_null() {
-        return None;
-    }
-    unsafe { (stack.add(4096) as *mut u64).write_volatile(0) };
+// ทุก stack จบตรงที่อยู่ที่หาร 512 KiB ลงตัว ไม่ว่าจะยาวเท่าไร: จาก rsp ตรงไหนก็หายอด stack ได้ (ดู stack_word)
+// หน้าล่างสุดเป็นหน้ากันชน ใช้ได้จริงจึงน้อยกว่า size หนึ่งหน้า
+fn try_stack(size: usize) -> Option<*mut u8> {
+    let stack = crate::heap::tail_block(STACK_SIZE, size)?;
+    unsafe { (stack.add(size - 8) as *mut u64).write_volatile(0) };
     crate::paging::set_guard(stack as u64, true);
     Some(stack)
 }
 
-// ช่องเลขท้าย stack ของงานที่กำลังทำ (เหนือหน้ากันชน): ของส่วนตัวของงานที่หาได้จาก rsp โดยไม่ต้องล็อกตารางงาน
+// หน้าต่าง 512 KiB ที่ stack นี้อยู่ (ใช้เทียบว่าเป็น stack เดียวกัน)
+fn window(address: u64) -> u64 {
+    address & !(STACK_SIZE as u64 - 1)
+}
+
+// ช่องเลขบนยอด stack ของงานที่กำลังทำ: ของส่วนตัวของงานที่หาได้จาก rsp โดยไม่ต้องล็อกตารางงาน
 // ใช้ได้เฉพาะงานที่ stack มาจาก try_stack (ทุกงานยกเว้น desktop) ในโค้ดปกติ ไม่ใช่ใน interrupt
 pub fn stack_word() -> *mut u64 {
     let rsp: usize;
     unsafe { asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
-    ((rsp & !(STACK_SIZE - 1)) + 4096) as *mut u64
+    ((rsp | (STACK_SIZE - 1)) - 7) as *mut u64
 }
 
 fn alloc_stack() -> *mut u8 {
-    try_stack().expect("out of memory for a task stack")
+    try_stack(STACK_SIZE).expect("out of memory for a task stack")
 }
 
-fn free_stack(stack: *mut u8) {
+fn free_stack(stack: *mut u8, size: usize) {
     crate::paging::set_guard(stack as u64, false); // heap จะเขียนลงหน้านี้
-    unsafe { alloc::alloc::dealloc(stack, STACK_LAYOUT) };
+    unsafe { alloc::alloc::dealloc(stack, Layout::from_size_align_unchecked(size, 4096)) };
 }
 
 // สร้างสถานะเริ่มต้นให้งานใหม่ เหมือนงานนั้นเพิ่งถูก interrupt ตรงบรรทัดแรกของ entry
@@ -374,7 +378,8 @@ fn new_context(entry: u64, stack: *mut u8, argument: u64) -> Context {
     frame.cs = crate::gdt::CODE_SELECTOR as u64;
     frame.rflags = 0x202; // บิต 9 = เปิด interrupt (บิต 1 ต้องเป็น 1 เสมอ)
     // ตอนเข้าฟังก์ชัน ABI ต้องการ rsp + 8 หาร 16 ลงตัว (เหมือนเพิ่งถูก call ซึ่งดัน return address 8 ไบต์)
-    frame.rsp = stack as u64 + STACK_SIZE as u64 - 8;
+    // และ 8 ไบต์บนสุดเป็นของ stack_word
+    frame.rsp = stack as u64 + STACK_SIZE as u64 - 24;
     frame.ss = 0;
     frame.rdi = argument; // พารามิเตอร์ตัวแรกของฟังก์ชันไปทาง rdi
     context
@@ -419,6 +424,13 @@ pub fn core_load() -> Vec<u32> {
 }
 
 impl Scheduler {
+    // ช่องว่างช่องแรก (นับเป็นช่องที่ใช้แล้วทันที)
+    fn free_slot(&mut self) -> Option<usize> {
+        let free = self.slots[..MAX_TASKS].iter().position(|slot| slot.state == State::Free)?;
+        self.top = self.top.max(free + 1);
+        Some(free)
+    }
+
     // ช่องที่คอร์นี้กำลังทำ (เรียกได้เฉพาะใน with/block หรือใน interrupt)
     fn current(&self) -> usize {
         self.cores[cpu_id()].current
@@ -520,7 +532,7 @@ pub fn spawn(name: &str, killable: bool, job: impl FnOnce() -> String + Send + '
     let context = new_context(task_entry as *const () as u64, stack, argument as u64);
     let now = crate::pic::ticks();
     let id = with(|s| {
-        let free = s.slots[..MAX_TASKS].iter().position(|slot| slot.state == State::Free)?; // ? = ไม่มีช่องว่างก็คืน None
+        let free = s.free_slot()?; // ? = ไม่มีช่องว่างก็คืน None
         let id = s.next_id;
         s.next_id += 1;
         let cred = s.slots[s.current()].cred; // งานใหม่ทำในนามของคนที่สร้างมัน
@@ -532,7 +544,7 @@ pub fn spawn(name: &str, killable: bool, job: impl FnOnce() -> String + Send + '
         set_name(&mut slot.name, name);
         slot.state = State::Ready;
         slot.context = context;
-        slot.stack = stack;
+        (slot.stack, slot.stack_size) = (stack, STACK_SIZE);
         slot.killable = killable;
         slot.realtime = false;
         slot.urgent = false;
@@ -556,7 +568,7 @@ pub fn spawn(name: &str, killable: bool, job: impl FnOnce() -> String + Send + '
     if id.is_none() {
         // ตารางเต็ม: คืนของที่ขอมา (from_raw = เอา pointer กลับมาเป็น Box ให้ Rust คืนหน่วยความจำ)
         drop(unsafe { Box::from_raw(argument) });
-        free_stack(stack);
+        free_stack(stack, STACK_SIZE);
     }
     id
 }
@@ -678,10 +690,10 @@ pub fn spawn_thread(new: NewThread) -> Result<u32, ThreadError> {
 pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id: [u64; 2]) -> Result<u32, ThreadError> {
     // thread ที่จบแล้วยังกินช่องจนกว่าจะมีคนล้าง โปรแกรมที่สร้าง thread รัว ๆ รอ desktop ล้างให้ไม่ทัน
     reap();
-    if crate::heap::free_bytes() < crate::process::KERNEL_RESERVE + STACK_SIZE {
+    if crate::heap::free_bytes() < crate::process::KERNEL_RESERVE + USER_STACK {
         return Err(ThreadError::NoMemory);
     }
-    let stack = try_stack().ok_or(ThreadError::NoMemory)?;
+    let stack = try_stack(USER_STACK).ok_or(ThreadError::NoMemory)?;
     context.frame.cs = crate::gdt::USER_CODE_SELECTOR as u64;
     context.frame.ss = crate::gdt::USER_DATA_SELECTOR as u64;
     let now = crate::pic::ticks();
@@ -694,7 +706,7 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
         if stop || alive >= MAX_THREADS {
             return None;
         }
-        let free = s.slots[..MAX_TASKS].iter().position(|slot| slot.state == State::Free)?;
+        let free = s.free_slot()?;
         let space = s.slots[s.current()].space.clone();
         let cred = s.slots[s.current()].cred;
         let id = s.next_id;
@@ -707,7 +719,7 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
         slot.name = name;
         slot.state = State::Parked; // ยังไม่ให้เริ่ม: ต้องเขียนหมายเลขลงโปรแกรมก่อน
         slot.context = context;
-        slot.stack = stack;
+        (slot.stack, slot.stack_size) = (stack, USER_STACK);
         slot.killable = true;
         slot.realtime = false;
         slot.urgent = false;
@@ -734,17 +746,17 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
         unpark(&[id]);
     }
     if id.is_none() {
-        free_stack(stack);
+        free_stack(stack, USER_STACK);
     }
     id.ok_or(ThreadError::Full)
 }
 
 // โปรแกรมใหม่ที่เริ่มจากสถานะที่ให้มา (fork ของ Linux): มีหน่วยความจำและหมายเลขของตัวเอง ไม่ใช่ thread
 pub fn spawn_process(mut context: Context, space: Arc<crate::vm::Space>, fs_base: u64) -> Result<u32, ThreadError> {
-    if crate::heap::free_bytes() < crate::process::KERNEL_RESERVE + STACK_SIZE {
+    if crate::heap::free_bytes() < crate::process::KERNEL_RESERVE + USER_STACK {
         return Err(ThreadError::NoMemory);
     }
-    let stack = try_stack().ok_or(ThreadError::NoMemory)?;
+    let stack = try_stack(USER_STACK).ok_or(ThreadError::NoMemory)?;
     context.frame.cs = crate::gdt::USER_CODE_SELECTOR as u64;
     context.frame.ss = crate::gdt::USER_DATA_SELECTOR as u64;
     let now = crate::pic::ticks();
@@ -755,7 +767,7 @@ pub fn spawn_process(mut context: Context, space: Arc<crate::vm::Space>, fs_base
         if s.slots[me].stop {
             return None;
         }
-        let free = s.slots[..MAX_TASKS].iter().position(|slot| slot.state == State::Free)?;
+        let free = s.free_slot()?;
         let (name, cred) = (s.slots[me].name, s.slots[me].cred);
         let id = s.next_id;
         s.next_id += 1;
@@ -767,7 +779,7 @@ pub fn spawn_process(mut context: Context, space: Arc<crate::vm::Space>, fs_base
         slot.cred = cred;
         slot.name = name;
         slot.context = context;
-        slot.stack = stack;
+        (slot.stack, slot.stack_size) = (stack, USER_STACK);
         slot.killable = true;
         slot.realtime = false;
         slot.urgent = false;
@@ -791,7 +803,7 @@ pub fn spawn_process(mut context: Context, space: Arc<crate::vm::Space>, fs_base
         Some(id)
     });
     if id.is_none() {
-        free_stack(stack);
+        free_stack(stack, USER_STACK);
     }
     id.ok_or(ThreadError::Full)
 }
@@ -878,7 +890,7 @@ pub fn notify_event() {
     }
     with(|s| {
         let mut woken = 0;
-        for slot in s.slots[..MAX_TASKS].iter_mut() {
+        for slot in s.slots[..s.top].iter_mut() {
             if matches!(slot.state, State::Sleeping(_)) && ids.contains(&slot.id) {
                 slot.state = State::Ready;
                 woken += 1;
@@ -905,7 +917,7 @@ pub fn end_process(code: i32) -> ! {
 // โปรแกรมที่ใช้หน่วยความจำมากที่สุด (pid, ชื่อ, หน้าใน RAM + swap)
 pub fn biggest_program() -> Option<(u32, String, usize)> {
     let found = with(|s| {
-        s.slots[..MAX_TASKS].iter().filter(|t| t.user && t.id == t.process && !t.stop && !matches!(t.state, State::Free | State::Done(_)))
+        s.slots[..s.top].iter().filter(|t| t.user && t.id == t.process && !t.stop && !matches!(t.state, State::Free | State::Done(_)))
             .filter_map(|t| t.space.as_ref().map(|m| (t.process, t.name, m.pages.load(Ordering::Relaxed) + m.swapped.load(Ordering::Relaxed))))
             .max_by_key(|t| t.2)
     });
@@ -1069,7 +1081,7 @@ fn futex_try(address: u64, key: (u32, u64), expected: u32, until: u64) -> Option
 pub fn signal_arrived(process: u32) {
     with(|s| {
         let mut woken = 0;
-        for slot in s.slots[..MAX_TASKS].iter_mut().filter(|t| t.process == process) {
+        for slot in s.slots[..s.top].iter_mut().filter(|t| t.process == process) {
             slot.signal = true;
             if matches!(slot.state, State::Futex { .. }) {
                 slot.futex_woken = false;
@@ -1091,11 +1103,12 @@ impl Scheduler {
         let mut woken = 0;
         let from = self.current();
         // เริ่มหาจากช่องถัดจากเรา วนรอบ: ไม่ให้ช่องต้น ๆ ถูกปลุกก่อนเสมอจนช่องท้ายอดได้ทำ
-        for step in 1..=MAX_TASKS {
+        let top = self.top;
+        for step in 1..=top {
             if woken >= limit {
                 break;
             }
-            let slot = &mut self.slots[(from + step) % MAX_TASKS];
+            let slot = &mut self.slots[(from + step) % top];
             if matches!(slot.state, State::Futex { key, .. } if key == at) {
                 slot.state = State::Ready;
                 slot.futex_woken = true;
@@ -1153,7 +1166,7 @@ pub fn begin_syscall(frame: &InterruptFrame, fx: *mut u8) -> Option<u64> {
         }
         slot.user_context.frame = *frame;
         unsafe { core::ptr::copy_nonoverlapping(fx, slot.user_context.fx.as_mut_ptr(), crate::avx::AREA) };
-        Some(slot.stack as u64 + STACK_SIZE as u64)
+        Some(window(slot.stack as u64) + STACK_SIZE as u64 - 16) // 16 ไบต์บนสุดเป็นของ stack_word
     })
 }
 
@@ -1249,7 +1262,7 @@ pub fn park(has_work: impl Fn() -> bool) {
 pub fn unpark(ids: &[u32]) {
     with(|s| {
         let mut woken = 0;
-        for slot in s.slots[..MAX_TASKS].iter_mut() {
+        for slot in s.slots[..s.top].iter_mut() {
             if slot.state == State::Parked && ids.contains(&slot.id) {
                 slot.state = State::Ready;
                 woken += 1;
@@ -1273,7 +1286,7 @@ pub fn idle_cores() -> usize {
 pub fn nice_of(id: u32) -> Option<(i8, u32)> {
     with(|s| {
         let me = s.current();
-        let slot = if id == 0 { Some(&s.slots[me]) } else { s.slots[..MAX_TASKS].iter().find(|t| t.id == id && t.state != State::Free) };
+        let slot = if id == 0 { Some(&s.slots[me]) } else { s.slots[..s.top].iter().find(|t| t.id == id && t.state != State::Free) };
         slot.map(|t| (t.nice, t.cred.uid))
     })
 }
@@ -1283,7 +1296,7 @@ pub fn set_nice(id: u32, nice: i8) {
     with(|s| {
         let me = s.current();
         let (id, process) = if id == 0 { (s.slots[me].id, s.slots[me].process) } else { (id, s.slots.iter().find(|t| t.id == id && t.state != State::Free).map_or(0, |t| t.process)) };
-        for t in s.slots[..MAX_TASKS].iter_mut().filter(|t| t.state != State::Free && (t.id == id || (process != 0 && t.process == process))) {
+        for t in s.slots[..s.top].iter_mut().filter(|t| t.state != State::Free && (t.id == id || (process != 0 && t.process == process))) {
             t.nice = nice.clamp(-20, 19);
         }
     });
@@ -1399,28 +1412,41 @@ pub fn detach(id: u32) {
 // คืน stack ของงานที่จบแล้ว (desktop เรียกเป็นระยะ: งานคืน stack ของตัวเองไม่ได้เพราะยังยืนอยู่บนมัน
 // และ interrupt handler ห้ามแตะ heap)
 pub fn reap() {
-    let mut stacks = [core::ptr::null_mut::<u8>(); MAX_TASKS];
-    // [const { None }; N] = สร้าง array ของ Option<String> ที่ก๊อปไม่ได้ ด้วยค่าคงที่
-    let mut results: [Option<String>; MAX_TASKS] = [const { None }; MAX_TASKS];
-    let mut spaces: [Option<Arc<crate::vm::Space>>; MAX_TASKS] = [const { None }; MAX_TASKS];
+    // ที่จบแล้วมีกี่ตัว: จองที่ไว้ก่อน เพราะข้างใน with ห้ามขอ heap (มาเพิ่มระหว่างนี้ = เก็บรอบหน้า)
+    let count = with(|s| s.slots[..s.top].iter().filter(|t| matches!(t.state, State::Done(_)) && (!t.stack.is_null() || t.detached)).count());
+    if count == 0 {
+        return;
+    }
+    let mut stacks: Vec<(*mut u8, usize)> = Vec::with_capacity(count);
+    let mut results: Vec<Option<String>> = Vec::with_capacity(count);
+    let mut spaces: Vec<Option<Arc<crate::vm::Space>>> = Vec::with_capacity(count);
     with(|s| {
-        for (i, slot) in s.slots[..MAX_TASKS].iter_mut().enumerate() {
+        for slot in s.slots[..s.top].iter_mut() {
+            if stacks.len() == count {
+                break;
+            }
             // on_core = คอร์ที่ทำงานนี้ยังยืนอยู่บน stack ของมัน (เพิ่งจบ ยังสลับออกไม่เสร็จ) รอรอบหน้า
             if matches!(slot.state, State::Done(_)) && !slot.on_core {
-                stacks[i] = core::mem::replace(&mut slot.stack, core::ptr::null_mut());
-                spaces[i] = slot.space.take(); // หน่วยความจำของโปรแกรม: คืนนอก with (ห้ามแตะ heap ตอนปิด interrupt)
+                if slot.stack.is_null() && !slot.detached {
+                    continue; // รอคนมารับผล ไม่มีอะไรให้คืน
+                }
+                stacks.push((core::mem::replace(&mut slot.stack, core::ptr::null_mut()), slot.stack_size));
+                spaces.push(slot.space.take()); // หน่วยความจำของโปรแกรม: คืนนอก with (ห้ามแตะ heap ตอนปิด interrupt)
                 slot.cr3 = 0;
                 if slot.detached {
-                    results[i] = slot.result.take();
+                    results.push(slot.result.take());
                     slot.state = State::Free;
                 }
             }
         }
+        while s.top > 1 && s.slots[s.top - 1].state == State::Free {
+            s.top -= 1;
+        }
     });
     // ออกจาก with แล้ว (interrupt เปิด) ค่อยคืน heap
-    for stack in stacks {
+    for (stack, size) in stacks {
         if !stack.is_null() {
-            free_stack(stack);
+            free_stack(stack, size);
         }
     }
     drop(results);
@@ -1451,7 +1477,7 @@ pub fn list() -> Vec<TaskInfo> {
     let mut list: Vec<TaskInfo> = Vec::with_capacity(MAX_TASKS);
     with(|s| {
         for (i, slot) in s.slots.iter().enumerate().take(MAX_TASKS + 1) {
-            if slot.state == State::Free || (slot.process != 0 && slot.process != slot.id) {
+            if list.len() == list.capacity() || slot.state == State::Free || (slot.process != 0 && slot.process != slot.id) {
                 continue; // ช่องว่าง หรือ thread รอง (นับรวมที่แถวของโปรแกรม)
             }
             let mut info = TaskInfo {
@@ -1466,7 +1492,7 @@ pub fn list() -> Vec<TaskInfo> {
                 uid: slot.cred.uid,
                 nice: slot.nice,
                 user: slot.process != 0,
-                memory: slot.space.as_ref().map_or(0, |s| s.pages.load(Ordering::Relaxed) * 4096) + if slot.stack.is_null() { 0 } else { STACK_SIZE },
+                memory: slot.space.as_ref().map_or(0, |s| s.pages.load(Ordering::Relaxed) * 4096) + if slot.stack.is_null() { 0 } else { slot.stack_size },
                 threads: 1,
             };
             if slot.process != 0 {
@@ -1475,7 +1501,7 @@ pub fn list() -> Vec<TaskInfo> {
                     info.cpu_seconds += t.cpu_ticks;
                     if !matches!(t.state, State::Done(_)) {
                         info.threads += 1;
-                        info.memory += STACK_SIZE;
+                        info.memory += t.stack_size;
                     }
                     // มี thread ไหนทำงานอยู่ = โปรแกรมทำงานอยู่ (thread แรกมักหลับรอตัวอื่น)
                     if t.state == State::Ready && !matches!(info.state, State::Done(_)) {
@@ -1567,7 +1593,7 @@ fn schedule(s: &mut Scheduler, cpu: usize, frame: &mut InterruptFrame, fx: *mut 
             }
             s.window_start = now;
         }
-        for (i, slot) in s.slots[..MAX_TASKS].iter_mut().enumerate() {
+        for (i, slot) in s.slots[..s.top].iter_mut().enumerate() {
             match slot.state {
                 State::Sleeping(until) | State::Futex { until, .. } if until <= now => {
                     slot.state = State::Ready;
@@ -1609,14 +1635,14 @@ fn pick(s: &mut Scheduler, cpu: usize, event: Event) -> usize {
         return DESKTOP;
     }
     // ไม่เลือกตัวเองซ้ำ: ถ้ามันยก CPU เพราะรอกุญแจ เจ้าของกุญแจต้องได้ทำต่อ
-    if let Some(i) = (1..MAX_TASKS).find(|&i| i != me && s.slots[i].realtime && s.slots[i].state == State::Ready && !s.slots[i].on_core) {
+    if let Some(i) = (1..s.top).find(|&i| i != me && s.slots[i].realtime && s.slots[i].state == State::Ready && !s.slots[i].on_core) {
         return i;
     }
     if event == Event::Yield && still {
         return take_turn(s, cpu);
     }
     let mut best = None;
-    for i in 1..MAX_TASKS {
+    for i in 1..s.top {
         // on_core: คอร์อื่นทำอยู่ (ถ้าเป็นงานของเราเอง ทำต่อได้)
         if s.slots[i].state == State::Ready && (!s.slots[i].on_core || i == me) {
             let used = s.used(i);
@@ -1645,12 +1671,12 @@ fn take_turn(s: &mut Scheduler, cpu: usize) -> usize {
     let ready = |t: &Slot| t.state == State::Ready && !t.on_core;
     let owner = core::mem::replace(&mut s.slots[me].waits_for, 0);
     if owner != 0 {
-        if let Some(i) = (1..MAX_TASKS).find(|&i| i != me && s.slots[i].stack as u64 == owner && ready(&s.slots[i])) {
+        if let Some(i) = (1..s.top).find(|&i| i != me && window(s.slots[i].stack as u64) == owner && ready(&s.slots[i])) {
             return i;
         }
     }
-    for step in 1..=MAX_TASKS {
-        let i = (s.turn + step) % MAX_TASKS;
+    for step in 1..=s.top {
+        let i = (s.turn + step) % s.top;
         if i != DESKTOP && i != me && ready(&s.slots[i]) {
             s.turn = i;
             return i;
@@ -1755,7 +1781,7 @@ pub fn relax_for(owner: u64) {
         // แล้วคนที่ถือกุญแจ (งานธรรมดา) ไม่มีวันได้ทำจนปล่อย (priority inversion: เคยค้างทุกงานตอนเปิดเครื่อง)
         let urgent = with(|s| {
             let me = s.current();
-            s.slots[me].waits_for = owner & !(STACK_SIZE as u64 - 1);
+            s.slots[me].waits_for = window(owner);
             core::mem::replace(&mut s.slots[me].realtime, false)
         });
         yield_inside();

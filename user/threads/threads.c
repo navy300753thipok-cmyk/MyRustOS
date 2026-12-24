@@ -276,15 +276,15 @@ int main(int argc, char **argv) {
     }
     for (int i = 0; i < 200 && __atomic_load_n(&count, __ATOMIC_SEQ_CST) < wanted; i++) myos_sleep_ms(10);
     check("500 detached threads", count == 500);
-    pthread_t many[64];
+    static pthread_t many[1024];
     int made = 0;
     static sem_t go;
-    while (made < 64 && !pthread_create(&many[made], 0, (void *(*)(void *))sem_wait, &go)) made++;
-    int over = made == 64 ? 0 : pthread_create(&t[0], 0, square, 0);
+    while (made < 1024 && !pthread_create(&many[made], 0, (void *(*)(void *))sem_wait, &go)) made++;
+    int over = made == 1024 ? 0 : pthread_create(&t[0], 0, square, 0);
     for (int i = 0; i < made; i++) sem_post(&go);
     for (int i = 0; i < made; i++) pthread_join(many[i], 0);
     printf("      %d threads at the same time, one more: %s\n", made, over ? strerror(over) : "ok");
-    check("thread limit gives an error, not a crash", made == 63 && over == EAGAIN);
+    check("thread limit gives an error, not a crash", made == 767 && over == EAGAIN);
 
     pthread_mutexattr_t ma;
     pthread_mutex_t rec, chk;

@@ -298,6 +298,14 @@ impl Heap {
         }
     }
 
+    // คืนส่วนต้นของก้อนที่ขอไป (ptr หาร PAGE ลงตัว ก้อนต้องเป็นแบบหน้าเต็ม) ส่วนที่เหลือยังเป็นของคนขอ
+    pub unsafe fn give_front(&mut self, ptr: *mut u8, pages: usize) {
+        let page = ptr as usize / PAGE;
+        self.used -= pages * PAGE;
+        let zone = self.zone_of(page);
+        self.free_pages(zone, page, pages);
+    }
+
     // เปลี่ยนขนาดโดยไม่ย้ายที่ (Vec ที่โตขึ้นเรื่อย ๆ ไม่ต้องก๊อปของเดิม) คืน false = ต้องย้าย
     pub unsafe fn resize(&mut self, ptr: *mut u8, layout: Layout, new_size: usize) -> bool {
         let new = Layout::from_size_align_unchecked(new_size, layout.align());
