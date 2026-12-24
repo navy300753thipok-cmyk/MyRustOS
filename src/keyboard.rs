@@ -62,6 +62,47 @@ static THAI_MODE: AtomicBool = AtomicBool::new(false);
 static SHIFT_HELD: AtomicBool = AtomicBool::new(false);
 static CTRL_HELD: AtomicBool = AtomicBool::new(false);
 
+static CAPS_ON: AtomicBool = AtomicBool::new(false);
+
+pub fn caps_on() -> bool {
+    CAPS_ON.load(Ordering::Relaxed)
+}
+
+// scancode ชุด 1 → รหัสแป้นของ Linux: แป้นทั่วไปเลขเดียวกันพอดี แป้น extended (0xE0) มีตารางของมัน
+fn linux_code(code: u8, extended: bool) -> Option<u32> {
+    if !extended {
+        return (1..=0x58).contains(&code).then_some(code as u32);
+    }
+    Some(match code {
+        0x1C => 96,  // Enter บนแป้นตัวเลข
+        0x1D => 97,  // Ctrl ขวา
+        0x35 => 98,  // / บนแป้นตัวเลข
+        0x37 => 99,  // PrtSc
+        0x38 => 100, // Alt ขวา
+        0x47 => 102, // Home
+        0x48 => 103, // ขึ้น
+        0x49 => 104, // PageUp
+        0x4B => 105, // ซ้าย
+        0x4D => 106, // ขวา
+        0x4F => 107, // End
+        0x50 => 108, // ลง
+        0x51 => 109, // PageDown
+        0x52 => 110, // Insert
+        0x53 => 111, // Delete
+        0x5D => 127, // แป้นเมนู
+        _ => return None, // Windows, เสียง, เล่นเพลง: เป็นของ desktop
+    })
+}
+
+// ตัวอักษรของแป้น: [อังกฤษ, อังกฤษ+Shift, ไทย, ไทย+Shift] (linux_wayland.rs ทำผังแป้นให้โปรแกรม Linux จากตารางนี้)
+pub fn letters(code: u8) -> Option<[char; 4]> {
+    let (a, b) = (*NORMAL.get(code as usize)? as char, SHIFTED[code as usize] as char);
+    if a < ' ' {
+        return None;
+    }
+    Some([a, b, to_thai(a), to_thai(b)])
+}
+
 pub fn shift_held() -> bool {
     SHIFT_HELD.load(Ordering::Relaxed)
 }
@@ -106,12 +147,13 @@ pub struct Keyboard {
     extended: bool,  // เพิ่งได้ 0xE0 มา แปลว่าไบต์ถัดไปเป็นรหัส extended
     alt: bool,       // กด Alt ค้างอยู่ไหม
     super_down: bool, // กดแป้น Windows ค้างอยู่ไหม
+    raw: Option<(u32, bool)>, // แป้นดิบของรหัสล่าสุด (take_raw)
     super_used: bool, // ระหว่างกด Windows ค้าง ได้กดแป้นอื่นด้วย (ปล่อยแล้วไม่ต้องเปิด Start)
 }
 
 impl Keyboard {
     pub const fn new() -> Keyboard {
-        Keyboard { shift: false, caps_lock: false, ctrl: false, extended: false, alt: false, super_down: false, super_used: false }
+        Keyboard { shift: false, caps_lock: false, ctrl: false, extended: false, alt: false, super_down: false, raw: None, super_used: false }
     }
 
     // Alt กด/ปล่อย: ปล่อยแล้วแจ้ง desktop (ใช้จบ Alt+Tab)
@@ -119,6 +161,11 @@ impl Keyboard {
         let was = self.alt;
         self.alt = !released;
         if was && released { Some(Key::AltReleased) } else { None }
+    }
+
+    // แป้นดิบของ scancode ที่เพิ่งส่งเข้ามา: (รหัสแบบ Linux evdev, กด/ปล่อย) โปรแกรม Linux แปลเป็นตัวอักษรเอง
+    pub fn take_raw(&mut self) -> Option<(u32, bool)> {
+        self.raw.take()
     }
 
     // แปลง scancode หนึ่งตัว
@@ -132,6 +179,8 @@ impl Keyboard {
 
         let released = scancode & 0x80 != 0; // บิต 7 = 1 แปลว่าปล่อยแป้น
         let code = scancode & 0x7F; // ตัดบิต 7 ออก เหลือหมายเลขแป้น
+
+        self.raw = linux_code(code, self.extended).map(|c| (c, !released));
 
         if self.extended {
             self.extended = false;
@@ -209,6 +258,7 @@ impl Keyboard {
             CAPS_LOCK => {
                 if !released {
                     self.caps_lock = !self.caps_lock; // กดหนึ่งครั้ง = สลับเปิด/ปิด
+                    CAPS_ON.store(self.caps_lock, Ordering::Relaxed);
                 }
                 return None;
             }

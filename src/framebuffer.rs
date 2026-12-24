@@ -23,7 +23,7 @@ const MAX_WIDTH: usize = 3840;
 const MAX_HEIGHT: usize = 2160;
 // ขนาดพอดีกับจอที่ใช้อยู่ บนการ์ดมีแถวเพิ่มข้างท้ายไว้เตรียมภาพลูกศร
 static BACK_BUFFER: SpinLock<Vec<u32>> = SpinLock::new(Vec::new());
-const POINTER_ROWS: usize = 32;
+const POINTER_ROWS: usize = 64;
 
 // จอที่ได้ตอนบูต: panic handler ใช้วาดข้อความ error ได้ แม้ส่วนอื่นของระบบจะพังแล้ว
 static PANIC_SCREEN: SpinLock<Option<Screen>> = SpinLock::new(None);
@@ -173,6 +173,31 @@ impl Screen {
         let mut canvas = Canvas::new(spare, self.width, POINTER_ROWS, self.width, self.format);
         canvas.set_clip(Rect::new(0, 0, r.w, r.h));
         canvas.draw_bitmap(area.x - r.x, area.y - r.y, bitmap, dark, light);
+        virtio_gpu::transfer(r, self.width * self.height);
+    }
+
+    // แบบเดียวกัน แต่เป็นรูปที่โปรแกรมส่งมา 64 x 64 (มีความทึบต่อจุด)
+    pub fn draw_pointer_picture(&self, area: Rect, picture: &[u32]) {
+        let side = virtio_gpu::POINTER_SIZE as i32;
+        if !self.is_card() {
+            self.front().blend(area.x, area.y, side, side, picture, area);
+            gfx::finish_stream();
+            return;
+        }
+        let r = area.intersect(self.bounds());
+        if r.is_empty() || r.h as usize > POINTER_ROWS {
+            return;
+        }
+        virtio_gpu::settle();
+        let mut back = BACK_BUFFER.lock();
+        let (scene, spare) = back.split_at_mut(self.width * self.height);
+        for y in 0..r.h as usize {
+            let from = (r.y as usize + y) * self.width + r.x as usize;
+            spare[y * self.width..][..r.w as usize].copy_from_slice(&scene[from..from + r.w as usize]);
+        }
+        let mut canvas = Canvas::new(spare, self.width, POINTER_ROWS, self.width, self.format);
+        canvas.set_clip(Rect::new(0, 0, r.w, r.h));
+        canvas.blend(area.x - r.x, area.y - r.y, side, side, picture, Rect::new(0, 0, r.w, r.h));
         virtio_gpu::transfer(r, self.width * self.height);
     }
 

@@ -221,6 +221,18 @@ struct Window {
     id: u64,
     stale: Rect,
     drawn: (i32, i32), // ขนาดที่วาดไว้ล่าสุด
+    style: usergfx::Style, // ใครวาดแถบชื่อ หรือเป็นเมนูลอยของหน้าต่างไหน (โปรแกรม Linux)
+    owner: Option<usergfx::Owner>, // เป็นหน้าต่างโต้ตอบของบานไหน
+    shape: ProgramShape,
+}
+
+// สิ่งที่ต้องจำเรื่องขนาดของหน้าต่างโปรแกรม Linux: โปรแกรมเป็นคนเลือกขนาดภาพ เราแค่เสนอ
+#[derive(Clone, Copy, Default)]
+struct ProgramShape {
+    size: (i32, i32),       // ขนาดภาพล่าสุดของโปรแกรม
+    settle: Option<u64>,    // ผู้ใช้เลิกลากขอบแล้ว: ถึงเวลานี้ให้กรอบตามขนาดที่โปรแกรมเลือกจริง
+    maximized: bool,        // บอกโปรแกรมไปแล้วว่าขยายอยู่
+    asked: Option<u64>,     // ขอให้ปิดตัวเองไปเมื่อไร
 }
 
 impl Window {
@@ -240,11 +252,30 @@ impl Window {
         self.kind.resizable() && !self.fixed
     }
 
+    fn popup(&self) -> bool {
+        matches!(self.style, usergfx::Style::Popup { .. })
+    }
+
+    fn see_through(&self) -> bool {
+        matches!(&self.app, App::User(u) if u.see_through)
+    }
+
+    // (ขอบซ้าย/ขวา/ล่าง, แถบชื่อ)
+    fn frame(&self) -> (i32, i32) {
+        if self.style == usergfx::Style::Framed { (BORDER, TITLE_HEIGHT) } else { (0, 0) }
+    }
+
     fn title_bar(&self) -> Rect {
+        if self.style != usergfx::Style::Framed {
+            return NO_RECT;
+        }
         Rect::new(self.rect.x, self.rect.y, self.rect.w, TITLE_HEIGHT)
     }
 
     fn caption_button(&self, which: Caption) -> Rect {
+        if self.style != usergfx::Style::Framed {
+            return NO_RECT; // โปรแกรมมีปุ่มของตัวเอง
+        }
         let i = match which {
             Caption::Close => 0,
             Caption::Minimize => 1,
@@ -261,7 +292,8 @@ impl Window {
 
     fn content(&self) -> Rect {
         let r = self.rect;
-        Rect::new(r.x + BORDER, r.y + TITLE_HEIGHT, r.w - 2 * BORDER, r.h - TITLE_HEIGHT - BORDER)
+        let (side, top) = self.frame();
+        Rect::new(r.x + side, r.y + top, r.w - 2 * side, r.h - top - side)
     }
 
     // พื้นที่ที่หน้าต่างกินบนจอ รวมเงา (ใช้บอกว่าต้องวาดใหม่ตรงไหนตอนย้าย)
@@ -509,6 +541,10 @@ enum Cursor {
     Vertical,
     DiagonalDown, // ↖↘
     DiagonalUp,   // ↙↗
+    Text,         // ตัวไอ: ชี้ข้อความ
+    Hand,         // มือ: ชี้ของที่กดได้
+    Hidden,
+    Program(u32), // รูปที่โปรแกรมส่งมา (usergfx::pointer_picture)
 }
 
 pub struct Desktop {
@@ -575,7 +611,12 @@ pub struct Desktop {
     rename_fresh: bool,                    // ชื่อเดิมยังถูกเลือกทั้งหมด: พิมพ์ตัวแรก = แทนทั้งชื่อ (แบบ Mac/Windows)
     clipboard: Option<(Vec<String>, bool)>, // ไฟล์ที่ Copy/Cut ไว้: (path เต็ม, true = Cut ย้ายตอน Paste)
     chosen_icons: Vec<String>,             // ไอคอนที่เลือกไว้หลายตัว (Ctrl+คลิก / ลากกรอบ) เก็บเป็นชื่อ เพราะลำดับไอคอนเปลี่ยนได้
+    told_focus: Option<u32>,   // หน้าต่างโปรแกรม Linux ที่บอกไปแล้วว่ารับแป้นอยู่
+    pointer_on: Option<u32>,   // และที่บอกไปแล้วว่าเมาส์อยู่ข้างบน
+    raw_down: Vec<u32>,        // แป้นที่ส่งว่า "กด" ไปแล้วยังไม่ได้ส่งว่า "ปล่อย"
+    middle_down: bool,
     foreground: u32, // โปรแกรมที่บอก scheduler ไปแล้วว่าใช้อยู่
+    chosen: Option<usize>, // บานที่ผู้ใช้เลือกล่าสุด (มีหน้าต่างโต้ตอบลอยอยู่เหนือมันได้ ดู focused)
     desktop_focus: bool,                   // คลิกที่พื้นหลังล่าสุด: แป้นพิมพ์มาที่ desktop (Enter เปิด, Delete ลบ) ไม่ใช่หน้าต่าง
 }
 
@@ -597,6 +638,10 @@ impl Desktop {
             home: String::new(),
             apps: Vec::new(),
             launched: Vec::new(),
+            told_focus: None,
+            pointer_on: None,
+            raw_down: Vec::new(),
+            middle_down: false,
             windows: Vec::new(),
             order: Vec::new(),
             width: 0,
@@ -645,6 +690,7 @@ impl Desktop {
             clipboard: None,
             chosen_icons: Vec::new(),
             foreground: 0,
+            chosen: None,
             desktop_focus: false,
             second: None,
             card_pointer: None,
@@ -713,6 +759,7 @@ impl Desktop {
         crate::tasks::set_cred(users::cred_of(&user));
         serial_println!("login: {} (uid {})", user.name, user.uid);
         self.login = None;
+        crate::linux::log_in(user.uid);
         self.user = user.name;
         self.home = user.home;
         self.wallpaper = wallpaper::load();
@@ -786,6 +833,7 @@ impl Desktop {
         }
         self.windows.clear();
         self.order.clear();
+        crate::linux::log_out();
         for (pid, _) in &self.launched {
             let _ = crate::tasks::stop(*pid); // reap_apps เก็บกวาดให้ใน tick ถัดไป
         }
@@ -1013,7 +1061,67 @@ impl Desktop {
     // หน้าต่างที่รับแป้นพิมพ์: ตัวบนสุดที่ไม่ได้ย่อ
     // rev() = ไล่จากท้าย, find = หาตัวแรกที่เงื่อนไขเป็นจริง
     fn focused(&self) -> Option<usize> {
-        self.order.iter().rev().copied().find(|&s| matches!(&self.windows[s], Some(w) if !w.minimized))
+        let top = self.order.iter().rev().copied().find(|&s| matches!(&self.windows[s], Some(w) if !w.minimized && !w.popup()))?;
+        // หน้าต่างโต้ตอบ (เช่นค้นหา) ลอยเหนือแม่เสมอ แต่ผู้ใช้อาจกำลังพิมพ์ในหน้าต่างแม่
+        self.chosen.filter(|&c| self.belongs(top, c) && matches!(&self.windows[c], Some(w) if !w.minimized)).or(Some(top))
+    }
+
+    // เจ้าของของหน้าต่างโต้ตอบ
+    fn owner_of(&self, slot: usize) -> Option<usize> {
+        let owner = self.windows.get(slot)?.as_ref()?.owner?;
+        self.windows.iter().position(|w| matches!(w, Some(Window { app: App::User(u), .. }) if u.id == owner.id)).filter(|&s| s != slot)
+    }
+
+    // slot คือ top เอง หรือเป็นเมนูลอย/หน้าต่างโต้ตอบของมัน (กี่ชั้นก็ได้)
+    fn belongs(&self, slot: usize, top: usize) -> bool {
+        let mut at = self.root_of(slot);
+        for _ in 0..8 {
+            if at == top {
+                return true;
+            }
+            let Some(up) = self.owner_of(at) else { return false };
+            at = self.root_of(up);
+        }
+        false
+    }
+
+    // ทุกบานที่ต้องยกขึ้นด้วยกัน เรียงจากล่างขึ้นบน: หน้าต่างแม่ ลูกอื่น ๆ แล้วบานที่เลือกกับของของมันอยู่บนสุด
+    fn family(&self, slot: usize) -> Vec<usize> {
+        let mut top = self.root_of(slot);
+        for _ in 0..8 {
+            let Some(up) = self.owner_of(top) else { break };
+            top = self.root_of(up);
+        }
+        let all: Vec<usize> = self.order.iter().copied().filter(|&s| self.belongs(s, top)).collect();
+        let (mine, others): (Vec<usize>, Vec<usize>) = all.into_iter().partition(|&s| self.belongs(s, slot));
+        others.into_iter().chain(mine).collect()
+    }
+
+    // เมนูลอย → หน้าต่างที่เป็นเจ้าของ (เมนูซ้อนเมนูก็ไล่ขึ้นไปจนสุด)
+    fn root_of(&self, slot: usize) -> usize {
+        let mut at = slot;
+        for _ in 0..8 {
+            let Some(Some(Window { style: usergfx::Style::Popup { parent, .. }, .. })) = self.windows.get(at) else { break };
+            match self.windows.iter().position(|w| matches!(w, Some(Window { app: App::User(u), .. }) if u.id == *parent)) {
+                Some(up) => at = up,
+                None => break,
+            }
+        }
+        at
+    }
+
+    // ปิดเมนูลอยทุกอัน ยกเว้นของหน้าต่าง keep (ผู้ใช้คลิกที่อื่น)
+    fn dismiss_popups(&mut self, keep: Option<usize>) {
+        for &slot in &self.order {
+            if keep.is_some_and(|k| self.root_of(slot) == k) {
+                continue;
+            }
+            if let Some(w @ Window { app: App::User(u), .. }) = &self.windows[slot] {
+                if w.popup() {
+                    u.tell(usergfx::CLOSE, 0);
+                }
+            }
+        }
     }
 
     // หน้าต่างที่ "ใช้อยู่" จริง: ถ้าผู้ใช้คลิกพื้นหลังล่าสุด ไม่มีหน้าต่างไหนใช้อยู่ (แถบชื่อทุกบานเป็นสีจาง)
@@ -1324,40 +1432,109 @@ impl Desktop {
 
     // หน้าต่างของโปรแกรมผู้ใช้: เปิดอันที่โปรแกรมเพิ่งสร้าง, วาดส่วนที่โปรแกรมส่งภาพมา, ปิดอันที่โปรแกรมเลิกใช้
     fn sync_program_windows(&mut self) {
+        usergfx::set_screen((self.width, self.height), self.work());
+        let mut opened = false;
         for new in usergfx::take_new() {
+            opened = true;
             let title = if new.title.is_empty() { String::from("Program") } else { new.title };
             // หน้าต่างของแอปที่ติดตั้ง ได้ไอคอนและที่ใน Dock ของแอปนั้น
             let kind = self.launched.iter().find(|(pid, _)| *pid == new.pid).map_or(AppKind::User, |(_, kind)| *kind);
-            self.open_window(kind, &title, App::User(UserWin::new(new.id, new.pid, new.w, new.h)), new.w, new.h);
+            let mut user = UserWin::new(new.id, new.pid, new.w, new.h);
+            (user.raw, user.see_through) = (new.raw, new.see_through);
+            if let usergfx::Style::Popup { .. } = new.style {
+                self.open_popup(kind, user, new.style, (new.w, new.h));
+                continue;
+            }
+            self.open_styled(kind, &title, App::User(user), new.w, new.h, new.style, new.owner);
             if let Some(Some(win)) = self.order.last().map(|&slot| &mut self.windows[slot]) {
                 win.fixed = new.fixed;
+                win.shape.size = (new.w, new.h);
             }
         }
         let mut gone = Vec::new();
         let mut changed = NO_RECT;
+        let mut moved = NO_RECT;
         let mut new_menus = false;
+        let mut wants = Vec::new();
         let layered = self.layered;
+        let (now, drag) = (crate::pic::ticks(), self.drag);
+        let origins: Vec<(u32, Rect)> = self.windows.iter().flatten().filter_map(|w| if let App::User(u) = &w.app { Some((u.id, w.content())) } else { None }).collect();
         for (slot, win) in self.windows.iter_mut().enumerate() {
             let Some(win) = win else { continue };
-            let App::User(u) = &win.app else { continue };
-            match usergfx::take_change(u.id) {
-                usergfx::Change::Gone => gone.push(slot),
-                usergfx::Change::Update(r, title, menus) => {
-                    new_menus |= menus;
-                    if let Some(t) = title {
-                        win.title = t;
-                        win.touch(win.area(), layered, &mut changed);
+            let (hidden, place) = (win.minimized, win.content());
+            let App::User(u) = &mut win.app else { continue };
+            let Some(change) = usergfx::take_change(u.id, hidden, place) else {
+                gone.push(slot);
+                continue;
+            };
+            let raw = u.raw;
+            new_menus |= change.menus;
+            wants.extend(change.wants.into_iter().map(|w| (slot, w)));
+            if raw {
+                win.fixed = change.fixed || matches!(change.style, usergfx::Style::Popup { .. });
+                // โปรแกรมเป็นคนเลือกขนาดภาพจริง: กรอบตามมันไป เว้นแต่ผู้ใช้กำลังลากขอบอยู่
+                let resizing = matches!(drag, Some(Drag::Resize { slot: s, .. }) if s == slot);
+                let settled = win.shape.settle.is_some_and(|t| now >= t);
+                if resizing {
+                    win.shape.settle = Some(now + 30);
+                } else if settled {
+                    win.shape.settle = None;
+                }
+                let old = win.area();
+                let content = win.content();
+                let new_size = change.size != win.shape.size;
+                win.shape.size = change.size;
+                if !resizing && win.placement == Placement::Normal && (new_size && win.shape.settle.is_none() || settled) && change.size != (content.w, content.h) {
+                    let (side, top) = win.frame();
+                    if let App::User(u) = &mut win.app {
+                        u.follow(change.size.0, change.size.1);
                     }
-                    if !r.is_empty() && !win.minimized {
-                        let c = win.content();
-                        win.touch(Rect::new(c.x + r.x, c.y + r.y, r.w, r.h).intersect(c), layered, &mut changed);
+                    win.set_rect(Rect::new(win.rect.x, win.rect.y, change.size.0 + 2 * side, change.size.1 + top + side));
+                    moved = moved.union(old).union(win.area());
+                }
+                // เมนูลอยอยู่ตรงไหนขึ้นกับหน้าต่างของมัน (ลากหน้าต่างแล้วเมนูไปด้วย)
+                win.style = change.style;
+                win.owner = change.owner;
+                if let usergfx::Style::Popup { parent, x, y } = win.style {
+                    if let Some((_, c)) = origins.iter().find(|o| o.0 == parent) {
+                        if (win.rect.x, win.rect.y) != (c.x + x, c.y + y) {
+                            (win.rect.x, win.rect.y) = (c.x + x, c.y + y);
+                            moved = moved.union(old).union(win.area());
+                        }
+                    }
+                }
+                let maximized = win.placement == Placement::Maximized;
+                if maximized != win.shape.maximized {
+                    win.shape.maximized = maximized;
+                    if let App::User(u) = &win.app {
+                        u.tell(usergfx::STATE, maximized as i32);
                     }
                 }
             }
+            if let Some(t) = change.title {
+                win.title = t;
+                win.touch(win.area(), layered, &mut changed);
+            }
+            let r = change.area;
+            if !r.is_empty() && !win.minimized {
+                let c = win.content();
+                win.touch(Rect::new(c.x + r.x, c.y + r.y, r.w, r.h).intersect(c), layered, &mut changed);
+            }
         }
+        if !moved.is_empty() {
+            self.mark_moved(moved);
+        }
+        for (slot, want) in wants {
+            self.grant(slot, want);
+        }
+        let reopened = opened || !gone.is_empty();
         for slot in gone {
             self.close(slot);
         }
+        if reopened && self.drag.is_none() {
+            self.pointer_over_program(); // เมนูลอยโผล่ใต้เมาส์ หรือหายไปแล้ว: คนข้างใต้ต้องรู้แม้เมาส์ไม่ขยับ
+        }
+        self.tell_focus();
         if new_menus {
             // เมนูที่กางอยู่อาจไม่ตรงกับของใหม่แล้ว
             if self.bar_menu.is_some() {
@@ -1366,6 +1543,100 @@ impl Desktop {
             self.mark_sheet(Rect::new(0, 0, self.width / 2, BAR_H));
         }
         self.mark(changed);
+    }
+
+    // บอกโปรแกรม Linux ว่าหน้าต่างของมันได้/เสียแป้นพิมพ์
+    fn tell_focus(&mut self) {
+        let locked = self.login.is_some();
+        let now = self.active_window().filter(|_| !locked).and_then(|s| self.windows[s].as_ref()).and_then(|w| match &w.app {
+            App::User(u) if u.raw => Some(u.id),
+            _ => None,
+        });
+        if now == self.told_focus {
+            return;
+        }
+        self.raw_down.clear();
+        for (id, on) in [(self.told_focus, 0), (now, 1)] {
+            if let Some(id) = id {
+                usergfx::push(id, usergfx::Event { kind: usergfx::FOCUS, x: on, ..usergfx::Event::default() });
+            }
+        }
+        self.told_focus = now;
+    }
+
+    // แป้นดิบให้โปรแกรม Linux ที่ใช้อยู่ (key = สิ่งที่ desktop แปลได้จากแป้นเดียวกัน)
+    pub fn raw_key(&mut self, raw: Option<(u32, bool)>, key: Option<Key>) {
+        let Some((code, down)) = raw else { return };
+        self.tell_focus(); // Alt+Tab เพิ่งเปลี่ยนหน้าต่าง: แป้นนี้ต้องไปถูกบาน
+        let Some(id) = self.told_focus else { return };
+        let busy = self.menu.is_some() || self.start_open || self.net_menu_open || self.sound_menu_open || self.switcher.is_some() || self.renaming.is_some();
+        // แป้นของ desktop เอง: สลับหน้าต่าง, เสียง, ภาษา, ถ่ายจอ ฯลฯ
+        let ours = matches!(key, Some(Key::AltTab(_) | Key::AltF4 | Key::Super | Key::SuperArrow(_) | Key::LanguageChanged | Key::VolumeUp | Key::VolumeDown | Key::VolumeMute | Key::Media(_) | Key::PrintScreen(_) | Key::Lock | Key::F(11)));
+        let held = self.raw_down.contains(&code);
+        if down && (held || busy || ours) || !down && !held {
+            return; // กดค้าง = แป้นพิมพ์ส่งซ้ำเอง แต่โปรแกรม Linux ทำซ้ำเองอยู่แล้ว
+        }
+        if down { self.raw_down.push(code) } else { self.raw_down.retain(|&c| c != code) }
+        usergfx::push(id, usergfx::Event { kind: usergfx::RAW_KEY, key: code, x: down as i32, ..usergfx::Event::default() });
+    }
+
+    // โปรแกรมขอให้ทำอะไรกับหน้าต่างของมัน
+    fn grant(&mut self, slot: usize, want: usergfx::Want) {
+        use usergfx::Want;
+        let Some(Some(win)) = self.windows.get(slot) else { return };
+        let (rect, x, y) = (win.rect, self.pointer_x, self.pointer_y);
+        match want {
+            // ลากได้เฉพาะเมื่อผู้ใช้กดปุ่มเมาส์ค้างอยู่จริง (โปรแกรมขยับหน้าต่างเองไม่ได้)
+            Want::Move if self.left_down => {
+                self.leave_program();
+                self.drag = Some(Drag::Move { slot, offset_x: x - rect.x, offset_y: y - rect.y, start_x: x, start_y: y });
+            }
+            Want::Resize(edges) if self.left_down && win.resizable() && win.placement == Placement::Normal => {
+                self.leave_program();
+                self.drag = Some(Drag::Resize { slot, edges, start: rect, start_x: x, start_y: y });
+            }
+            Want::Maximize(on) => {
+                let big = win.placement == Placement::Maximized;
+                if on != big {
+                    self.place(slot, if on { Placement::Maximized } else { Placement::Normal });
+                }
+            }
+            Want::Minimize => self.minimize(slot),
+            _ => {}
+        }
+    }
+
+    // เมาส์ไม่ได้อยู่เหนือโปรแกรม Linux แล้ว
+    fn leave_program(&mut self) {
+        if let Some(id) = self.pointer_on.take() {
+            usergfx::push(id, usergfx::Event { kind: usergfx::LEAVE, ..usergfx::Event::default() });
+        }
+    }
+
+    // เมนูลอยของโปรแกรม: ไม่มีกรอบ ไม่แย่งการใช้งาน อยู่เหนือหน้าต่างของมัน
+    fn open_popup(&mut self, kind: AppKind, user: UserWin, style: usergfx::Style, size: (i32, i32)) {
+        let usergfx::Style::Popup { parent, x, y } = style else { return };
+        let owner = self.windows.iter().flatten().find(|w| matches!(&w.app, App::User(u) if u.id == parent));
+        let corner = owner.map_or((0, 0), |w| (w.content().x, w.content().y));
+        let rect = Rect::new(corner.0 + x, corner.1 + y, size.0, size.1);
+        self.add_window(Window {
+            rect,
+            title: String::new(),
+            app: App::User(user),
+            kind,
+            minimized: false,
+            placement: Placement::Normal,
+            fixed: true,
+            normal_rect: rect,
+            id: WINDOW_IDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            stale: NO_RECT,
+            drawn: (0, 0),
+            style,
+            owner: None,
+            shape: ProgramShape { size, ..ProgramShape::default() },
+        });
+        self.mark_moved(shadow_area(rect));
+        self.mark_windows();
     }
 
     // เมาส์ขยับเหนือหน้าต่างโปรแกรมผู้ใช้ (ไม่ได้กดลาก): บอกโปรแกรม เช่น เว็บเปลี่ยนสีลิงก์ที่ชี้
@@ -1390,12 +1661,21 @@ impl Desktop {
             }
         }
         self.mark(changed);
-        let Some(slot) = self.window_at(x, y) else { return };
-        if let Some(win) = &self.windows[slot] {
+        let covered = self.on_bars(x, y) || self.menu.is_some() || self.start_open;
+        let hit = self.window_at(x, y).filter(|_| !covered).and_then(|slot| self.windows[slot].as_ref()).and_then(|win| {
             let c = win.content();
-            if let (App::User(u), true) = (&win.app, c.contains(x, y)) {
-                u.mouse(usergfx::MOVE, x - c.x, y - c.y, 0);
+            match &win.app {
+                App::User(u) if c.contains(x, y) => Some((u, x - c.x, y - c.y)),
+                _ => None,
             }
+        });
+        let now = hit.as_ref().filter(|h| h.0.raw).map(|h| h.0.id);
+        if let Some((u, x, y)) = hit {
+            u.mouse(usergfx::MOVE, x, y, 0);
+        }
+        if self.pointer_on != now {
+            self.leave_program();
+            self.pointer_on = now;
         }
     }
 
@@ -1412,17 +1692,31 @@ impl Desktop {
     }
 
     fn open_window(&mut self, kind: AppKind, title: &str, app: App, content_w: i32, content_h: i32) {
-        let w = content_w + 2 * BORDER;
-        let h = content_h + TITLE_HEIGHT + BORDER;
+        self.open_styled(kind, title, app, content_w, content_h, usergfx::Style::Framed, None);
+    }
+
+    fn open_styled(&mut self, kind: AppKind, title: &str, app: App, content_w: i32, content_h: i32, style: usergfx::Style, owner: Option<usergfx::Owner>) {
+        let (side, top) = if style == usergfx::Style::Framed { (BORDER, TITLE_HEIGHT) } else { (0, 0) };
+        let w = content_w + 2 * side;
+        let h = content_h + top + side;
         // วางกลางพื้นที่ทำงาน แล้วเหลื่อมบานถัดไปลงขวาทีละ 30 พิกเซล
         let work = self.work();
         let step = (self.opened % 5) * 30 - 60;
         let x = ((work.w - w) / 2 + step).clamp(0, (work.w - w).max(0));
         let y = work.y + ((work.h - h) / 2 + step).clamp(0, (work.h - h).max(0));
-        self.opened += 1;
+        let (mut x, mut y) = (x, y);
+        let parent = owner.and_then(|o| self.windows.iter().flatten().find(|w| matches!(&w.app, App::User(u) if u.id == o.id))).map(|w| w.rect);
+        match parent {
+            // หน้าต่างโต้ตอบ: กลางหน้าต่างแม่
+            Some(p) => {
+                x = (p.x + (p.w - w) / 2).clamp(0, (self.canvas().w - w).max(0));
+                y = (p.y + (p.h - h) / 2).clamp(work.y, (work.bottom() - h).max(work.y));
+            }
+            None => self.opened += 1,
+        }
 
         let rect = Rect::new(x, y, w, h);
-        let window = Some(Window {
+        let slot = self.add_window(Window {
             rect,
             title: String::from(title),
             app,
@@ -1434,19 +1728,10 @@ impl Desktop {
             id: WINDOW_IDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             stale: NO_RECT,
             drawn: (0, 0),
+            style,
+            owner,
+            shape: ProgramShape::default(),
         });
-        // ใช้ช่องว่างเดิมถ้ามี ไม่มีก็ต่อท้าย Vec (Vec ขอที่เพิ่มจาก heap เอง)
-        let slot = match self.windows.iter().position(|w| w.is_none()) {
-            Some(slot) => {
-                self.windows[slot] = window;
-                slot
-            }
-            None => {
-                self.windows.push(window);
-                self.windows.len() - 1
-            }
-        };
-        self.order.push(slot);
         self.start_open = false;
         self.desktop_focus = false;
         self.mark_sheet(shadowed(self.start_rect()));
@@ -1456,13 +1741,32 @@ impl Desktop {
         }
     }
 
+    fn add_window(&mut self, window: Window) -> usize {
+        // ใช้ช่องว่างเดิมถ้ามี ไม่มีก็ต่อท้าย Vec (Vec ขอที่เพิ่มจาก heap เอง)
+        let slot = match self.windows.iter().position(|w| w.is_none()) {
+            Some(slot) => {
+                self.windows[slot] = Some(window);
+                slot
+            }
+            None => {
+                self.windows.push(Some(window));
+                self.windows.len() - 1
+            }
+        };
+        self.order.push(slot);
+        if matches!(&self.windows[slot], Some(w) if !w.popup()) {
+            self.chosen = Some(slot);
+        }
+        slot
+    }
+
     // ภาพของหน้าต่างบนสุด ไว้ใช้ทำแอนิเมชัน (None = ไม่ทำ: ไม่ใช่บานบนสุด, เครื่องช้า, หน่วยความจำเหลือน้อย)
     fn picture_of(&mut self, slot: usize) -> Option<(Vec<u32>, (usize, usize))> {
         let format = self.pixel_format?;
         if self.login.is_some() || self.top_of_order() != Some(slot) || !self.meter.allowed() {
             return None;
         }
-        let win = self.windows.get_mut(slot)?.as_mut().filter(|w| !w.minimized)?;
+        let win = self.windows.get_mut(slot)?.as_mut().filter(|w| !w.minimized && !w.popup())?;
         let real = (win.rect, win.placement);
         let (w, h) = (real.0.w.max(1) as usize, real.0.h.max(1) as usize);
         if crate::heap::free_bytes() < w * h * 4 + 48 * 1024 * 1024 {
@@ -1511,6 +1815,14 @@ impl Desktop {
     }
 
     fn close(&mut self, slot: usize) {
+        if matches!(&self.windows[slot], Some(w) if w.popup()) {
+            // เมนูลอย: หายไปเงียบ ๆ ไม่กระทบสิ่งที่ผู้ใช้กำลังทำอยู่
+            let area = self.windows[slot].take().map_or(NO_RECT, |w| w.area());
+            self.order.retain(|&s| s != slot);
+            self.mark_moved(area);
+            self.mark_windows();
+            return;
+        }
         self.end_anim();
         if let (Some(picture), Some(Some(win))) = (self.picture_of(slot), self.windows.get(slot)) {
             let rect = win.rect;
@@ -1528,20 +1840,24 @@ impl Desktop {
 
     // ยกขึ้นบนสุด (ถ้าย่ออยู่ก็คืนกลับมาด้วย)
     fn bring_to_front(&mut self, slot: usize) {
+        let slot = self.root_of(slot);
         let mut changed = core::mem::take(&mut self.desktop_focus); // หน้าต่างได้ focus แทน desktop
         let was_minimized = matches!(&self.windows[slot], Some(w) if w.minimized);
-        if let Some(win) = &mut self.windows[slot] {
-            if win.minimized {
+        let family = self.family(slot);
+        for &s in &family {
+            if let Some(win) = self.windows[s].as_mut().filter(|w| w.minimized) {
                 win.minimized = false;
                 changed = true;
             }
         }
-        if self.top_of_order() != Some(slot) {
-            if let Some(i) = self.order.iter().position(|&s| s == slot) {
-                self.order.remove(i);
-                self.order.push(slot); // ย้ายไปท้ายสุด = บนสุด
-                changed = true;
-            }
+        // มีหน้าต่างที่ต้องตอบก่อนค้างอยู่ = บานนั้นได้แป้นพิมพ์
+        let modal = family.iter().rev().copied().find(|&s| self.belongs(s, slot) && matches!(&self.windows[s], Some(Window { owner: Some(o), .. }) if o.modal));
+        let chosen = modal.unwrap_or(slot);
+        changed |= self.chosen.replace(chosen) != Some(chosen);
+        if !self.order.ends_with(&family) {
+            self.order.retain(|s| !family.contains(s));
+            self.order.extend(family); // ย้ายไปท้ายสุด = บนสุด
+            changed = true;
         }
         if changed {
             self.mark_windows();
@@ -1561,8 +1877,16 @@ impl Desktop {
 
     // ย่อลง taskbar: ซ่อนไว้ แล้วย้ายไปล่างสุด หน้าต่างถัดไปจะได้ focus แทน (แบบเดียวกับ Windows)
     fn minimize(&mut self, slot: usize) {
+        self.dismiss_popups(None);
         self.end_anim();
         let picture = self.picture_of(slot);
+        for other in self.family(slot) {
+            if other != slot && self.belongs(other, slot) {
+                if let Some(win) = &mut self.windows[other] {
+                    win.minimized = true; // หน้าต่างโต้ตอบของมันไปด้วยกัน
+                }
+            }
+        }
         if let Some(win) = &mut self.windows[slot] {
             win.minimized = true;
             let (rect, kind) = (win.rect, win.kind);
@@ -1690,6 +2014,20 @@ impl Desktop {
             self.right_click();
         }
         self.right_down = right;
+        // ปุ่มกลาง: มีแต่โปรแกรมที่ใช้ (ปิดแท็บ, วางข้อความ)
+        let middle = event.buttons.middle;
+        if middle != self.middle_down {
+            self.middle_down = middle;
+            let (x, y) = (self.pointer_x, self.pointer_y);
+            if let Some(win) = self.window_at(x, y).and_then(|s| self.windows[s].as_ref()) {
+                let c = win.content();
+                if let (App::User(u), true) = (&win.app, c.contains(x, y) && !self.on_bars(x, y)) {
+                    if u.raw {
+                        u.mouse(if middle { usergfx::DOWN } else { usergfx::UP }, x - c.x, y - c.y, 3);
+                    }
+                }
+            }
+        }
     }
 
     // เมาส์ที่บอกตำแหน่งตรง ๆ (แท็บเล็ตของเครื่องเสมือน): x, y เป็นส่วนใน 32768 ของจอนั้น
@@ -1809,6 +2147,19 @@ impl Desktop {
                 }
                 if edges & BOTTOM != 0 {
                     r.h = (start.h + dy).max(MIN_H);
+                }
+                if let App::User(u) = &win.app {
+                    // โปรแกรม Linux บอกไว้ว่าเล็กสุด/ใหญ่สุดเท่าไร
+                    let (side, top) = win.frame();
+                    let (w, h) = usergfx::within_limits(u.id, r.w - 2 * side, r.h - top - side);
+                    let (w, h) = (w + 2 * side, h + top + side);
+                    if edges & LEFT != 0 {
+                        r.x = r.right() - w;
+                    }
+                    if edges & TOP != 0 {
+                        r.y = r.bottom() - h;
+                    }
+                    (r.w, r.h) = (w, h);
                 }
                 if r != win.rect {
                     let old = win.area();
@@ -2088,6 +2439,9 @@ impl Desktop {
             return;
         }
 
+        let hit = self.window_at(x, y).filter(|&s| self.windows[s].as_ref().is_some_and(|w| w.content().contains(x, y)));
+        self.dismiss_popups(hit.map(|s| self.root_of(s)));
+
         // ไล่จากหน้าต่างบนสุดลงล่าง หาบานแรกที่ถูกคลิก (รวมขอบนอกที่ใช้จับปรับขนาด)
         for i in (0..self.order.len()).rev() {
             let slot = self.order[i];
@@ -2198,6 +2552,9 @@ impl Desktop {
         let kind = win.map(|w| w.kind);
         let mut titles = vec![String::from(kind.map_or("My Rust OS", |k| k.name())), String::from("File")];
         if let Some(Window { app: App::User(u), .. }) = win {
+            if let Some(name) = usergfx::app(u.id) {
+                titles[0] = name;
+            }
             titles.extend(usergfx::menus(u.id).iter().map(|m| m.title.clone()));
         }
         let own: &[&str] = match kind {
@@ -2466,9 +2823,18 @@ impl Desktop {
         if matches!(self.windows.get(slot), Some(Some(Window { app: App::Editor(e), .. })) if e.is_modified()) {
             self.bring_to_front(slot);
             self.key(Key::Ctrl('q'));
-        } else {
-            self.close(slot);
+            return;
         }
+        // โปรแกรม Linux ปิดตัวเอง (อาจถามว่าจะบันทึกไหม) กดซ้ำหลังจากนั้น 2 วินาทีแล้วยังอยู่ = ปิดให้เลย
+        let now = crate::pic::ticks();
+        if let Some(Some(Window { app: App::User(u), shape, .. })) = self.windows.get_mut(slot) {
+            if u.raw && shape.asked.is_none_or(|t| now < t + 200) {
+                shape.asked.get_or_insert(now);
+                u.tell(usergfx::CLOSE, 0);
+                return;
+            }
+        }
+        self.close(slot);
     }
 
     // เมนูที่ลอยเหนือ Dock (รู้ความสูงของเมนูก่อน แล้วค่อยวาง)
@@ -2608,6 +2974,9 @@ impl Desktop {
             self.commit_rename();
         }
 
+        let hit = self.window_at(x, y);
+        self.dismiss_popups(hit.map(|s| self.root_of(s)));
+
         // คลิกขวาบนหน้าต่างของโปรแกรมผู้ใช้: ส่งให้โปรแกรม (ปุ่ม 2) ไม่เปิดเมนูของ desktop
         if let Some(slot) = self.window_at(x, y) {
             if let Some(win) = &self.windows[slot] {
@@ -2615,6 +2984,9 @@ impl Desktop {
                 if let (App::User(u), true) = (&win.app, c.contains(x, y)) {
                     u.mouse(usergfx::DOWN, x - c.x, y - c.y, 2);
                     u.mouse(usergfx::UP, x - c.x, y - c.y, 2);
+                    if u.raw {
+                        self.bring_to_front(slot);
+                    }
                     return;
                 }
             }
@@ -3006,7 +3378,7 @@ impl Desktop {
     // Alt+Tab: กดครั้งแรกเปิดแผงรายการหน้าต่าง (เรียงตามที่ใช้ล่าสุด) กด Tab ซ้ำเลื่อนไปตัวถัดไป ปล่อย Alt = เลือก
     fn alt_tab(&mut self, back: bool) {
         if self.switcher.is_none() {
-            let list: Vec<usize> = self.order.iter().rev().copied().collect();
+            let list: Vec<usize> = self.order.iter().rev().copied().filter(|&s| self.windows[s].as_ref().is_some_and(|w| !w.popup())).collect();
             if list.is_empty() {
                 return;
             }
@@ -3283,7 +3655,10 @@ impl Desktop {
         }
         self.drawn_pointer = None;
         if !by_card {
-            screen.draw_pointer(pointer, bitmap, BLACK, WHITE);
+            match cursor {
+                Cursor::Program(_) => screen.draw_pointer_picture(pointer, &pointer_picture(cursor)),
+                _ => screen.draw_pointer(pointer, bitmap, BLACK, WHITE),
+            }
             self.drawn_pointer = Some((pointer, cursor));
         }
         screen.show();
@@ -3366,7 +3741,7 @@ impl Desktop {
         // ส่วนนี้มีหน้าต่างบานเดียวบังมิดไหม (ตั้งแต่ลำดับ above ขึ้นไป): ยังไม่ต้องวาด รอจนโผล่
         let covered = |windows: &[Option<Window>], r: Rect, above: usize| {
             shown[above..].iter().filter_map(|&s| windows[s].as_ref()).any(|w| {
-                w.rect.intersect(r) == r && (w.placement != Placement::Normal || crate::gfx::corners(w.rect).iter().all(|q| q.intersect(r).is_empty()))
+                !w.see_through() && w.rect.intersect(r) == r && (w.placement != Placement::Normal || crate::gfx::corners(w.rect).iter().all(|q| q.intersect(r).is_empty()))
             })
         };
         let base = self.base_stale;
@@ -3380,7 +3755,7 @@ impl Desktop {
         for (i, &slot) in shown.iter().enumerate() {
             let Some(win) = &mut self.windows[slot] else { continue };
             let (id, rect) = (win.id, win.rect);
-            if composer.window(id, rect.w, rect.h) {
+            if composer.window(id, rect.w, rect.h, win.see_through()) {
                 win.stale = Rect::new(0, 0, rect.w, rect.h);
             }
             win.drawn = (rect.w, rect.h);
@@ -3394,6 +3769,11 @@ impl Desktop {
                 }
             }
             let Some(win) = &self.windows[slot] else { continue };
+            if win.popup() {
+                items.push(Item::Shadow { rect, radius: 9, blur: 16, down: 5, alpha: 0.30 });
+                items.push(if win.see_through() { Item::Float { id, rect } } else { Item::Window { id, rect, radius: 6 } });
+                continue;
+            }
             let radius = if win.placement == Placement::Normal { crate::gfx::ROUND } else { 0 };
             if radius > 0 {
                 let (blur, down, alpha) = if focused { (34, 14, 0.46) } else { (20, 7, 0.32) };
@@ -3548,12 +3928,38 @@ impl Desktop {
             }
         };
         match edges {
-            0 => Cursor::Arrow,
+            0 => self.program_cursor().unwrap_or(Cursor::Arrow),
             e if e == LEFT | TOP || e == RIGHT | BOTTOM => Cursor::DiagonalDown,
             e if e == RIGHT | TOP || e == LEFT | BOTTOM => Cursor::DiagonalUp,
             e if e & (LEFT | RIGHT) != 0 => Cursor::Horizontal,
             _ => Cursor::Vertical,
         }
+    }
+
+    // เหนือโปรแกรม Linux: มันเป็นคนเลือกรูปลูกศร (ตัวไอเหนือข้อความ, มือเหนือลิงก์)
+    fn program_cursor(&self) -> Option<Cursor> {
+        let slot = match self.drag {
+            Some(Drag::Select { slot }) => slot,
+            Some(_) => return None,
+            None if self.login.is_some() || self.menu.is_some() || self.start_open || self.on_bars(self.pointer_x, self.pointer_y) => return None,
+            None => self.window_at(self.pointer_x, self.pointer_y)?,
+        };
+        let win = self.windows.get(slot)?.as_ref()?;
+        let App::User(u) = &win.app else { return None };
+        if !u.raw || self.drag.is_none() && !win.content().contains(self.pointer_x, self.pointer_y) {
+            return None;
+        }
+        Some(match usergfx::pointer(u.id) {
+            usergfx::Pointer::Arrow => Cursor::Arrow,
+            usergfx::Pointer::Text => Cursor::Text,
+            usergfx::Pointer::Hand => Cursor::Hand,
+            usergfx::Pointer::Hidden => Cursor::Hidden,
+            usergfx::Pointer::Picture(id) => Cursor::Program(id),
+            usergfx::Pointer::Edge(e) if e == LEFT | TOP || e == RIGHT | BOTTOM => Cursor::DiagonalDown,
+            usergfx::Pointer::Edge(e) if e == RIGHT | TOP || e == LEFT | BOTTOM => Cursor::DiagonalUp,
+            usergfx::Pointer::Edge(e) if e & (LEFT | RIGHT) != 0 => Cursor::Horizontal,
+            usergfx::Pointer::Edge(_) => Cursor::Vertical,
+        })
     }
 
     fn draw_wallpaper(&self, c: &mut Canvas) {
@@ -3580,7 +3986,7 @@ impl Desktop {
         // หน้าต่างบนสุดที่บังส่วนนี้มิด: เริ่มวาดจากบานนั้นเลย ของข้างใต้มองไม่เห็นอยู่แล้ว
         let area = c.clip();
         let covers = |&&slot: &&usize| {
-            matches!(&self.windows[slot], Some(w) if !w.minimized && w.rect.intersect(area) == area
+            matches!(&self.windows[slot], Some(w) if !w.minimized && !w.see_through() && w.rect.intersect(area) == area
                 && (w.placement != Placement::Normal || crate::gfx::corners(w.rect).iter().all(|q| q.intersect(area).is_empty())))
         };
         let hidden = self.anim.as_ref().and_then(|a| a.slot); // กำลังเคลื่อนไหวอยู่: วาดเป็นภาพแทน
@@ -5216,11 +5622,30 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>, p
     if win.area().intersect(c.clip()).is_empty() {
         return; // หน้าต่างนี้ไม่อยู่ในส่วนที่ต้องวาด ข้ามทั้งบาน
     }
+    if win.popup() {
+        if !plain {
+            draw_shadow(c, r, 200);
+        }
+        if let App::User(u) = &win.app {
+            u.draw(c, r.x, r.y, plain);
+        }
+        return;
+    }
     let rounded = win.placement == Placement::Normal && !plain;
     let mut under = [0; core::mem::size_of::<crate::gfx::Corners>() / 4];
     if rounded {
         draw_shadow(c, r, 256);
         under = c.grab_corners(r);
+    }
+    if win.style != usergfx::Style::Framed {
+        // โปรแกรมวาดแถบชื่อเอง: ภาพของมันคือทั้งหน้าต่าง
+        if let App::User(u) = &win.app {
+            u.draw(c, r.x, r.y, plain);
+        }
+        if rounded {
+            c.round_corners(r, &under);
+        }
+        return;
     }
     c.fill_rect(r, if focused { BORDER_ACTIVE.now() } else { BORDER_INACTIVE.now() });
     let title_bg = if focused { TITLE_ACTIVE.now() } else { TITLE_INACTIVE.now() };
@@ -5285,7 +5710,7 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>, p
             App::Viewer(v) => v.draw(c, content.x, content.y),
             App::Player(p) => p.draw(c, content.x, content.y),
             App::Video(v) => v.draw(c, content.x, content.y),
-            App::User(u) => u.draw(c, content.x, content.y),
+            App::User(u) => u.draw(c, content.x, content.y, plain),
         }
     }
     c.set_clip(saved);
@@ -5329,6 +5754,46 @@ const RESIZE_V: [&str; 17] = [
     "    .    ",
 ];
 
+const TEXT_BEAM: [&str; 17] = [
+    ".... ....",
+    ".##...##.",
+    "....#....",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "   .#.   ",
+    "....#....",
+    ".##...##.",
+    ".... ....",
+];
+
+const HAND: [&str; 17] = [
+    "    ##        ",
+    "   #..#       ",
+    "   #..#       ",
+    "   #..#       ",
+    "   #..###     ",
+    "   #..#..###  ",
+    "   #..#..#..# ",
+    " ###..#..#..##",
+    "#..#........#.",
+    "#...........#.",
+    " #..........#.",
+    "  #.........#.",
+    "  #.........# ",
+    "   #.......#  ",
+    "    #......#  ",
+    "    #......#  ",
+    "    ########  ",
+];
+
 const RESIZE_DOWN: [&str; 13] = [
     "#######.     ",
     "#####.       ",
@@ -5364,6 +5829,9 @@ const RESIZE_UP: [&str; 13] = [
 // ลูกศรเป็นภาพ 64 x 64 มีความทึบ (0xAARRGGBB) สำหรับการ์ดจอ
 fn pointer_picture(cursor: Cursor) -> Vec<u32> {
     let side = virtio_gpu::POINTER_SIZE;
+    if let Cursor::Program(id) = cursor {
+        return usergfx::pointer_picture(id).map_or_else(|| pointer_picture(Cursor::Arrow), |p| p.pixels.clone());
+    }
     let mut picture = vec![0u32; side * side];
     for (y, row) in cursor_bitmap(cursor).0.iter().enumerate() {
         for (x, c) in row.bytes().enumerate() {
@@ -5385,6 +5853,13 @@ fn cursor_bitmap(c: Cursor) -> (&'static [&'static str], i32, i32, i32, i32) {
         Cursor::Vertical => (&RESIZE_V, 9, 17, 4, 8),
         Cursor::DiagonalDown => (&RESIZE_DOWN, 13, 13, 6, 6),
         Cursor::DiagonalUp => (&RESIZE_UP, 13, 13, 6, 6),
+        Cursor::Text => (&TEXT_BEAM, 9, 17, 4, 8),
+        Cursor::Hand => (&HAND, 14, 17, 5, 1),
+        Cursor::Hidden => (&[], 0, 0, 0, 0),
+        Cursor::Program(id) => {
+            let (x, y) = usergfx::pointer_picture(id).map_or((0, 0), |p| p.hot);
+            (&[], virtio_gpu::POINTER_SIZE as i32, virtio_gpu::POINTER_SIZE as i32, x, y)
+        }
     }
 }
 

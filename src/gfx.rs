@@ -363,6 +363,29 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    // เหมือน blit แต่ภาพมีความทึบต่อจุด (0xAARRGGBB สีคูณความทึบมาแล้ว): ผล = ภาพ + ของเดิม x (255 - ทึบ) / 255
+    pub fn blend(&mut self, x: i32, y: i32, w: i32, h: i32, pixels: &[u32], limit: Rect) {
+        let r = Rect::new(x, y, w, h).intersect(self.clip).intersect(limit);
+        if r.is_empty() || pixels.len() < (w * h) as usize {
+            return;
+        }
+        for row in r.y..r.bottom() {
+            let src = ((row - y) * w + (r.x - x)) as usize;
+            let dst = self.at(r.x, row);
+            for (d, &s) in self.pixels[dst..dst + r.w as usize].iter_mut().zip(&pixels[src..src + r.w as usize]) {
+                match s >> 24 {
+                    0 => {}
+                    255 => *d = self.format.encode(Rgb((s >> 16) as u8, (s >> 8) as u8, s as u8)),
+                    a => {
+                        let old = self.format.decode(*d);
+                        let mix = |new: u32, old: u8| ((new & 255) + old as u32 * (255 - a) / 255).min(255) as u8;
+                        *d = self.format.encode(Rgb(mix(s >> 16, old.0), mix(s >> 8, old.1), mix(s, old.2)));
+                    }
+                }
+            }
+        }
+    }
+
     // ภาพโปร่งแสง side x side: จุดละ 4 ไบต์ B G R A สีคูณ alpha มาแล้ว  ผล = ภาพ + พื้นเดิม x (255 - alpha) / 255
     pub fn draw_rgba(&mut self, x: i32, y: i32, side: i32, pixels: &[u8]) {
         let r = Rect::new(x, y, side, side).intersect(self.clip);

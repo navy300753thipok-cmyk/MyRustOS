@@ -398,10 +398,10 @@ fn allocate(fd: u64, mode: u64, start: u64, length: u64) -> i64 {
     match mode {
         0 if end > handle.len() as u64 => if seals & SEAL_GROW != 0 { -EPERM } else { simple(handle.set_len(end as usize)) },
         0 | 1 => 0,
+        // หน่วยความจำร่วม: เราเจาะแล้วคืนแรมให้ไม่ได้จริง (อีกโปรแกรมใช้หน้านั้นอยู่) จึงบอกว่าทำไม่ได้
+        // โปรแกรมอย่าง foot จะเลิกจองพื้นที่เผื่อไว้หลายร้อย MB แล้วใช้วิธีธรรมดาแทน
+        3 if file.lock().seals.is_some() => -ENOTSUP,
         3 => {
-            if seals & (SEAL_WRITE | SEAL_FUTURE) != 0 {
-                return -EPERM;
-            }
             let zeros = alloc::vec![0u8; 65536];
             let end = end.min(handle.len() as u64);
             let mut at = start;

@@ -375,7 +375,9 @@ fn run_desktop(mut screen: Screen) -> ! {
         while let Some(data) = ps2::poll() {
             match data {
                 Data::Keyboard(scancode) => {
-                    if let Some(key) = keyboard.handle_scancode(scancode) {
+                    let key = keyboard.handle_scancode(scancode);
+                    desktop.raw_key(keyboard.take_raw(), key);
+                    if let Some(key) = key {
                         desktop.key(key);
                         if let Key::Char(c) = key {
                             serial_print!("{}", c);
@@ -396,7 +398,9 @@ fn run_desktop(mut screen: Screen) -> ! {
         for input in usb_input.drain(..) {
             match input {
                 usb::Input::Scancode(scancode) => {
-                    if let Some(key) = keyboard.handle_scancode(scancode) {
+                    let key = keyboard.handle_scancode(scancode);
+                    desktop.raw_key(keyboard.take_raw(), key);
+                    if let Some(key) = key {
                         desktop.key(key);
                     }
                 }

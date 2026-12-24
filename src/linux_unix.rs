@@ -98,6 +98,7 @@ pub struct Local {
     pub arrived: AtomicU32,  // นับทุกครั้งที่มีอะไรเข้ามา และทุกครั้งที่เขียนแล้วเต็ม: epoll แบบ edge ใช้ดูว่ามีข่าวใหม่ไหม
     pub full: AtomicU32,
     pub timeouts: SpinLock<[u64; 2]>,
+    door: bool, // คนรับสายคือเคอร์เนลเอง (หน้าต่างของโปรแกรม Linux ดู linux_wayland.rs)
     inner: SpinLock<Inner>,
 }
 
@@ -183,6 +184,7 @@ impl Local {
             arrived: AtomicU32::new(0),
             full: AtomicU32::new(0),
             timeouts: SpinLock::new([0; 2]),
+            door: false,
             inner: SpinLock::new(Inner { link: Link::New, name: None, peer: None, inbox: VecDeque::new(), bytes: 0, ended: false, mute: false, closed: false, reset: false, me: Who::me(), them: None }),
         })
     }
@@ -303,8 +305,82 @@ impl Local {
         if r < 0 {
             return Err(r);
         }
+        if target.door {
+            wayland::wake();
+        }
         tasks::notify_event();
         Ok(())
+    }
+
+    // ---------- ฝั่งเคอร์เนล (งานของเคอร์เนลเป็นปลายหนึ่งของสาย): ไม่มีวันรอ ----------
+
+    // socket ที่เคอร์เนลฟังอยู่ ผูกกับไฟล์เลขนี้ คนโทรมา = wayland::wake
+    pub fn doorway(file: u64) -> Arc<Local> {
+        let mut door = Local::new(Kind::Stream);
+        if let Some(d) = Arc::get_mut(&mut door) {
+            d.door = true;
+            d.inner.lock().link = Link::Listening { waiting: VecDeque::new(), most: 64 };
+        }
+        let mut names = NAMES.lock();
+        names.retain(|(_, s)| s.strong_count() > 0);
+        names.push((Key::File(file), Arc::downgrade(&door)));
+        door
+    }
+
+    pub fn has_visitor(&self) -> bool {
+        matches!(&self.inner.lock().link, Link::Listening { waiting, .. } if !waiting.is_empty())
+    }
+
+    pub fn visitor(&self) -> Option<(Arc<Local>, Who)> {
+        let s = match &mut self.inner.lock().link {
+            Link::Listening { waiting, .. } => waiting.pop_front()?,
+            _ => return None,
+        };
+        let who = s.inner.lock().them?;
+        Some((s, who))
+    }
+
+    // ทุกอย่างที่มาถึงแล้ว กับ "อีกฝั่งวางสายแล้วหรือยัง"
+    pub fn take_all(&self) -> (Vec<u8>, Vec<Fd>, bool) {
+        let (inbox, ended) = {
+            let mut i = self.inner.lock();
+            i.bytes = 0;
+            (core::mem::take(&mut i.inbox), i.ended)
+        };
+        let (mut data, mut fds) = (Vec::new(), Vec::new());
+        if !inbox.is_empty() {
+            tasks::notify_event(); // มีที่ว่างให้ส่งต่อแล้ว
+        }
+        for m in inbox {
+            data.extend_from_slice(&m.data[m.taken..]);
+            fds.extend(m.fds);
+        }
+        (data, fds, ended)
+    }
+
+    // วางลงกล่องของอีกฝั่งเลย ใส่เกินขนาดปกติได้ (เคอร์เนลรอไม่ได้) false = ไม่มีใครรับแล้ว หรือไม่ยอมอ่านจนค้างเกิน 4 MB
+    pub fn give(&self, data: Vec<u8>, fds: Vec<Fd>) -> bool {
+        let peer = { let i = self.inner.lock(); i.peer.clone().filter(|_| !i.mute) }.and_then(|p| p.upgrade());
+        let mut left = Some((data, fds));
+        if let Some(peer) = &peer {
+            let mut i = peer.inner.lock();
+            if !i.closed && !i.ended && i.bytes < 4 << 20 {
+                if let Some((data, fds)) = left.take() {
+                    i.bytes += data.len();
+                    let who = i.them.unwrap_or(i.me);
+                    i.inbox.push_back(Message { data, taken: 0, fds, who, from: None });
+                    peer.arrived.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        tasks::notify_event();
+        match left {
+            None => true,
+            Some((_, fds)) => {
+                close_all(fds.into_iter().map(Some).collect());
+                false
+            }
+        }
     }
 
     // เลิกผูกกับปลายทาง (DGRAM connect ด้วย AF_UNSPEC)

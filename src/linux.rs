@@ -66,6 +66,8 @@ const ENOTSUP: i64 = 95;
 mod socket;
 #[path = "linux_unix.rs"]
 mod unix;
+#[path = "linux_wayland.rs"]
+mod wayland;
 #[path = "linux_more.rs"]
 mod more;
 #[path = "linux_proc.rs"]
@@ -1349,6 +1351,11 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
 pub fn system_call(context: &mut Context) {
     let f = &context.frame;
     let (number, a, b, c, d, e) = (f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8);
+    // เครื่องมือหาบั๊ก (แบบ strace): build ด้วย env MYOS_TRACE=ชื่อโปรแกรม แล้วทุก system call ของมันออกทาง serial
+    let traced = option_env!("MYOS_TRACE").is_some_and(|name| state(|s| s.exe.ends_with(name)));
+    if traced {
+        serial_println!("[{} {}] {}({:x}, {:x}, {:x}, {:x}, {:x})", crate::pic::ticks(), tasks::current_id(), number, a, b, c, d, e);
+    }
     let result = match number {
         15 => {
             signal_return(context);
@@ -1366,6 +1373,9 @@ pub fn system_call(context: &mut Context) {
         },
         _ => handle(number, a, b, c, d, e, f.r9),
     };
+    if traced {
+        serial_println!("[{} {}] {} = {}", crate::pic::ticks(), tasks::current_id(), number, result);
+    }
     context.frame.rax = result as u64;
     deliver(context, number);
 }
@@ -1600,6 +1610,15 @@ fn build(file: &Arc<fs::Handle>, exe: &str, root: &str, argv: &[String], envp: &
     Ok(Program { space, start, stack, brk: somewhere(page_up(program.end), 1 << 13) })
 }
 
+// desktop บอกว่าใครล็อกอินอยู่: หน้าต่างของโปรแกรม Linux เปิดได้เฉพาะของคนนั้น
+pub fn log_in(uid: u32) {
+    wayland::log_in(uid);
+}
+
+pub fn log_out() {
+    wayland::log_out();
+}
+
 // โปรแกรมแรกที่ terminal เปิด: เตรียมทุกอย่างแล้วคืน (address space, จุดเริ่ม, rsp) ให้ process.rs พาเข้า ring 3
 pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Space>, u64, u64), String> {
     let mut words = split_words(line);
@@ -1613,6 +1632,7 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
     let (user_name, home) = user.map_or((String::from("root"), String::from("root")), |u| (u.name, u.home));
     let (vars, folders) = crate::apps::environment();
     let inside = !root.is_empty();
+    wayland::open_door();
     let mut environment = alloc::vec![
         if inside { String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") } else { format!("PATH=/bin:/usr/bin:/sbin:/usr/sbin{}", folders.iter().map(|f| format!(":{}", f)).collect::<String>()) },
         format!("HOME=/{}", home),
@@ -1626,6 +1646,7 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
     if !inside {
         environment.extend(vars);
     }
+    environment.extend(wayland::environment(cred.uid));
     // เปิดจากไฟล์ = ใช้ RAM ร่วมกับ page cache โปรแกรมที่ฝังมากับ OS ไม่มีไฟล์ ใช้เนื้อที่ให้มา
     let file = Arc::new(fs::open_handle(&exe).ok().filter(|h| h.len() == elf.len()).unwrap_or_else(|| fs::Handle::text(elf.to_vec())));
     let program = build(&file, &exe, &root, &words, &environment)?;
@@ -2864,7 +2885,7 @@ fn sleep_until(until: u64) -> i64 {
     0
 }
 
-fn futex(address: u64, operation: u64, value: u64, timeout: u64, third: u64) -> i64 {
+fn futex(address: u64, operation: u64, value: u64, timeout: u64, second: u64, third: u64) -> i64 {
     if address % 4 != 0 || user_slice(address, 4).is_none() {
         return -EFAULT;
     }
@@ -2900,6 +2921,39 @@ fn futex(address: u64, operation: u64, value: u64, timeout: u64, third: u64) -> 
                 return -EAGAIN;
             }
             tasks::futex_wake(key, (value as usize).saturating_add(timeout as u32 as usize)) as i64
+        }
+        // wake_op: แก้ค่าที่ second ในจังหวะเดียว ปลุกคนที่รอ address แล้วถ้าค่าเดิมของ second เข้าเงื่อนไข ปลุกคนที่รอ second ด้วย
+        // (glib ใช้กับทุกคำสั่งที่ส่งข้าม thread) third = คำสั่ง 4 บิต, เงื่อนไข 4 บิต, ตัวเลขของแต่ละอย่าง 12 บิต
+        5 => {
+            let bits = |at: u32| ((third as u32) << (20 - at)) as i32 >> 20; // 12 บิตมีเครื่องหมาย เริ่มที่บิต at
+            let (code, test, limit) = (third as u32 >> 28, third as u32 >> 24 & 15, bits(0));
+            let by = if code & 8 != 0 { 1i32.wrapping_shl(bits(12) as u32) } else { bits(12) };
+            if code & 7 > 4 || test > 5 {
+                return -ENOSYS;
+            }
+            if second % 4 != 0 {
+                return -EINVAL;
+            }
+            let Some(mut room) = user_room(second, 4) else { return -EFAULT };
+            // SAFETY: 4 ไบต์นี้เป็นของโปรแกรมและตรงแนว thread อื่นแก้พร้อมกันได้ จึงต้องแก้แบบ atomic
+            let word = unsafe { core::sync::atomic::AtomicI32::from_ptr(room.as_mut_ptr() as *mut i32) };
+            let old = word.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(match code & 7 {
+                    0 => by,
+                    1 => v.wrapping_add(by),
+                    2 => v | by,
+                    3 => v & !by,
+                    _ => v ^ by,
+                })
+            });
+            drop(room);
+            let old = old.unwrap_or(0);
+            let also = [old == limit, old != limit, old < limit, old <= limit, old > limit, old >= limit][test as usize];
+            let mut woken = tasks::futex_wake(key, value as usize);
+            if also {
+                woken += tasks::futex_wake(vm::futex_key(second, operation & 128 != 0), timeout as u32 as usize);
+            }
+            woken as i64
         }
         _ => -ENOSYS,
     }
@@ -3231,7 +3285,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             }
             _ => -EINVAL,
         },
-        202 => futex(a, b, c, d, f),
+        202 => futex(a, b, c, d, e, f),
         140 if a == 0 => tasks::nice_of(b as u32).map_or(-ESRCH, |(nice, _)| 20 - nice as i64), // getpriority: ตัวเลขดิบของ Linux คือ 1-40
         141 if a == 0 => {
             // setpriority: เจ้าของลดความสำคัญของตัวเองได้ เพิ่มได้แค่ root

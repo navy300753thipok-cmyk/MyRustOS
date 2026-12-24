@@ -6,9 +6,11 @@
 // - ของเราเป็นข้อความ UTF-8 อย่างเดียว เก็บใน SpinLock เพราะหลายแอป (หลาย task) อาจแตะพร้อมกัน
 
 use crate::spin::SpinLock;
+use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::string::String;
 
 static CLIPBOARD: SpinLock<String> = SpinLock::new(String::new());
+static VERSION: AtomicU64 = AtomicU64::new(1); // เปลี่ยนทุกครั้งที่มีของใหม่ (โปรแกรม Linux ต้องได้ข่าว)
 
 const MAX: usize = 256 * 1024; // กันคัดลอกของใหญ่เกินจน heap เต็ม
 
@@ -21,6 +23,13 @@ pub fn set(text: &str) {
         end -= 1;
     }
     clip.push_str(&text[..end]);
+    drop(clip);
+    VERSION.fetch_add(1, Ordering::SeqCst);
+    crate::tasks::notify_event();
+}
+
+pub fn version() -> u64 {
+    VERSION.load(Ordering::SeqCst)
 }
 
 // ก๊อปข้อความออกมา (ไม่ถือล็อกไว้ระหว่างที่แอปใช้)

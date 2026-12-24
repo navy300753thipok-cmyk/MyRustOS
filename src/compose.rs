@@ -136,6 +136,8 @@ struct Graves {
 pub enum Item {
     Shadow { rect: Rect, radius: i32, blur: i32, down: i32, alpha: f32 },
     Window { id: u64, rect: Rect, radius: i32 },
+    // หน้าต่างที่ภาพมีความทึบต่อจุด (เมนูลอยของโปรแกรม)
+    Float { id: u64, rect: Rect },
     Video { id: u64, rect: Rect, window: Rect, radius: i32 },
     // ส่วนหนึ่งของหน้าต่างที่ต้องอยู่เหนือวิดีโอ (แถบควบคุม)
     Patch { id: u64, window: Rect, rect: Rect, radius: i32 },
@@ -298,7 +300,8 @@ impl Composer {
     }
 
     // มีภาพของหน้าต่างนี้ที่ใหญ่พอไหม ไม่มี = สร้าง และคืน true (ต้องวาดใหม่ทั้งบาน)
-    pub fn window(&mut self, id: u64, width: i32, height: i32) -> bool {
+    // see_through = ภาพมีความทึบต่อจุด (หน้าต่างหนึ่งเป็นแบบไหนแล้วไม่เปลี่ยน)
+    pub fn window(&mut self, id: u64, width: i32, height: i32, see_through: bool) -> bool {
         let (w, h) = (width.max(1) as usize, height.max(1) as usize);
         let at = self.windows.iter().position(|(i, _)| *i == id);
         if let Some(at) = at {
@@ -308,7 +311,7 @@ impl Composer {
             }
         }
         // เผื่อที่ไว้: ลากขอบให้ใหญ่ขึ้นไม่ต้องสร้างใหม่ทุกครั้ง
-        let Some(new) = Layer::new(&mut self.list, virgl::BGRX, (w + 191) & !127, (h + 191) & !127) else { return false };
+        let Some(new) = Layer::new(&mut self.list, if see_through { virgl::BGRA } else { virgl::BGRX }, (w + 191) & !127, (h + 191) & !127) else { return false };
         match at {
             Some(at) => {
                 let old = core::mem::replace(&mut self.windows[at].1, new);
@@ -514,6 +517,13 @@ impl Composer {
                 q.radius = radius as f32;
                 list.sources(&[&layer.texture]);
                 pen.draw(list, Look::Window, size, &[q]);
+            }
+            Item::Float { id, rect } => {
+                let Some((_, layer)) = self.windows.iter().find(|(i, _)| *i == id) else { return };
+                let mut q = Quad::new(rect);
+                q.from = layer.from(Rect::new(0, 0, rect.w, rect.h));
+                list.sources(&[&layer.texture]);
+                pen.draw(list, Look::Sheet, size, &[q]);
             }
             Item::Patch { id, window, rect, radius } => {
                 let Some((_, layer)) = self.windows.iter().find(|(i, _)| *i == id) else { return };

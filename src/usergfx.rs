@@ -47,6 +47,72 @@ pub const KEY: u32 = 5;
 pub const RESIZE: u32 = 6;
 pub const CLOSE: u32 = 7;
 pub const MENU: u32 = 8;
+// เฉพาะหน้าต่างของโปรแกรม Linux (linux_wayland.rs): แป้นดิบ, เมาส์ออกไปแล้ว, ได้/เสียการใช้งาน, สถานะ (ขยายอยู่ไหม)
+pub const LEAVE: u32 = 9;
+pub const FOCUS: u32 = 10; // x = 1 ได้, 0 เสีย
+pub const RAW_KEY: u32 = 11; // key = รหัสแป้นแบบ Linux, x = 1 กด, 0 ปล่อย
+pub const STATE: u32 = 12; // x = 1 ขยายเต็ม
+
+// กรอบของหน้าต่าง
+#[derive(Clone, Copy, PartialEq)]
+pub enum Style {
+    Framed, // desktop วาดแถบชื่อให้
+    Bare,   // โปรแกรมวาดแถบชื่อเองในภาพ (โปรแกรม GNOME)
+    Popup { parent: u32, x: i32, y: i32 }, // เมนู/ป้ายคำแนะนำ ลอยเหนือหน้าต่าง parent นับจากมุมภาพของมัน
+}
+
+// หน้าต่างโต้ตอบ (ถามว่าจะบันทึกไหม, ค้นหา) เป็นของหน้าต่าง id: อยู่เหนือมันเสมอ
+#[derive(Clone, Copy, PartialEq)]
+pub struct Owner {
+    pub id: u32,
+    pub modal: bool, // ต้องตอบก่อน ถึงจะกลับไปใช้หน้าต่างแม่ได้
+}
+
+// สิ่งที่โปรแกรมขอให้ desktop ทำกับหน้าต่าง (แถบชื่อที่มันวาดเองถูกลาก ปุ่มที่มันวาดเองถูกกด)
+#[derive(Clone, Copy, PartialEq)]
+pub enum Want {
+    Move,
+    Resize(u8), // ขอบแบบเดียวกับ desktop.rs: 1 ซ้าย 2 ขวา 4 บน 8 ล่าง
+    Maximize(bool),
+    Minimize,
+}
+
+// ลูกศรเมื่ออยู่เหนือหน้าต่างนี้
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pointer {
+    Arrow,
+    Text,
+    Hand,
+    Edge(u8), // ลูกศรสองหัวของขอบนี้
+    Hidden,
+    Picture(u32), // รูปที่โปรแกรมส่งมาเอง (pointer_picture)
+}
+
+// รูปลูกศรจากโปรแกรม 64 x 64 (0xAARRGGBB สีคูณความทึบมาแล้ว) กับจุดที่ชี้
+pub struct PointerPicture {
+    pub pixels: Vec<u32>,
+    pub hot: (i32, i32),
+}
+
+static POINTERS: SpinLock<Vec<(u32, Arc<PointerPicture>)>> = SpinLock::new(Vec::new());
+
+// จำรูปลูกศรไว้ คืนเลข (เก็บเฉพาะรูปล่าสุดไม่กี่รูป)
+pub fn add_pointer(picture: PointerPicture) -> u32 {
+    let mut all = POINTERS.lock();
+    if let Some(same) = all.iter().find(|p| p.1.hot == picture.hot && p.1.pixels == picture.pixels) {
+        return same.0;
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if all.len() >= 16 {
+        all.remove(0);
+    }
+    all.push((id, Arc::new(picture)));
+    id
+}
+
+pub fn pointer_picture(id: u32) -> Option<Arc<PointerPicture>> {
+    POINTERS.lock().iter().find(|p| p.0 == id).map(|p| p.1.clone())
+}
 
 // เมนูหนึ่งอันที่โปรแกรมส่งมา
 pub struct Menu {
@@ -99,12 +165,23 @@ struct Surface {
     pixels: Arc<Vec<u32>>, // desktop ยืมไปวาดได้โดยไม่ต้องถือกุญแจ (หลายคอร์วาดพร้อมกัน โปรแกรมไม่ต้องรอ)
     title: String,
     title_changed: bool,
+    app: String, // ชื่อโปรแกรม (Linux) แสดงบนแถบเมนู
+    owner: Option<Owner>,
     dirty: Rect, // ส่วนที่เปลี่ยนตั้งแต่ desktop วาดครั้งล่าสุด (พิกัดในหน้าต่าง)
     events: VecDeque<Event>,
     fixed: bool, // ผู้ใช้ปรับขนาดไม่ได้ (เช่นเครื่องคิดเลข)
     shown: bool, // desktop เปิดหน้าต่างให้แล้ว
     menus: Arc<Vec<Menu>>,
     menus_changed: bool,
+    style: Style,
+    raw: bool,         // เป็นของโปรแกรม Linux: อยากได้แป้นดิบ และให้ปลุกงาน wayland เมื่อมีเหตุการณ์
+    see_through: bool, // ภาพมีความทึบต่อจุด
+    pointer: Pointer,
+    wants: Vec<Want>,
+    limits: [(i32, i32); 2], // เล็กสุด, ใหญ่สุดที่ปรับได้ (0 = ไม่กำหนด)
+    hidden: bool,      // ย่ออยู่
+    spare: Option<Arc<Vec<u32>>>, // ภาพก่อนหน้า: ใช้ที่ซ้ำแทนการขอใหม่ทุกเฟรม
+    place: Rect,       // ภาพนี้อยู่ตรงไหนของจอ (งาน wayland ใช้วางเมนูลอยไม่ให้ล้นจอ)
 }
 
 static SURFACES: SpinLock<Vec<Surface>> = SpinLock::new(Vec::new());
@@ -130,14 +207,211 @@ pub fn create(pid: u32, w: i32, h: i32, title: &str, fixed: bool) -> i64 {
         pixels: Arc::new(vec![0xFFFFFF; (w * h) as usize]),
         title: String::from(title),
         title_changed: false,
+        app: String::new(),
+        owner: None,
         dirty: Rect::new(0, 0, w, h),
         events: VecDeque::new(),
         fixed,
         shown: false,
         menus: Arc::new(Vec::new()),
         menus_changed: false,
+        style: Style::Framed,
+        raw: false,
+        see_through: false,
+        pointer: Pointer::Arrow,
+        wants: Vec::new(),
+        limits: [(0, 0); 2],
+        hidden: false,
+        spare: None,
+        place: Rect::new(0, 0, 0, 0),
     });
     id as i64
+}
+
+// ---------- ฝั่งงาน wayland (หน้าต่างของโปรแกรม Linux) ----------
+
+pub struct Linux<'a> {
+    pub pid: u32,
+    pub size: (i32, i32),
+    pub title: &'a str,
+    pub style: Style,
+    pub see_through: bool,
+    pub limits: [(i32, i32); 2],
+    pub owner: Option<Owner>,
+    pub pixels: Vec<u32>,
+}
+
+pub fn create_linux(new: Linux) -> Option<u32> {
+    let (w, h) = new.size;
+    if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) || new.pixels.len() != (w * h) as usize {
+        return None;
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    SURFACES.lock().push(Surface {
+        id,
+        pid: new.pid,
+        w,
+        h,
+        pixels: Arc::new(new.pixels),
+        title: new.title.chars().take(80).collect(),
+        title_changed: false,
+        app: String::new(),
+        owner: new.owner,
+        dirty: Rect::new(0, 0, w, h),
+        events: VecDeque::new(),
+        fixed: fixed(new.limits),
+        shown: false,
+        menus: Arc::new(Vec::new()),
+        menus_changed: false,
+        style: new.style,
+        raw: true,
+        see_through: new.see_through,
+        pointer: Pointer::Arrow,
+        wants: Vec::new(),
+        limits: new.limits,
+        hidden: false,
+        spare: None,
+        place: Rect::new(0, 0, 0, 0),
+    });
+    Some(id)
+}
+
+fn fixed(limits: [(i32, i32); 2]) -> bool {
+    limits[0] == limits[1] && limits[0].0 > 0
+}
+
+fn with<R>(id: u32, work: impl FnOnce(&mut Surface) -> R) -> Option<R> {
+    SURFACES.lock().iter_mut().find(|s| s.id == id).map(work)
+}
+
+// แผ่นภาพว่าง None = ใหญ่เกินไปหรือหน่วยความจำไม่พอ (ขอแบบธรรมดาแล้วไม่ได้ = เคอร์เนลล้ม)
+pub fn blank(size: (i32, i32)) -> Option<Vec<u32>> {
+    let (w, h) = size;
+    if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) {
+        return None;
+    }
+    let n = (w * h) as usize;
+    let mut pixels: Vec<u32> = Vec::new();
+    if crate::heap::free_bytes() < n * 4 + crate::process::KERNEL_RESERVE || pixels.try_reserve_exact(n).is_err() {
+        return None;
+    }
+    pixels.resize(n, 0);
+    Some(pixels)
+}
+
+// ภาพใหม่ของส่วน area: วาดโดย draw(ภาพทั้งบาน, กว้าง) ขนาดเปลี่ยนได้ quick = draw ทำเสร็จเร็วแน่
+// false = หน่วยความจำไม่พอ
+pub fn paint(id: u32, size: (i32, i32), area: Rect, quick: bool, draw: impl FnOnce(&mut [u32], usize, Rect)) -> bool {
+    let (w, h) = size;
+    let whole = Rect::new(0, 0, w, h);
+    let Some(old) = with(id, |s| (s.w, s.h)) else { return true };
+    let area = if old == size { area.intersect(whole) } else { whole };
+    if area.is_empty() {
+        return true;
+    }
+    let mut draw = Some(draw);
+    if quick && old == size && area.w * area.h <= 250_000 {
+        // ส่วนเล็ก: แก้ในภาพที่ใช้อยู่เลย ถือกุญแจแค่เสี้ยวมิลลิวินาที (ถ้า desktop ไม่ได้กำลังวาดภาพนี้อยู่)
+        with(id, |s| {
+            let Some(p) = Arc::get_mut(&mut s.pixels) else { return };
+            if let Some(draw) = draw.take() {
+                draw(p, w as usize, area);
+                s.dirty = if s.dirty.is_empty() { area } else { s.dirty.union(area) };
+            }
+        });
+    }
+    let Some(draw) = draw else { return true };
+    let Some(now) = with(id, |s| s.pixels.clone()) else { return true };
+    // ภาพใหญ่ใช้เวลาเป็นมิลลิวินาที: วาดในแผ่นสำรองโดยไม่ถือกุญแจ (desktop ใช้แผ่นเดิมไปก่อน) แล้วสลับกัน
+    let spare = with(id, |s| s.spare.take()).flatten().filter(|p| p.len() == (w * h) as usize);
+    // desktop ยังวาดแผ่นนั้นไม่เสร็จ = ใช้ซ้ำไม่ได้
+    let spare = spare.and_then(|mut p| Arc::get_mut(&mut p).is_some().then_some(p));
+    let Some(mut pixels) = spare.or_else(|| blank(size).map(Arc::new)) else { return false };
+    if let Some(p) = Arc::get_mut(&mut pixels) {
+        if area != whole {
+            p.copy_from_slice(&now);
+        }
+        draw(p, w as usize, area);
+    }
+    drop(now);
+    with(id, |s| {
+        s.spare = Some(core::mem::replace(&mut s.pixels, pixels));
+        (s.w, s.h) = size;
+        s.dirty = if s.dirty.is_empty() || old != size { area } else { s.dirty.union(area) };
+    });
+    true
+}
+
+pub fn set_wish(id: u32, want: Want) {
+    with(id, |s| s.wants.push(want));
+}
+
+pub fn set_pointer(id: u32, pointer: Pointer) {
+    with(id, |s| s.pointer = pointer);
+}
+
+pub fn set_linux_title(id: u32, title: &str) {
+    with(id, |s| {
+        s.title = title.chars().take(80).collect();
+        s.title_changed = true;
+    });
+}
+
+// app_id ของ Wayland เช่น "org.gnome.Calculator", "foot" → ชื่อที่คนอ่าน
+pub fn set_app(id: u32, app: &str) {
+    let last = app.rsplit('.').next().unwrap_or("");
+    let mut letters = last.chars().filter(|c| !c.is_control()).take(24);
+    let name: String = letters.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default() + &letters.collect::<String>();
+    with(id, |s| (s.app, s.menus_changed) = (name, true));
+}
+
+pub fn app(id: u32) -> Option<String> {
+    with(id, |s| s.app.clone()).filter(|a| !a.is_empty())
+}
+
+pub fn set_owner(id: u32, owner: Option<Owner>) {
+    with(id, |s| s.owner = owner);
+}
+
+pub fn set_limits(id: u32, limits: [(i32, i32); 2]) {
+    with(id, |s| (s.limits, s.fixed) = (limits, fixed(limits)));
+}
+
+// ย้ายเมนูลอย (โปรแกรมเปลี่ยนตำแหน่งหลังเปิดแล้ว)
+pub fn set_style(id: u32, style: Style) {
+    with(id, |s| s.style = style);
+}
+
+pub fn place_of(id: u32) -> Option<Rect> {
+    with(id, |s| s.place)
+}
+
+// ขนาดจอหลัก กับพื้นที่ที่ไม่โดนแถบเมนูและ Dock บัง (desktop บอกไว้ให้งานอื่นถามได้)
+static SCREEN: SpinLock<((i32, i32), Rect)> = SpinLock::new(((1920, 1080), Rect { x: 0, y: 0, w: 1920, h: 1080 }));
+
+pub fn set_screen(size: (i32, i32), work: Rect) {
+    *SCREEN.lock() = (size, work);
+}
+
+pub fn screen_size() -> (i32, i32) {
+    SCREEN.lock().0
+}
+
+pub fn work_area() -> Rect {
+    SCREEN.lock().1
+}
+
+// desktop หยิบภาพล่าสุดไปแล้วและหน้าต่างมองเห็นได้: โปรแกรมวาดเฟรมต่อไปได้ None = หน้าต่างไม่มีแล้ว
+pub fn drained(id: u32) -> Option<bool> {
+    with(id, |s| s.shown && s.dirty.is_empty() && !s.hidden)
+}
+
+pub fn take_events(id: u32) -> Vec<Event> {
+    with(id, |s| s.events.drain(..).collect()).unwrap_or_default()
+}
+
+pub fn remove(id: u32) {
+    SURFACES.lock().retain(|s| s.id != id);
 }
 
 // ก๊อปส่วน (x, y, w, h) จากภาพทั้งหน้าต่างของโปรแกรม (กว้าง surface.w ต่อแถว) มาเก็บ
@@ -238,32 +512,78 @@ pub struct NewWindow {
     pub h: i32,
     pub title: String,
     pub fixed: bool,
+    pub style: Style,
+    pub raw: bool,
+    pub see_through: bool,
+    pub owner: Option<Owner>,
 }
 
 pub fn take_new() -> Vec<NewWindow> {
     let mut out = Vec::new();
     for s in SURFACES.lock().iter_mut().filter(|s| !s.shown) {
         s.shown = true;
-        out.push(NewWindow { id: s.id, pid: s.pid, w: s.w, h: s.h, title: s.title.clone(), fixed: s.fixed });
+        out.push(NewWindow { id: s.id, pid: s.pid, w: s.w, h: s.h, title: s.title.clone(), fixed: s.fixed, style: s.style, raw: s.raw, see_through: s.see_through, owner: s.owner });
     }
     out
 }
 
-pub enum Change {
-    Gone,                          // โปรแกรมปิดหน้าต่าง/จบไปแล้ว
-    Update(Rect, Option<String>, bool), // ส่วนที่ต้องวาดใหม่ (ว่าง = ไม่มี) + ชื่อใหม่ + เมนูเปลี่ยน
+// สิ่งที่เปลี่ยนตั้งแต่ถามครั้งก่อน
+pub struct Change {
+    pub area: Rect, // ส่วนที่ต้องวาดใหม่ (ว่าง = ไม่มี)
+    pub title: Option<String>,
+    pub menus: bool,
+    pub size: (i32, i32), // ขนาดภาพของโปรแกรมตอนนี้
+    pub style: Style,
+    pub fixed: bool,
+    pub owner: Option<Owner>,
+    pub wants: Vec<Want>,
 }
 
-pub fn take_change(id: u32) -> Change {
-    let mut surfaces = SURFACES.lock();
-    let Some(s) = surfaces.iter_mut().find(|s| s.id == id) else { return Change::Gone };
-    let title = if core::mem::take(&mut s.title_changed) { Some(s.title.clone()) } else { None };
-    Change::Update(core::mem::replace(&mut s.dirty, Rect::new(0, 0, 0, 0)), title, core::mem::take(&mut s.menus_changed))
+// None = โปรแกรมปิดหน้าต่าง/จบไปแล้ว  hidden = ย่ออยู่ (โปรแกรมไม่ต้องรีบวาด)  place = ภาพอยู่ตรงไหนของจอ
+pub fn take_change(id: u32, hidden: bool, place: Rect) -> Option<Change> {
+    let mut wake = false;
+    let change = with(id, |s| {
+        s.place = place;
+        wake = s.raw && !hidden && (!s.dirty.is_empty() || s.hidden); // โปรแกรมรอเฟรมต่อไปอยู่
+        s.hidden = hidden;
+        Change {
+            area: core::mem::replace(&mut s.dirty, Rect::new(0, 0, 0, 0)),
+            title: core::mem::take(&mut s.title_changed).then(|| s.title.clone()),
+            menus: core::mem::take(&mut s.menus_changed),
+            size: (s.w, s.h),
+            style: s.style,
+            fixed: s.fixed,
+            owner: s.owner,
+            wants: core::mem::take(&mut s.wants),
+        }
+    });
+    if wake {
+        crate::tasks::notify_event();
+    }
+    change
+}
+
+pub fn pointer(id: u32) -> Pointer {
+    with(id, |s| s.pointer).unwrap_or(Pointer::Arrow)
+}
+
+// ขนาดที่ใกล้ที่สุดที่โปรแกรมยอม
+pub fn within_limits(id: u32, w: i32, h: i32) -> (i32, i32) {
+    let [least, most] = with(id, |s| s.limits).unwrap_or_default();
+    let fit = |v: i32, low: i32, high: i32| if high > 0 { v.min(high) } else { v }.max(low);
+    (fit(w, least.0, most.0), fit(h, least.1, most.1))
 }
 
 pub fn push(id: u32, event: Event) {
-    let mut surfaces = SURFACES.lock();
-    let Some(s) = surfaces.iter_mut().find(|s| s.id == id) else { return };
+    if with(id, |s| {
+        add_event(s, event);
+        s.raw
+    }) == Some(true) {
+        crate::tasks::notify_event(); // งาน wayland หลับรออยู่
+    }
+}
+
+fn add_event(s: &mut Surface, event: Event) {
     // ขยับเมาส์ติดกันหลายครั้ง = เก็บแค่ตำแหน่งล่าสุด (โปรแกรมช้าก็ไม่ค้างคิว)
     if event.kind == MOVE {
         if let Some(last) = s.events.back_mut() {
@@ -279,10 +599,12 @@ pub fn push(id: u32, event: Event) {
 }
 
 // วาดภาพของหน้าต่างลงจอที่ (x, y) ไม่เกินกรอบ limit (ส่วนในของหน้าต่าง)
-pub fn draw(id: u32, c: &mut crate::gfx::Canvas, x: i32, y: i32, limit: Rect) {
-    let found = SURFACES.lock().iter().find(|s| s.id == id).map(|s| (s.w, s.h, s.pixels.clone()));
+// layer = วาดลงภาพของชั้นนี้เอง การ์ดผสมให้ทีหลัง (ภาพโปร่งแสงต้องคงความทึบไว้)
+pub fn draw(id: u32, c: &mut crate::gfx::Canvas, x: i32, y: i32, limit: Rect, layer: bool) {
+    let found = SURFACES.lock().iter().find(|s| s.id == id).map(|s| (s.w, s.h, s.pixels.clone(), s.see_through));
     match found {
-        Some((w, h, pixels)) => {
+        Some((w, h, pixels, true)) if !layer => c.blend(x, y, w, h, &pixels, limit),
+        Some((w, h, pixels, _)) => {
             c.blit(x, y, w, h, &pixels, limit);
             // หน้าต่างใหญ่กว่าภาพ (เพิ่งขยาย โปรแกรมยังวาดไม่ทัน): ส่วนที่เหลือเป็นสีขาว
             let right = Rect::new(x + w, y, limit.right() - (x + w), limit.h);
@@ -324,13 +646,24 @@ pub fn key_event(key: Key, shift: bool) -> Option<Event> {
 pub struct UserWin {
     pub id: u32,
     pub pid: u32,
+    pub raw: bool, // โปรแกรม Linux: แป้นไปทาง raw_key ไม่ใช่ key
+    pub see_through: bool,
     width: i32,
     height: i32,
 }
 
 impl UserWin {
     pub fn new(id: u32, pid: u32, width: i32, height: i32) -> UserWin {
-        UserWin { id, pid, width, height }
+        UserWin { id, pid, raw: false, see_through: false, width, height }
+    }
+
+    // โปรแกรมเปลี่ยนขนาดเอง และ desktop ปรับกรอบตามแล้ว: ไม่ต้องบอกกลับไป
+    pub fn follow(&mut self, w: i32, h: i32) {
+        (self.width, self.height) = (w, h);
+    }
+
+    pub fn tell(&self, kind: u32, x: i32) {
+        push(self.id, Event { kind, x, ..Event::default() });
     }
 
     // ผู้ใช้ลากขอบหน้าต่าง: บอกโปรแกรม (โปรแกรมเรียก resize แล้ววาดใหม่ตามขนาดใหม่)
@@ -351,19 +684,22 @@ impl UserWin {
     }
 
     pub fn key(&self, key: Key) {
+        if self.raw {
+            return;
+        }
         if let Some(event) = key_event(key, crate::keyboard::shift_held()) {
             push(self.id, event);
         }
     }
 
-    pub fn draw(&self, c: &mut crate::gfx::Canvas, x: i32, y: i32) {
-        draw(self.id, c, x, y, Rect::new(x, y, self.width, self.height));
+    pub fn draw(&self, c: &mut crate::gfx::Canvas, x: i32, y: i32, layer: bool) {
+        draw(self.id, c, x, y, Rect::new(x, y, self.width, self.height), layer);
     }
 }
 
 impl Drop for UserWin {
     // ผู้ใช้กด ✕: บอกโปรแกรมให้ปิดตัวเอง (หน้าต่างหายจากจอทันที โปรแกรมจบเองตามมา)
     fn drop(&mut self) {
-        push(self.id, Event { kind: CLOSE, ..Event::default() });
+        push(self.id, Event { kind: CLOSE, x: 1, ..Event::default() }); // x = 1: หน้าต่างไม่อยู่แล้ว (0 = แค่ขอให้ปิด)
     }
 }

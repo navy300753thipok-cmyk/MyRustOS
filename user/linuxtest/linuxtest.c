@@ -399,6 +399,14 @@ static void fd_tests(void) {
     check("getrusage", S2(98, 0, used) == 0 && used[0] * 1000000 + used[1] > 5000, used[1]);
 }
 
+static u32 op_first, op_second;
+static volatile int op_woken;
+static void second_waiter(void *unused) {
+    (void)unused;
+    u64 limit[2] = {3, 0};
+    op_woken = S4(202, &op_second, 128, 0, limit) == 0 ? 1 : 2;
+}
+
 static void thread_tests(void) {
     static Thread t[8];
     u64 nap[2] = {0, 50000000};
@@ -439,6 +447,12 @@ stale:
     S3(234, pid, t[0].id, 10);
     join(&t[0]);
     check("a signal wakes one thread from a futex", woken == -4 && caught == 10, woken);
+    begin(&t[0], second_waiter, 0);
+    S2(35, nap, 0);
+    long both_woken = S6(202, &op_first, 5 | 128, 1, 1, &op_second, 1 << 28 | 7 << 12); /* second += 7; if it was 0 wake its waiter too */
+    join(&t[0]);
+    long none = S6(202, &op_first, 5 | 128, 1, 1, &op_second, 3 << 28 | 4 << 24 | 0xFFE << 12 | 9); /* second &= ~-2; it was not above 9 */
+    check("one futex call changes a value and wakes its waiter", both_woken == 1 && op_woken == 1 && none == 0 && op_second == 1, both_woken * 100 + op_second);
     int made = 0;
     for (int i = 0; i < 500; i++) { if (begin(&t[1], nothing, 0) > 0) made++; join(&t[1]); }
     check("500 threads one after another", made == 500, made);
