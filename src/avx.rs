@@ -27,6 +27,32 @@ pub fn on() -> bool {
 
 // ใช้ฟังก์ชัน AVX2 ได้ไหม
 #[inline]
+pub fn avx() -> bool {
+    on()
+}
+
+// ชื่อผู้ผลิต, ชื่อรุ่น และความสามารถของ CPU (ให้ /proc/cpuinfo)
+pub fn vendor() -> alloc::string::String {
+    let v = __cpuid(0);
+    let bytes: alloc::vec::Vec<u8> = [v.ebx, v.edx, v.ecx].iter().flat_map(|r| r.to_le_bytes()).collect();
+    alloc::string::String::from_utf8_lossy(&bytes).into_owned()
+}
+
+pub fn brand() -> alloc::string::String {
+    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+        return "x86_64".into();
+    }
+    let bytes: alloc::vec::Vec<u8> = (0x8000_0002u32..=0x8000_0004).flat_map(|n| { let r = __cpuid(n); [r.eax, r.ebx, r.ecx, r.edx] }).flat_map(|r| r.to_le_bytes()).filter(|&b| b != 0).collect();
+    alloc::string::String::from(alloc::string::String::from_utf8_lossy(&bytes).trim())
+}
+
+pub fn features() -> [(&'static str, bool); 12] {
+    let (one, seven) = (__cpuid(1), if __cpuid(0).eax >= 7 { __cpuid_count(7, 0).ebx } else { 0 });
+    let more = __cpuid(0x8000_0001).ecx;
+    let c = |bit: u32| one.ecx >> bit & 1 != 0;
+    [("pni", c(0)), ("pclmulqdq", c(1)), ("ssse3", c(9)), ("cx16", c(13)), ("sse4_1", c(19)), ("sse4_2", c(20)), ("movbe", c(22)), ("popcnt", c(23)), ("aes", c(25)), ("rdrand", c(30)), ("bmi1", seven >> 3 & 1 != 0), ("lahf_lm", more & 1 != 0)]
+}
+
 pub fn avx2() -> bool {
     AVX2.load(Ordering::Relaxed)
 }

@@ -27,6 +27,29 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 pub const PAGE: u64 = 4096;
 pub const USER_BASE: u64 = 0x4000_0000_0000; // ช่องที่ 128 ของ P4 ขึ้นไปเป็นของโปรแกรม (ต่ำกว่านี้ของเคอร์เนลและอุปกรณ์)
 pub const USER_END: u64 = 0x7FFF_FFFF_F000; // เท่า Linux
+
+// ---------- ช่วงล่างของที่อยู่ ----------
+// โปรแกรม Linux รุ่นเก่า (และ Python ของ Debian, โปรแกรม Go) ถูกลิงก์ให้อยู่ที่ 0x400000 ตายตัว ย้ายไม่ได้ แต่ที่อยู่ต่ำ ๆ
+// เป็นของเคอร์เนลเรา (ที่อยู่ = ที่อยู่จริงใน RAM) โปรแกรมแบบนี้จึงมีตารางหน้าสองชุด: ชุดของเคอร์เนล กับชุดที่ช่วงล่างเป็นของมัน
+// (`low`) ซึ่งใช้เฉพาะตอนมันทำงาน สลับกันตอนเข้า/ออกเคอร์เนล (interrupts.rs) โปรแกรมทั่วไปไม่ต้องสลับ จึงไม่ช้าลง
+pub const LOW_START: u64 = 0x1_0000; // ต่ำกว่านี้ห้ามใช้เสมอ: pointer ว่างต้องพัง
+pub const LOW_END: u64 = 1 << 39;    // ช่องแรกของ P4 ทั้งช่อง
+pub const MIRROR: u64 = 0xFFFF_8000_0000_0000; // หน่วยความจำของเคอร์เนลเห็นได้ที่นี่ด้วย ในตารางหน้าทุกชุด (paging::mirror)
+const LOW_VIEW: u64 = MIRROR + LOW_END; // ช่องถัดไป: เคอร์เนลมองช่วงล่างของโปรแกรมที่กำลังรันผ่านตรงนี้
+
+// ที่อยู่ของโปรแกรม → ที่อยู่ที่เคอร์เนลใช้แตะ
+fn view(address: u64) -> u64 {
+    if address < LOW_END { LOW_VIEW + address } else { address }
+}
+
+// กลับกัน (จาก page fault ในเคอร์เนล) None = ไม่ใช่หน่วยความจำของโปรแกรม
+pub fn seen_by_program(address: u64) -> Option<u64> {
+    match address {
+        LOW_VIEW.. => Some(address - LOW_VIEW).filter(|&a| a < LOW_END),
+        USER_BASE.. => Some(address),
+        _ => None,
+    }
+}
 const CHUNK: u64 = crate::fs::CHUNK as u64;
 const MOST_STACK: u64 = 8 << 20; // stack โตเองได้ถึง 8 MiB
 const GUARD: u64 = 64 * PAGE; // ช่องว่างใต้ stack ที่ห้ามมีอะไร: ล้นแล้วต้องพังทันที ไม่ใช่เขียนทับของอื่น
@@ -296,6 +319,7 @@ pub enum Fault {
 
 pub struct AddressSpace {
     top: Box<Page>,
+    low: Option<Box<Page>>, // P4 อีกแผ่นสำหรับตอนโปรแกรมทำงาน (โปรแกรมแบบที่อยู่ตายตัว)
     tables: Vec<Box<Page>>, // ตารางชั้นล่าง ๆ ที่สร้างเพิ่ม
     pub regions: BTreeMap<u64, Region>, // ต้นช่วง → ช่วง ไม่ซ้อนกัน
     // ชิ้นของ page cache ที่วางไว้ (ที่อยู่จริงของต้นชิ้น → ชิ้น, ใช้อยู่กี่หน้า)
@@ -310,6 +334,7 @@ pub struct AddressSpace {
 // cr3 แยกออกมานอกกุญแจ เพราะ scheduler อ่านใน interrupt (ห้ามรอกุญแจ) และค่านี้ไม่เปลี่ยน
 pub struct Space {
     pub cr3: u64,
+    pub low: u64, // ตารางหน้าตอนโปรแกรมทำงาน ถ้าคนละชุดกับ cr3 (0 = ชุดเดียวกัน)
     pub linux: bool,
     memory: SpinLock<AddressSpace>,
     pub pages: AtomicUsize,   // หน้าใน RAM (อ่านได้โดยไม่ต้องถือกุญแจ)
@@ -327,7 +352,7 @@ fn spaces() -> Vec<Arc<Space>> {
 
 impl Space {
     pub fn new(memory: AddressSpace, linux: bool) -> Arc<Space> {
-        let space = Arc::new(Space { cr3: memory.top.0.as_ptr() as u64, linux, pages: memory.resident.into(), swapped: memory.swapped.into(), memory: SpinLock::new(memory) });
+        let space = Arc::new(Space { cr3: memory.top.0.as_ptr() as u64, low: memory.low.as_ref().map_or(0, |t| t.0.as_ptr() as u64), linux, pages: memory.resident.into(), swapped: memory.swapped.into(), memory: SpinLock::new(memory) });
         SPACES.lock().push(Arc::downgrade(&space));
         space
     }
@@ -441,7 +466,22 @@ impl AddressSpace {
         for i in (0..512).filter(|&i| !(USER_BASE >> 39..=USER_END >> 39).contains(&i)) {
             unsafe { *entries.add(i as usize) = *kernel.add(i as usize) };
         }
-        AddressSpace { top, tables: Vec::new(), regions: BTreeMap::new(), pins: BTreeMap::new(), base, resident: 0, swapped: 0, hand: 0 }
+        AddressSpace { top, low: None, tables: Vec::new(), regions: BTreeMap::new(), pins: BTreeMap::new(), base, resident: 0, swapped: 0, hand: 0 }
+    }
+
+    // แบบที่โปรแกรมใช้ช่วงล่างของที่อยู่ได้ด้วย
+    pub fn with_low(base: u64) -> AddressSpace {
+        let mut space = AddressSpace::new(base);
+        let mut low: Box<Page> = crate::ahci::zeroed_box();
+        // ในชุดนี้มีเคอร์เนลแค่ฝั่ง MIRROR ช่องของโปรแกรมเติมพร้อมกับอีกชุดใน entry_or_new
+        let mirror = (MIRROR >> 39) as usize & 0x1FF;
+        unsafe { *(low.0.as_mut_ptr() as *mut u64).add(mirror) = *(space.top.0.as_ptr() as *const u64).add(mirror) };
+        space.low = Some(low);
+        space
+    }
+
+    pub fn has_low(&self) -> bool {
+        self.low.is_some()
     }
 
     fn cr3(&self) -> u64 {
@@ -452,6 +492,7 @@ impl AddressSpace {
 
     // ช่องของหน้านี้ในตารางชั้นล่างสุด (None = ยังไม่มีตาราง จึงยังไม่มีอะไรแน่ ๆ)
     fn entry(&self, address: u64) -> Option<*mut u64> {
+        let address = view(address);
         let mut table = self.top.0.as_ptr() as *mut u64;
         for shift in [39, 30, 21] {
             let value = unsafe { table.add((address >> shift & 0x1FF) as usize).read_volatile() };
@@ -464,6 +505,7 @@ impl AddressSpace {
     }
 
     fn entry_or_new(&mut self, address: u64) -> *mut u64 {
+        let address = view(address);
         let mut table = self.top.0.as_mut_ptr() as *mut u64;
         for shift in [39, 30, 21] {
             let slot = unsafe { table.add((address >> shift & 0x1FF) as usize) };
@@ -474,6 +516,11 @@ impl AddressSpace {
                 value = new.0.as_mut_ptr() as u64 | PRESENT | WRITABLE | USER;
                 unsafe { slot.write_volatile(value) };
                 self.tables.push(new);
+                if let (39, Some(low)) = (shift, &mut self.low) {
+                    // ช่องใหม่ในแผ่นบนสุด: อีกชุดต้องเห็นด้วย (ช่วงล่างอยู่ช่องแรกของชุดนั้น)
+                    let at = if address >= LOW_VIEW { 0 } else { (address >> 39 & 0x1FF) as usize };
+                    unsafe { (low.0.as_mut_ptr() as *mut u64).add(at).write_volatile(value) };
+                }
             }
             table = (value & ADDRESS) as *mut u64;
         }
@@ -492,12 +539,15 @@ impl AddressSpace {
 
     // work คืน false = พอแล้ว คืนที่อยู่ที่หยุด
     fn visit(&self, start: u64, end: u64, mut work: impl FnMut(u64, *mut u64) -> bool) -> u64 {
-        debug_assert!(start >= USER_BASE);
-        let mut at = start.max(USER_BASE) & !(PAGE - 1);
+        let mut at = start.max(LOW_START) & !(PAGE - 1);
         'next: while at < end {
+            if (LOW_END..USER_BASE).contains(&at) {
+                at = USER_BASE; // ระหว่างนั้นเป็นตารางของเคอร์เนล ห้ามแตะ
+                continue;
+            }
             let mut table = self.top.0.as_ptr() as *mut u64;
             for shift in [39, 30, 21] {
-                let value = unsafe { table.add((at >> shift & 0x1FF) as usize).read_volatile() };
+                let value = unsafe { table.add((view(at) >> shift & 0x1FF) as usize).read_volatile() };
                 if value & PRESENT == 0 {
                     at = ((at >> shift) + 1) << shift;
                     continue 'next;
@@ -890,10 +940,10 @@ impl AddressSpace {
 
     // หน่วยความจำของลูก: ใช้หน้าเดียวกับแม่ทั้งหมด ห้ามเขียนทั้งคู่ ใครเขียนก่อนได้สำเนาตอนนั้น
     pub fn duplicate(&mut self) -> AddressSpace {
-        let mut child = AddressSpace::new(self.base);
+        let mut child = if self.has_low() { AddressSpace::with_low(self.base) } else { AddressSpace::new(self.base) };
         child.regions = self.regions.clone();
         child.regions.values().for_each(|r| count_writable(r, 1));
-        let list = self.filled(USER_BASE, USER_END);
+        let list = self.filled(LOW_START, USER_END);
         for &(at, slot) in &list {
             let mut value = unsafe { slot.read_volatile() };
             let frame = value & ADDRESS;
@@ -926,7 +976,7 @@ impl AddressSpace {
 
     // หาหน้าที่ไม่ได้ใช้แล้วเอาออกจาก RAM คืนจำนวนที่เอาออกได้ ไล่ต่อจากครั้งก่อนไปไม่เกิน look หน้า
     fn evict(&mut self, most: usize, look: usize) -> usize {
-        let from = self.hand.max(USER_BASE); // ต่ำกว่านี้เป็นตารางของเคอร์เนล ห้ามแตะ
+        let from = self.hand.max(LOW_START);
         let (mut files, mut memory) = (Vec::new(), Vec::new());
         let mut left = look;
         let swap = crate::swap::usage().1 > 0;
@@ -1047,7 +1097,7 @@ impl AddressSpace {
 impl Drop for AddressSpace {
     fn drop(&mut self) {
         // ไม่มีคอร์ไหนใช้ตารางนี้แล้ว (thread สุดท้ายจบและสลับออกไปแล้ว)
-        for (_, slot) in self.filled(USER_BASE, USER_END) {
+        for (_, slot) in self.filled(LOW_START, USER_END) {
             self.release(swap_entry(slot, 0));
         }
         self.regions.values().for_each(|r| count_writable(r, -1));
@@ -1161,7 +1211,7 @@ impl UserBytes {
         if smap() {
             core::arch::asm!("stac", options(nostack));
         }
-        UserBytes { at: address as *mut u8, len: length as usize }
+        UserBytes { at: view(address) as *mut u8, len: length as usize }
     }
 }
 
@@ -1198,11 +1248,12 @@ impl core::ops::DerefMut for UserBytes {
 
 // ช่วงที่อยู่นี้อยู่ในพื้นที่ของโปรแกรมไหม (ไม่ได้เช็กว่ามีของจริง)
 pub fn in_user(address: u64, length: u64) -> bool {
-    address >= USER_BASE && address.checked_add(length).is_some_and(|end| end <= USER_END)
+    address.checked_add(length).is_some_and(|end| address >= USER_BASE && end <= USER_END || address >= LOW_START && end <= LOW_END)
 }
 
 // ช่องในตารางหน้าของ address ตามที่ CPU เห็นตอนนี้ (อ่านจาก cr3 ตรง ๆ ไม่ใช้กุญแจ)
 fn live_entry(address: u64) -> u64 {
+    let address = view(address);
     let cr3: u64;
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
     let mut table = (cr3 & ADDRESS) as *const u64;
@@ -1422,7 +1473,7 @@ pub fn bring_back() -> bool {
     let done = spaces().iter().all(|space| {
         let list = space.with(|m| {
             let mut list = Vec::new();
-            m.visit(USER_BASE, USER_END, |at, slot| {
+            m.visit(LOW_START, USER_END, |at, slot| {
                 let value = unsafe { slot.read_volatile() };
                 if value & PRESENT == 0 && value & SWAPPED != 0 {
                     list.push(at);

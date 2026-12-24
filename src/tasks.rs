@@ -125,6 +125,7 @@ struct Slot {
     // ---- โปรแกรมผู้ใช้ (process.rs) ----
     user: bool,                     // งานนี้เป็นโปรแกรม ring 3
     cr3: u64,                       // ตารางหน้าของงานนี้ (0 = ของเคอร์เนล)
+    low: u64,                       // ตารางหน้าอีกชุดที่ใช้เฉพาะตอนโปรแกรมทำงาน (0 = ใช้ชุดเดียวกัน ดู vm::Space.low)
     space: Option<Arc<crate::vm::Space>>, // หน่วยความจำของโปรแกรม ทุก thread ถือร่วมกัน (คืนตอนคนสุดท้ายถูก reap)
     cred: Cred,                     // ทำในนามของใคร (ระบบไฟล์ใช้ตัดสินสิทธิ์)
     process: u32,                   // หมายเลขโปรแกรมที่ thread นี้สังกัด (0 = งานของเคอร์เนล)
@@ -164,6 +165,7 @@ impl Slot {
         note: StrBuf::new(),
         user: false,
         cr3: 0,
+        low: 0,
         space: None,
         cred: Cred::ROOT,
         process: 0,
@@ -559,7 +561,7 @@ pub fn spawn(name: &str, killable: bool, job: impl FnOnce() -> String + Send + '
         slot.started = now;
         slot.note = StrBuf::new();
         slot.user = false;
-        slot.cr3 = 0;
+        (slot.cr3, slot.low) = (0, 0);
         slot.process = 0;
         slot.fs_base = 0;
         slot.clear_tid = 0;
@@ -629,6 +631,16 @@ impl Drop for AsUser {
     }
 }
 
+// โปรแกรมที่เรียกอยู่เปลี่ยนตัวตน (setuid): ทุก thread เปลี่ยนด้วยกัน
+pub fn set_process_cred(cred: Cred) {
+    with(|s| {
+        let process = s.slots[s.current()].process;
+        for slot in s.slots[..].iter_mut().filter(|t| t.process == process && process != 0) {
+            slot.cred = cred;
+        }
+    });
+}
+
 pub fn current_id() -> u32 {
     with(|s| s.slots[s.current()].id)
 }
@@ -642,7 +654,8 @@ pub fn current_is_user() -> bool {
 pub fn become_user(space: Arc<crate::vm::Space>) {
     with(|s| {
         let slot = { let me = s.current(); &mut s.slots[me] };
-        slot.cr3 = space.cr3;
+        (slot.cr3, slot.low) = (space.cr3, space.low);
+        crate::interrupts::set_tables(space.low, space.cr3);
         slot.space = Some(space); // ย้าย (move) เข้าช่อง ไม่ได้ขอ heap ใหม่
         slot.user = true;
         slot.process = slot.id;
@@ -700,9 +713,9 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
     context.frame.ss = crate::gdt::USER_DATA_SELECTOR as u64;
     let now = crate::pic::ticks();
     let id = with(|s| {
-        let (process, cr3, name, stop) = {
+        let (process, cr3, low, name, stop) = {
             let me = &s.slots[s.current()];
-            (me.process, me.cr3, me.name, me.stop)
+            (me.process, me.cr3, me.low, me.name, me.stop)
         };
         let alive = s.slots.iter().filter(|t| t.process == process && !matches!(t.state, State::Free | State::Done(_))).count();
         if stop || alive >= MAX_THREADS {
@@ -734,7 +747,7 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
         slot.started = now;
         slot.note = StrBuf::new();
         slot.user = true;
-        slot.cr3 = cr3;
+        (slot.cr3, slot.low) = (cr3, low);
         slot.space = space;
         slot.process = process;
         slot.fs_base = fs_base;
@@ -763,7 +776,7 @@ pub fn spawn_process(id: u32, mut context: Context, space: Arc<crate::vm::Space>
     context.frame.cs = crate::gdt::USER_CODE_SELECTOR as u64;
     context.frame.ss = crate::gdt::USER_DATA_SELECTOR as u64;
     let now = crate::pic::ticks();
-    let cr3 = space.cr3;
+    let (cr3, low) = (space.cr3, space.low);
     let mut space = Some(space);
     let done = with(|s| {
         let me = s.current();
@@ -793,7 +806,7 @@ pub fn spawn_process(id: u32, mut context: Context, space: Arc<crate::vm::Space>
         slot.started = now;
         slot.note = StrBuf::new();
         slot.user = true;
-        slot.cr3 = cr3;
+        (slot.cr3, slot.low) = (cr3, low);
         slot.space = space.take();
         slot.fs_base = fs_base;
         slot.clear_tid = 0;
@@ -814,7 +827,8 @@ pub fn swap_space(new: Arc<crate::vm::Space>) -> Option<Arc<crate::vm::Space>> {
     with(|s| {
         let me = s.current();
         let slot = &mut s.slots[me];
-        slot.cr3 = new.cr3;
+        (slot.cr3, slot.low) = (new.cr3, new.low);
+        crate::interrupts::set_tables(new.low, new.cr3);
         slot.fs_base = 0;
         slot.clear_tid = 0; // ที่อยู่ในโปรแกรมเก่า
         load_fs_base(0);
@@ -1466,7 +1480,7 @@ pub fn reap() {
                 }
                 stacks.push((core::mem::replace(&mut slot.stack, core::ptr::null_mut()), slot.stack_size));
                 spaces.push(slot.space.take()); // หน่วยความจำของโปรแกรม: คืนนอก with (ห้ามแตะ heap ตอนปิด interrupt)
-                slot.cr3 = 0;
+                (slot.cr3, slot.low) = (0, 0);
                 if slot.process != slot.id && slot.process != 0 {
                     times.push((slot.process, core::mem::take(&mut slot.spent)));
                 }
@@ -1757,6 +1771,7 @@ fn switch_to(s: &mut Scheduler, cpu: usize, next: usize, frame: &mut InterruptFr
     if cr3 != 0 && cr3 != read_cr3() {
         unsafe { asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags)) };
     }
+    crate::interrupts::set_tables(s.slots[next].low, cr3);
     // เก็บสถานะครบและเลิกใช้ตารางหน้าของงานเดิมแล้ว ตั้งแต่ปล่อยกุญแจ คอร์อื่นหยิบงานเดิมไปทำต่อได้
     s.slots[next].on_core = true;
     s.slots[me].on_core = false;

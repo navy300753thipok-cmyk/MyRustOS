@@ -113,6 +113,7 @@ Background jobs (run while you keep working):
 Disks: df, mount (USB/FAT disks are in /mnt, read-only), mount -w NAME (allow writing)
   swapon, swapoff   the part of memory that is on the disk (/swapfile)
   osupdate          is there a newer My Rust OS?  sudo osupdate install | remove
+  debian [COMMAND]  real Debian programs: sudo debian install, then sudo apt install NAME
   growdisk (use the free space after the end), cryptdisk (is the disk encrypted?)
   quota, repquota, setquota NAME SIZE [FILES]   how much disk a user may use
 Sound: play FILE.wav/.flac/.mp3/.m4a/.mp4, play [NOTES] (play C D E F G:2 - C5), beep [HZ] [MS], volume [0-100|mute]
@@ -130,7 +131,7 @@ Thai: press ` (or click ENG on the taskbar) to type Thai (Kedmanee)
 // ชื่อคำสั่งทั้งหมด (ใช้เติมด้วย Tab) &[&str] = slice: array ที่ไม่ต้องระบุจำนวนใน type
 const COMMANDS: &[&str] = &[
     "help", "clear", "echo", "ls", "cd", "mkdir", "rmdir", "mv", "cp", "ln", "zip", "unzip", "trash", "files", "cat", "touch", "rm", "date", "uptime", "free", "mem", "uname", "whoami", "pwd",
-    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "nice", "renice", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota", "osupdate",
+    "exit", "reboot", "poweroff", "shutdown", "int3", "crash", "edit", "view", "history", "calc", "run", "hello", "count", "segv", "loop", "chello", "threads", "paint", "lua", "df", "ps", "kill", "nice", "renice", "top", "cores", "gfxbench", "gpu", "licenses", "id", "groups", "users", "su", "sudo", "passwd", "useradd", "adduser", "userdel", "groupadd", "usermod", "chmod", "chown", "chgrp", "netsettings", "settings", "taskmgr", "primes", "sleep", "spin", "beep", "play", "volume", "tone", "linuxtest", "webserver", "bluetooth", "mount", "growdisk", "cryptdisk", "swapon", "swapoff", "quota", "setquota", "repquota", "osupdate", "debian",
     "crashjob", "panicjob", "cal", "calendar", "clock", "calculator", "store", "tools", "wallpaper",
     "ifconfig", "ping", "nslookup", "wget", "browser", "netsurf",
 ];
@@ -165,6 +166,11 @@ fn needs_shell(line: &str, command: &str) -> bool {
     special && !COMMANDS.contains(&command) && tool(command).is_some()
 }
 
+// คำสั่งที่เราไม่มีเอง แต่มีในห้อง Debian
+fn only_in_debian(command: &str) -> bool {
+    !COMMANDS.contains(&command) && tool(command).is_none() && crate::programs::find(command).is_none() && installed_program(command).is_none() && crate::debian::has(command)
+}
+
 // คำสั่งจากชุดเครื่องมือของ App Store → path ของโปรแกรม
 fn tool(name: &str) -> Option<String> {
     crate::apps::commands().into_iter().find(|(n, _)| n == name).map(|(_, p)| alloc::format!("/{}", p))
@@ -180,7 +186,7 @@ fn installed_program(name: &str) -> Option<String> {
     ["bin", "usr/bin", "sbin", "usr/sbin", local.as_str()].iter().map(|dir| alloc::format!("{}/{}", dir, name)).find(|p| fs.exists(p) && !fs.is_dir(p)).map(|p| alloc::format!("/{}", p))
 }
 
-const MAX_LINE: usize = 160;
+const MAX_LINE: usize = 600;
 const MAX_HISTORY: usize = 100;
 
 // สิ่งที่ terminal ขอให้ desktop ทำแทน (terminal เปิดหน้าต่างเองไม่ได้ เพราะอยู่ข้างใน desktop)
@@ -729,6 +735,46 @@ impl Terminal {
         let size = (self.rows as u16, self.cols as u16);
         match tasks::spawn(&task_name, true, move || crate::process::run(elf, path, cwd, args, size)) {
             Some(pid) => self.foreground = Some((pid, task_name)),
+            None => self.error("too many tasks running, stop one first (ps, kill PID)"),
+        }
+    }
+
+    // debian [คำสั่ง], debian install [ที่มา], debian remove
+    fn debian(&mut self, args: &str) {
+        let (first, rest) = args.split_once(' ').unwrap_or((args, ""));
+        let root = tasks::cred().is_root();
+        match first {
+            "install" | "remove" if !root => self.error(&alloc::format!("debian {}: only the administrator can (use sudo)", first)),
+            "install" => {
+                let source = if rest.is_empty() || rest.contains("://") { String::from(rest) } else { self.path(rest) };
+                if source.is_empty() {
+                    let _ = writeln!(self, "Getting Debian 13 from its makers (about 30 MB, 100 MB on the disk)...");
+                }
+                self.start_job(&alloc::format!("debian {}", args), move || crate::debian::install(&source).unwrap_or_else(|e| alloc::format!("Debian was not installed: {}", e)));
+            }
+            "remove" if rest != "--yes" => self.error("this deletes Debian and every program installed in it (your files in /home stay): sudo debian remove --yes"),
+            "remove" => self.start_job("debian remove", || crate::debian::remove().unwrap_or_else(|e| e)),
+            _ => self.in_debian(args),
+        }
+    }
+
+    // รันบรรทัดนี้ในห้อง Debian ("" = เปิด bash)
+    fn in_debian(&mut self, line: &str) {
+        let (elf, path, args, cwd, root) = match crate::debian::enter(line, &self.cwd) {
+            Ok(x) => x,
+            Err(why) => return self.error(&why),
+        };
+        let name = String::from(line.split_whitespace().next().map_or("debian", crate::fs::base_name));
+        let size = (self.rows as u16, self.cols as u16);
+        // โปรแกรมเห็น /debian เป็น / ตั้งแต่คำสั่งแรก (งานใหม่รับ Cred ต่อจากเรา)
+        let mut cred = tasks::cred();
+        cred.root = root;
+        let _inside = tasks::AsUser::new(cred);
+        match tasks::spawn(&name, true, move || crate::process::run(elf, path, cwd, args, size)) {
+            Some(pid) => {
+                self.foreground = Some((pid, name));
+                self.quiet = true;
+            }
             None => self.error("too many tasks running, stop one first (ps, kill PID)"),
         }
     }
@@ -1523,7 +1569,15 @@ impl Terminal {
             Some((c, a)) => (c, a.trim()),
             None => (line, ""),
         };
-        if needs_shell(line, command) {
+        // apt ติดตั้งอะไรไว้ในห้อง Debian พิมพ์ชื่อได้เลย ไม่ต้องเข้าห้องเอง (รวม apt เอง)
+        // คำสั่งที่มีแต่ในห้อง Debian: ท่อ, > และตัวแปรให้ bash ของห้องนั้นจัดการทั้งบรรทัด
+        let real = if command == "sudo" { args.split_whitespace().next().unwrap_or("") } else { command };
+        let debian = real == "debian" || only_in_debian(real);
+        if debian && command == real && command != "debian" {
+            self.in_debian(line);
+            return;
+        }
+        if !debian && needs_shell(line, command) {
             match tool("sh") {
                 Some(shell) => {
                     // ส่งทั้งบรรทัดให้ sh เป็นคำเดียว: ครอบด้วย '...' และแปลง ' ข้างในเป็น '\''
@@ -1982,6 +2036,7 @@ impl Terminal {
                 }
                 self.quiet = true; // เครื่องมือแบบ Unix: สำเร็จแล้วไม่ต้องบอก
             }
+            "debian" => self.debian(args),
             _ if command.contains('/') => self.start_program(command, line), // ./ไฟล์ หรือ /ที่/อยู่ แบบ Unix
             _ if crate::apps::installed().iter().any(|a| a.id == command) => self.request = Some(Request::App(String::from(command))),
             _ => {

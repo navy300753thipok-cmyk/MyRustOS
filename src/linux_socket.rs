@@ -797,6 +797,7 @@ fn events(object: &Object) -> u16 {
         Object::Unix(s) => s.events(),
         Object::Socket(s) => s.events(),
         Object::Timer(t) => if t.lock().rings() > 0 { IN } else { 0 },
+        Object::Pty(p, master) => p.events(*master),
         Object::Signals(set) => if more::signals_waiting(set.load(Ordering::SeqCst)) { IN } else { 0 },
         Object::Process(pid) => if more::ended(*pid) { IN } else { 0 },
         Object::Event(e) => OUT | if e.lock().0 > 0 { IN } else { 0 },
@@ -815,6 +816,7 @@ fn news(object: &Object) -> Option<(u32, u32)> {
         Object::PipeRead(p) | Object::PipeWrite(p) | Object::PipeBoth(p) => pipe(p),
         Object::Unix(s) => Some((s.arrived.load(Ordering::Relaxed), s.full.load(Ordering::Relaxed))),
         Object::Event(e) => Some((e.lock().2, 0)),
+        Object::Pty(p, _) => Some((p.arrived.load(Ordering::Relaxed), p.full.load(Ordering::Relaxed))),
         Object::Timer(t) => { let t = t.lock(); Some((t.set.wrapping_add(t.rings() as u32), 0)) }
         Object::Socket(s) => match &*s.link.lock() {
             Link::Tcp(t) => Some((t.arrived(), s.full.load(Ordering::Relaxed))),

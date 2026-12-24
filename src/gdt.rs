@@ -18,6 +18,7 @@ use core::arch::asm;
 // แถมได้วิธีรู้ว่า "ตอนนี้อยู่คอร์ไหน": คำสั่ง str อ่านว่าคอร์นี้โหลด TSS ช่องไหนไว้ โปรแกรม ring 3 แก้ค่านี้ไม่ได้
 pub const MAX_CPUS: usize = 32;
 const EXTRA_TSS: u16 = 0x30;
+use crate::vm::MIRROR;
 
 // หมายเลขคอร์ 0..MAX_CPUS เชื่อได้เฉพาะตอนปิด interrupt (เปิดอยู่ = อาจถูกย้ายไปคอร์อื่นหลังถามเสร็จ)
 pub fn cpu_id() -> usize {
@@ -76,11 +77,12 @@ static mut GDT: [u64; GDT_SIZE] = [0; GDT_SIZE];
 fn describe_tss(cpu: usize, interrupt_top: u64, double_fault_top: u64) -> (u64, u64) {
     unsafe {
         let tss = &raw mut TSS[cpu]; // &raw mut = pointer ดิบไปที่ static (ไม่ใช่การยืม)
-        (*tss).ist[IST_INTERRUPTS as usize - 1] = interrupt_top;
-        (*tss).ist[IST_DOUBLE_FAULT as usize - 1] = double_fault_top;
+        // ที่อยู่ทุกตัวที่ CPU ใช้เองตอนเข้าเคอร์เนลเป็นฝั่ง MIRROR (ดู interrupts.rs)
+        (*tss).ist[IST_INTERRUPTS as usize - 1] = interrupt_top + MIRROR;
+        (*tss).ist[IST_DOUBLE_FAULT as usize - 1] = double_fault_top + MIRROR;
         (*tss).iomap_base = 104; // = ขนาด TSS แปลว่าไม่มีตารางสิทธิ์ I/O port
         // descriptor ของ TSS: กระจาย address และขนาดลงบิตต่าง ๆ ตามสเปก (รูปแบบเก่าตั้งแต่ยุค 286)
-        let base = tss as u64;
+        let base = tss as u64 + MIRROR;
         let limit = (core::mem::size_of::<TaskStateSegment>() - 1) as u64;
         let low = (limit & 0xFFFF)
             | ((base & 0xFF_FFFF) << 16)
@@ -158,7 +160,7 @@ fn enable_syscall(cpu: usize) {
 fn load_table(tss_selector: u16) {
     unsafe {
         let gdt = &raw const GDT;
-        let pointer = TablePointer { limit: (GDT_SIZE * 8 - 1) as u16, base: gdt as u64 };
+        let pointer = TablePointer { limit: (GDT_SIZE * 8 - 1) as u16, base: gdt as u64 + MIRROR };
         asm!("lgdt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
 
         // โหลด CS ใหม่ให้ชี้ GDT ใหม่: เปลี่ยน CS ตรง ๆ ไม่ได้ ต้องใช้ "far return"

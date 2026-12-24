@@ -367,6 +367,20 @@ pub fn jump(cr3: u64, entry: u64, stack_top: u64) -> ! {
             "push 0x202",     // rflags: เปิด interrupt
             "push {cs}",
             "push {rip}",
+            // โปรแกรมที่ใช้ช่วงล่างของที่อยู่เอง: ออกทางฝั่ง MIRROR แล้วเปลี่ยนตารางหน้า (interrupts.rs)
+            "swapgs",
+            "mov rax, gs:[16]",
+            "swapgs",
+            "test rax, rax",
+            "jz 5f",
+            "movabs rcx, 0xFFFF800000000000",
+            "add rsp, rcx",
+            "lea rdx, [rip + 4f]",
+            "add rdx, rcx",
+            "jmp rdx",
+            "4:",
+            "mov cr3, rax",
+            "5:",
             "xor eax, eax",   // ไม่ให้ค่าในรีจิสเตอร์ของเคอร์เนลรั่วไปถึงโปรแกรม
             "xor ebx, ebx",
             "xor ecx, ecx",
@@ -408,6 +422,8 @@ pub fn trap(frame: &mut InterruptFrame, fx: *mut u8) {
 // ห้ามแก้ใน handler: การหา RAM ต้องรอกุญแจและดิสก์ได้ แต่ handler ใช้ stack ร่วมกันทั้งคอร์ เปิด interrupt เมื่อไรถูกเขียนทับทันที
 // จึงส่งต่อให้ทำบน stack ของงานเอง แบบเดียวกับ system call
 pub fn trap_fault(frame: &mut InterruptFrame, fx: *mut u8, address: u64) -> bool {
+    // เคอร์เนลแตะช่วงล่างของโปรแกรมผ่านที่อยู่อื่น (vm::view) ที่อยู่ล่างตรง ๆ จากเคอร์เนล = บั๊ก
+    let Some(address) = (if frame.cs & 3 == 3 { Some(address) } else { vm::seen_by_program(address) }) else { return false };
     if !in_user(address, 1) {
         return false;
     }
@@ -1396,6 +1412,21 @@ fn return_to_user(context: &Context) -> ! {
             "2:",
             "fxrstor [rcx]",
             "3:",
+            "test byte ptr [rsi + 144], 3",
+            "jz 5f",
+            "swapgs",
+            "mov rax, gs:[16]",
+            "swapgs",
+            "test rax, rax",
+            "jz 5f",
+            "movabs rcx, 0xFFFF800000000000",
+            "add rsi, rcx",
+            "lea rdx, [rip + 4f]",
+            "add rdx, rcx",
+            "jmp rdx",
+            "4:",
+            "mov cr3, rax",
+            "5:",
             "mov rsp, rsi",
             "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
             "pop rdi", "pop rsi", "pop rbp", "pop rbx", "pop rdx", "pop rcx", "pop rax",

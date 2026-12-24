@@ -391,7 +391,7 @@ fn allocate(fd: u64, mode: u64, start: u64, length: u64) -> i64 {
         None => return -EBADF,
     };
     let Some(end) = start.checked_add(length).filter(|&e| length > 0 && e <= fs::MAX_FILE as u64) else { return -EINVAL };
-    let (handle, writable, seals) = { let f = file.lock(); (f.handle.clone(), f.writable, f.seals.unwrap_or(0)) };
+    let (handle, writable, seals) = { let f = file.lock(); (f.handle.clone(), f.writable, f.sealed().unwrap_or(0)) };
     if !writable {
         return -EBADF;
     }
@@ -428,8 +428,9 @@ pub const SEAL_WRITE: u32 = 8;
 pub const SEAL_FUTURE: u32 = 16;
 
 pub fn seals(file: &SpinLock<File>, add: Option<u64>) -> i64 {
-    let mut f = file.lock();
-    let (writable, Some(now)) = (f.writable, f.seals) else { return -EINVAL };
+    let f = file.lock();
+    let (writable, Some(cell)) = (f.writable, &f.seals) else { return -EINVAL };
+    let now = cell.load(Ordering::SeqCst);
     let Some(add) = add else { return now as i64 };
     if add & !0x1F != 0 {
         return -EINVAL;
@@ -441,7 +442,7 @@ pub fn seals(file: &SpinLock<File>, add: Option<u64>) -> i64 {
     if add as u32 & SEAL_WRITE != 0 && is_mapped_for_writing(&f.handle) {
         return -16; // EBUSY
     }
-    f.seals = Some(now | add as u32);
+    cell.fetch_or(add as u32, Ordering::SeqCst);
     0
 }
 
@@ -511,6 +512,95 @@ pub fn open_fifo(id: u64, flags: u64) -> i64 {
         }
     }
     install(fd, 0)
+}
+
+// ---------- ตัวตน (setuid ฯลฯ) และรากแยก (chroot) ----------
+
+// เปลี่ยนชุดผู้ใช้หรือกลุ่ม: root เป็นใครก็ได้ คนอื่นสลับได้แค่ระหว่างสามค่าที่ตัวเองมีอยู่แล้ว (-1 = ไม่เปลี่ยน)
+fn change_ids(group: bool, new: [u32; 3]) -> i64 {
+    let mut cred = tasks::cred();
+    let result = state(|s| {
+        let now = if group { s.ids.group } else { s.ids.user };
+        let root = s.ids.user[1] == 0;
+        if !root && new.iter().any(|n| *n != u32::MAX && !now.contains(n)) {
+            return Err(-EPERM);
+        }
+        let mut next = now;
+        for (slot, value) in next.iter_mut().zip(new).filter(|(_, v)| *v != u32::MAX) {
+            *slot = value;
+        }
+        if group { s.ids.group = next } else { s.ids.user = next }
+        Ok(next[1])
+    });
+    match result {
+        Ok(id) => {
+            if group { cred.gid = id } else { cred.uid = id }
+            tasks::set_process_cred(cred);
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+fn identity(number: u64, a: u64, b: u64, c: u64) -> Option<i64> {
+    const SAME: u32 = u32::MAX;
+    let group = matches!(number, 104 | 106 | 108 | 114 | 119 | 120 | 123);
+    let ids = state(|s| if group { s.ids.group } else { s.ids.user });
+    let (x, y, z) = (a as u32, b as u32, c as u32);
+    Some(match number {
+        102 | 104 => ids[0] as i64,
+        107 | 108 => ids[1] as i64,
+        118 | 120 => if [a, b, c].into_iter().zip(ids).any(|(p, id)| put(p, &id.to_le_bytes()) < 0) { -EFAULT } else { 0 },
+        // setuid/setgid: root เปลี่ยนทั้งสามชุด (กลับมาเป็น root ไม่ได้อีก) คนอื่นเปลี่ยนเฉพาะที่มีผล
+        105 | 106 => change_ids(group, if tasks::cred().is_root() { [x; 3] } else { [SAME, x, SAME] }),
+        // setreuid: ตัวที่เก็บไว้ตามไปด้วยเมื่อเปลี่ยนตัวจริง หรือตัวที่มีผลไม่เท่าตัวจริงเดิม
+        113 | 114 => {
+            let saved = if x != SAME || y != SAME && y != ids[0] { if y == SAME { ids[1] } else { y } } else { SAME };
+            change_ids(group, [x, y, saved])
+        }
+        117 | 119 => change_ids(group, [x, y, z]),
+        122 | 123 => ids[1] as i64, // setfsuid: ไม่เปลี่ยน ตอบค่าปัจจุบัน (โปรแกรมเรียกซ้ำเพื่อดูว่าสำเร็จไหม)
+        115 => {
+            let cred = tasks::cred();
+            let list = cred.groups();
+            let bytes: Vec<u8> = list.iter().flat_map(|g| g.to_le_bytes()).collect();
+            if a as i32 as usize >= list.len() && a != 0 {
+                if put(b, &bytes) < 0 { -EFAULT } else { list.len() as i64 }
+            } else if a == 0 { list.len() as i64 } else { -EINVAL }
+        }
+        116 => {
+            let mut cred = tasks::cred();
+            if !cred.is_root() {
+                return Some(-EPERM);
+            }
+            if a > crate::users::MAX_GROUPS as u64 {
+                return Some(-EINVAL);
+            }
+            let Some(raw) = user_slice(b, a * 4) else { return Some(-EFAULT) };
+            let list: Vec<u32> = raw.chunks_exact(4).map(|g| u32_at(g, 0).unwrap_or(0)).collect();
+            drop(raw);
+            cred.set_groups(&list);
+            tasks::set_process_cred(cred);
+            0
+        }
+        161 => match path_at(HERE, a) {
+            Ok(_) if !tasks::cred().is_root() => -EPERM,
+            Ok(path) => {
+                let path = FS.lock().real(&path, true).into_owned();
+                if !FS.lock().is_dir(&path) {
+                    return Some(-ENOTDIR);
+                }
+                let Some(number) = FS.lock().add_root(&path) else { return Some(-ENOMEM) };
+                let mut cred = tasks::cred();
+                cred.root = number;
+                tasks::set_process_cred(cred);
+                state(|s| s.root = Arc::from(path));
+                0
+            }
+            Err(e) => e,
+        },
+        _ => return None,
+    })
 }
 
 // ---------- ตารางเลข ----------
@@ -631,6 +721,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Op
             tasks::notify_event();
             0
         }
+        102 | 104..=108 | 113..=120 | 122 | 123 | 161 => return identity(number, a, b, c),
         133 => path_at(HERE, a).map_or_else(|e| e, |p| make_node(&p, b)),
         259 => path_at(a, b).map_or_else(|e| e, |p| make_node(&p, c)),
         // ห้องแยก (namespace), mount, โมดูล ฯลฯ: ไม่มี และต้องไม่แกล้งว่ามี

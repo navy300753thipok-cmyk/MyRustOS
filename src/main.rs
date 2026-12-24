@@ -20,6 +20,7 @@ mod ahci;
 mod apic;
 mod smp;
 mod ata;
+mod debian;
 mod disk;
 mod usb;
 mod users;
@@ -197,6 +198,7 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
     fat::scan(&disks);
 
     // ตั้งตาราง interrupt (ยังไม่เปิดรับ: เปิดหลังตั้งค่าเมาส์เสร็จใน start_interrupts)
+    paging::mirror();
     gdt::init();
     interrupts::init();
     gdt::guard_boot_stacks();

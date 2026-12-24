@@ -68,6 +68,11 @@ mod socket;
 mod unix;
 #[path = "linux_more.rs"]
 mod more;
+#[path = "linux_proc.rs"]
+mod proc;
+use proc::Node;
+#[path = "linux_pty.rs"]
+mod pty;
 
 const PAGE: u64 = 4096;
 const MOST_STACK: u64 = 8 << 20; // stack โตเองได้ถึงเท่านี้ (เท่า Linux)
@@ -116,7 +121,7 @@ struct File {
     readable: bool,
     writable: bool,
     append: bool,
-    seals: Option<u32>, // memfd: สัญญาอะไรไว้แล้วบ้าง (more.rs) None = ไฟล์ทั่วไป ผนึกไม่ได้
+    seals: Option<Arc<AtomicU32>>, // memfd: สัญญาอะไรไว้แล้วบ้าง (more.rs) None = ไฟล์ทั่วไป ผนึกไม่ได้
 }
 
 // ท่อ: ปลายเขียนกับปลายอ่านถูกนับแยกกัน ปลายไหนเหลือ 0 fd = ฝั่งนั้นปิดแล้ว
@@ -148,6 +153,7 @@ enum Object {
     Timer(Arc<SpinLock<more::Timer>>),
     Signals(Arc<core::sync::atomic::AtomicU64>), // signalfd: ชุด signal ที่รับ
     Process(u32),                                // pidfd
+    Pty(Arc<pty::Pty>, bool),                    // เทอร์มินัลเสมือน (true = ปลาย master)
     Epoll(Arc<SpinLock<Vec<socket::Watch>>>),
 }
 
@@ -177,6 +183,7 @@ impl Object {
             }
             Object::Unix(s) => add(&s.opens),
             Object::Socket(s) => add(&s.opens),
+            Object::Pty(p, master) => add(if *master { &p.masters } else { &p.slaves }),
             _ => {}
         }
     }
@@ -256,7 +263,12 @@ struct State {
     parent: u32,
     group: u32,    // กลุ่มงาน: ทุกโปรแกรมใน "a | b | c" อยู่กลุ่มเดียวกัน Ctrl+C ส่งให้ทั้งกลุ่ม
     terminal: u32, // = pid ของโปรแกรมแรกที่ terminal ของเราเปิด
-    cwd: String,
+    session: u32,  // กลุ่มของกลุ่มงาน (setsid): หนึ่ง session ใช้เทอร์มินัลเดียวกัน
+    pty: Option<Arc<pty::Pty>>, // เทอร์มินัลประจำที่ไม่ใช่หน้าต่างของเรา
+    cwd: String,    // path ทั้งหมดในนี้เป็นแบบภายใน: นับจากรากจริง ไม่มี / นำหน้า
+    root: Arc<str>, // รากที่โปรแกรมเห็น ("" = รากจริง, "debian" = อยู่ในห้องนั้น ออกไม่ได้)
+    ids: Ids,
+    line: Arc<[u8]>, // argv คั่นด้วย \0 (/proc/PID/cmdline)
     exe: String,
     brk_start: u64,
     brk: u64,
@@ -273,6 +285,20 @@ struct State {
     time: u64,            // เวลา CPU ของเราเอง จดตอนจบ
     death_signal: u32,    // แม่จบแล้วส่ง signal นี้ให้เรา (prctl PR_SET_PDEATHSIG)
     ended: Option<u32>,   // จบแล้ว: สถานะแบบที่ wait4 คืน (ตัวเองเป็น "zombie" รอแม่มาอ่าน)
+}
+
+// ตัวตนสามชุดของ Unix: ตัวจริง, ที่มีผลตอนนี้ (เคอร์เนลใช้ตัดสินสิทธิ์), ที่เก็บไว้สลับกลับ
+// โปรแกรมที่เริ่มเป็น root ลดตัวเองเป็นคนอื่นก่อนแตะของที่ไม่ไว้ใจ (apt โหลดไฟล์ในนาม _apt)
+#[derive(Clone, Copy)]
+struct Ids {
+    user: [u32; 3],
+    group: [u32; 3],
+}
+
+impl Ids {
+    fn of(uid: u32, gid: u32) -> Ids {
+        Ids { user: [uid; 3], group: [gid; 3] }
+    }
 }
 
 // ค่าที่ผูกกับหน้าต่าง terminal ไม่ใช่กับโปรแกรม: vi เปลี่ยนโหมดแล้ว shell ที่เป็นแม่ก็เห็น
@@ -471,6 +497,12 @@ fn unlock_closed(object: &Object) {
     }
 }
 
+impl File {
+    fn sealed(&self) -> Option<u32> {
+        self.seals.as_ref().map(|s| s.load(Ordering::SeqCst))
+    }
+}
+
 impl Drop for File {
     fn drop(&mut self) {
         let me = Owner::Opened(self as *const File as usize);
@@ -563,6 +595,7 @@ fn close_fd(fd: Fd) -> i64 {
             drop(s);
             unix::collect();
         }
+        Object::Pty(p, _) => p.closed(),
         _ => {}
     }
     0
@@ -1245,11 +1278,13 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
         serial_println!("linux: exec while other threads are running is not supported yet");
         return Err(-EAGAIN);
     }
-    let mut path = path_at(HERE, path)?;
+    let mut path = settle(path_at(HERE, path)?);
     let mut argv = text_list(argv)?;
     let envp = text_list(envp)?;
-    if path == "proc/self/exe" {
-        path = state(|s| s.exe.clone());
+    let root = state(|s| s.root.clone());
+    // รันของที่ fd ชี้อยู่ (fexecve ผ่าน /proc/self/fd/N)
+    if let Some(Node::Opened(Object::File(f))) = proc::node(&path) {
+        path = f.lock().path.clone();
     }
     // pip เรียกตัวโหลดของ musl ตรง ๆ เพื่อถามรุ่น: ใช้ตัวที่อยู่ข้างโปรแกรมที่รันอยู่ ถ้า /lib ไม่มี
     if path.starts_with("lib/ld-musl-") && !FS.lock().exists(&path) {
@@ -1280,15 +1315,16 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
         let reader = String::from(parts.next().unwrap_or(""));
         let mut args = alloc::vec![reader.clone()];
         args.extend(parts.next().map(|p| String::from(p.trim())));
-        args.push(format!("/{}", path));
+        args.push(format!("/{}", seen(&root, &path)));
         args.extend(argv.into_iter().skip(1));
         argv = args;
-        path = fs::resolve("", &reader);
+        path = settle(rooted(&root, &fs::resolve("", &reader)));
     }
     if argv.is_empty() {
         argv.push(String::from(fs::base_name(&path)));
     }
-    let image = build(&file, &path, &argv, &envp).map_err(|why| {
+    let line: Vec<u8> = argv.iter().flat_map(|a| [a.as_bytes(), b"\0"].concat()).collect();
+    let image = build(&file, &path, &root, &argv, &envp).map_err(|why| {
         serial_println!("linux: exec {}: {}", path, why);
         -ENOEXEC
     })?;
@@ -1296,6 +1332,7 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
     let space = image.space;
     let closed = state(|s| {
         s.exe = path.clone();
+        s.line = Arc::from(line);
         (s.brk_start, s.brk) = (image.brk, image.brk);
         s.threads.iter_mut().for_each(|t| t.alt = (0, 0));
         // ฟังก์ชันรับ signal อยู่ในโปรแกรมเก่า ใช้ไม่ได้แล้ว (ที่สั่งไม่สนใจไว้ยังไม่สนใจต่อ)
@@ -1378,9 +1415,12 @@ fn piece(file: &fs::Handle, at: u64, length: u64) -> Option<Vec<u8>> {
 fn place(space: &Space, file: &Arc<fs::Handle>, name: &str, base: u64) -> Result<Image, &'static str> {
     const BAD: &str = "damaged ELF file";
     let elf = piece(file, 0, 64).ok_or(BAD)?;
-    if u16_at(&elf, 0x10) != Some(3) {
-        return Err("this Linux program must load at a fixed address (it is not a PIE), which is not supported yet");
-    }
+    // ชนิด 2 = ที่อยู่ในไฟล์คือที่อยู่จริง ย้ายไม่ได้ (build เตรียมช่วงล่างไว้ให้แล้ว), 3 = วางที่ base
+    let base = match u16_at(&elf, 0x10) {
+        Some(3) => base,
+        Some(2) if space.low != 0 => 0,
+        _ => return Err(BAD),
+    };
     let (entry, phoff) = (u64_at(&elf, 0x18).ok_or(BAD)?, u64_at(&elf, 0x20).ok_or(BAD)?);
     let (size, count) = (u16_at(&elf, 0x36).ok_or(BAD)? as usize, u16_at(&elf, 0x38).ok_or(BAD)? as usize);
     if size != 56 || count > 64 {
@@ -1490,16 +1530,18 @@ struct Program {
 }
 
 // สร้างหน่วยความจำของโปรแกรมพร้อม stack ที่มี argv, ตัวแปรแวดล้อม และ auxv
-fn build(file: &Arc<fs::Handle>, exe: &str, argv: &[String], envp: &[String]) -> Result<Program, String> {
+fn build(file: &Arc<fs::Handle>, exe: &str, root: &str, argv: &[String], envp: &[String]) -> Result<Program, String> {
     if !piece(file, 0, 64).is_some_and(|head| is_linux(&head)) {
         return Err(String::from("not a Linux program"));
     }
-    let space = Space::new(AddressSpace::new(somewhere(0x7000_0000_0000, 1 << 28)), true);
+    let mmap = somewhere(0x7000_0000_0000, 1 << 28);
+    let fixed = piece(file, 0, 64).is_some_and(|head| u16_at(&head, 0x10) == Some(2));
+    let space = Space::new(if fixed { AddressSpace::with_low(mmap) } else { AddressSpace::new(mmap) }, true);
     let program = place(&space, file, exe, somewhere(0x5555_0000_0000, 1 << 28))?;
     let (mut start, mut interpreter_base) = (program.entry, 0);
     if let Some(name) = &program.interpreter {
         // ที่มาตรฐานก่อน (/lib/...) ไม่มีก็ดูข้าง ๆ ตัวโปรแกรม: ชุดจาก App Store พกตัวโหลดมาเอง จึงติดตั้งได้โดยไม่ใช้ sudo
-        let usual = fs::resolve("", name);
+        let usual = rooted(root, &fs::resolve("", name));
         let path = if FS.lock().exists(&usual) { usual } else { loader_near(exe, name) };
         let loader = Arc::new(fs::open_handle(&path).map_err(|_| format!("this program needs {} (the Linux library loader), which is not installed", name))?);
         let loader = place(&space, &loader, &path, space.with(|m| m.base))?;
@@ -1523,13 +1565,13 @@ fn build(file: &Arc<fs::Handle>, exe: &str, argv: &[String], envp: &[String]) ->
     let mut text = |space: &Space, s: &str| put(space, &[s.as_bytes(), b"\0"].concat()).ok_or(LONG);
     let argv = argv.iter().map(|w| text(&space, w)).collect::<Result<Vec<_>, _>>()?;
     let envp = envp.iter().map(|w| text(&space, w)).collect::<Result<Vec<_>, _>>()?;
-    let exe_text = text(&space, &format!("/{}", exe))?;
+    let exe_text = text(&space, &format!("/{}", seen(root, exe)))?;
     let platform = text(&space, "x86_64")?;
     let mut random = [0u8; 16];
     crate::random::fill(&mut random);
     let random = put(&space, &random).ok_or(LONG)?;
     let cred = tasks::cred();
-    let auxv: [(u64, u64); 16] = [
+    let auxv: [(u64, u64); 17] = [
         (3, program.headers),
         (4, 56),
         (5, program.count),
@@ -1543,6 +1585,7 @@ fn build(file: &Arc<fs::Handle>, exe: &str, argv: &[String], envp: &[String]) ->
         (14, cred.gid as u64),
         (15, platform),
         (17, TIMER_HZ),
+        (23, 0), // AT_SECURE: ไม่ได้ได้สิทธิ์เพิ่มจาก setuid
         (25, random),
         (31, exe_text),
         (0, 0),
@@ -1568,24 +1611,29 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
     if words.is_empty() {
         words.push(String::from("program"));
     }
-    let exe = fs::resolve(cwd, path);
-    let user = crate::users::by_uid(tasks::cred().uid);
+    let cred = tasks::cred();
+    let root: Arc<str> = Arc::from(FS.lock().root_name(cred.root));
+    let exe = if root.is_empty() { fs::resolve(cwd, path) } else { String::from(path) };
+    let user = crate::users::by_uid(cred.uid);
     let (user_name, home) = user.map_or((String::from("root"), String::from("root")), |u| (u.name, u.home));
     let (vars, folders) = crate::apps::environment();
+    let inside = !root.is_empty();
     let mut environment = alloc::vec![
-        format!("PATH=/bin:/usr/bin:/sbin:/usr/sbin{}", folders.iter().map(|f| format!(":{}", f)).collect::<String>()),
+        if inside { String::from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") } else { format!("PATH=/bin:/usr/bin:/sbin:/usr/sbin{}", folders.iter().map(|f| format!(":{}", f)).collect::<String>()) },
         format!("HOME=/{}", home),
         format!("USER={}", user_name),
         format!("LOGNAME={}", user_name),
-        format!("PWD=/{}", cwd),
+        format!("PWD=/{}", seen(&root, cwd)),
         String::from("TERM=linux"),
         String::from("LANG=C.UTF-8"),
-        String::from("SHELL=/bin/sh"),
+        String::from(if inside { "SHELL=/bin/bash" } else { "SHELL=/bin/sh" }),
     ];
-    environment.extend(vars);
+    if !inside {
+        environment.extend(vars);
+    }
     // เปิดจากไฟล์ = ใช้ RAM ร่วมกับ page cache โปรแกรมที่ฝังมากับ OS ไม่มีไฟล์ ใช้เนื้อที่ให้มา
     let file = Arc::new(fs::open_handle(&exe).ok().filter(|h| h.len() == elf.len()).unwrap_or_else(|| fs::Handle::text(elf.to_vec())));
-    let program = build(&file, &exe, &words, &environment)?;
+    let program = build(&file, &exe, &root, &words, &environment)?;
     let terminal = || Some(Fd::new(Object::Terminal, 2));
     let pid = tasks::current_id();
     process::set_vt(pid);
@@ -1595,7 +1643,12 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
         parent: 0,
         group: pid,
         terminal: pid,
+        session: pid,
+        pty: None,
         cwd: String::from(cwd),
+        root,
+        ids: Ids::of(cred.uid, cred.gid),
+        line: Arc::from(words.iter().flat_map(|a| [a.as_bytes(), b"\0"].concat()).collect::<Vec<u8>>()),
         exe,
         brk_start: program.brk,
         brk: program.brk,
@@ -1663,14 +1716,15 @@ fn path_of(folder: u64, name: &str) -> Result<String, i64> {
     if name.is_empty() {
         return Err(-ENOENT);
     }
-    if !name.starts_with('/') && folder as i32 != AT_FDCWD {
-        return match object(folder as u32 as u64) {
-            Some(Object::Folder { path, .. }) => Ok(fs::resolve(&path, name)),
-            Some(_) => Err(-ENOTDIR),
-            None => Err(-EBADF),
-        };
-    }
-    let path = fs::resolve(&state(|s| s.cwd.clone()), name);
+    let from = if name.starts_with('/') || folder as i32 == AT_FDCWD { None } else {
+        match object(folder as u32 as u64) {
+            Some(Object::Folder { path, .. }) => Some(path),
+            Some(_) => return Err(-ENOTDIR),
+            None => return Err(-EBADF),
+        }
+    };
+    let (root, cwd) = state(|s| (s.root.clone(), if from.is_none() { s.cwd.clone() } else { String::new() }));
+    let path = fs::resolve(seen(&root, &from.unwrap_or(cwd)), name);
     // /dev/shm (หน่วยความจำร่วมแบบ POSIX: shm_open, sem_open) = โฟลเดอร์ธรรมดาที่ทุกคนใช้ได้ แล้ว mmap แบบ MAP_SHARED
     match path.strip_prefix("dev/shm") {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
@@ -1679,10 +1733,53 @@ fn path_of(folder: u64, name: &str) -> Result<String, i64> {
                 let mut fs = FS.lock();
                 let _ = fs.mkdir(SHM).and_then(|_| fs.chmod(SHM, 0o1777));
             }
-            Ok(format!("{}{}", SHM, rest))
+            return Ok(format!("{}{}", SHM, rest));
         }
-        _ => Ok(path),
+        _ => {}
     }
+    if path.starts_with("proc/") || path.starts_with("dev/fd") {
+        return Ok(proc::through(&path).unwrap_or(path));
+    }
+    Ok(rooted(&root, &path))
+}
+
+// path ที่โปรแกรมเห็น (ไม่มี / นำหน้า) → path จริง
+fn rooted(root: &str, path: &str) -> String {
+    match path {
+        path if root.is_empty() || fs::is_shared(path) => String::from(path),
+        "" => String::from(root),
+        path => format!("{}/{}", root, path),
+    }
+}
+
+// กลับกัน: path จริง → ที่โปรแกรมเห็น
+fn seen<'a>(root: &str, path: &'a str) -> &'a str {
+    if root.is_empty() {
+        return path;
+    }
+    match path.strip_prefix(root) {
+        Some("") => "",
+        Some(rest) if rest.starts_with('/') => &rest[1..],
+        _ => path,
+    }
+}
+
+// ก่อนอ่าน/รัน/ถามข้อมูล: ชื่อที่ไม่มีไฟล์จริงตรงนั้น แต่เรารู้ว่าหมายถึงอะไร
+fn settle(path: String) -> String {
+    if let Some(real) = command_file(&path) {
+        return real;
+    }
+    // ห้องแยกที่ยังไม่มีไฟล์ตั้งค่าเน็ต: ใช้ที่เคอร์เนลแต่งให้
+    if path.ends_with("/etc/resolv.conf") || path.ends_with("/etc/hosts") {
+        let root = state(|s| s.root.clone());
+        let short = seen(&root, &path);
+        if short.len() < path.len() && matches!(short, "etc/resolv.conf" | "etc/hosts") && !FS.lock().exists(&path) {
+            return String::from(short);
+        }
+    }
+    // ทางลัดบนดิสก์ที่ชี้ไปของที่แต่งขึ้น เช่น /etc/mtab → /proc/self/mounts
+    let real = FS.lock().real(&path, true).into_owned();
+    if real != path && proc::node(&real).is_some() { real } else { path }
 }
 
 const SHM: &str = "tmp/.shm";
@@ -1695,85 +1792,46 @@ fn simple(result: Result<(), FsError>) -> i64 {
 
 // ---------- ไฟล์ ----------
 
-// ไฟล์พิเศษที่ไม่มีอยู่จริงบนดิสก์
-fn special(path: &str) -> Option<Object> {
-    Some(match path {
-        "dev/null" => Object::Null,
-        "dev/zero" => Object::Zero,
-        "dev/full" => Object::Full,
-        "dev/random" | "dev/urandom" => Object::Random,
-        "dev/tty" | "dev/stdin" | "dev/stdout" | "dev/stderr" => Object::Terminal,
-        _ => return None,
-    })
-}
-
-// โฟลเดอร์ที่ไม่มีอยู่จริงบนดิสก์: ชื่อของข้างใน
-fn special_folder(path: &str) -> Option<&'static [&'static str]> {
-    match path {
-        "dev" => Some(&["full", "null", "random", "tty", "urandom", "zero"]),
-        "proc" => Some(&["cpuinfo", "loadavg", "meminfo", "mounts", "swaps", "uptime", "version"]),
-        _ => None,
-    }
-}
-
-// ไฟล์ใน /proc ที่สร้างขึ้นตอนถูกอ่าน
-fn proc_file(path: &str) -> Option<String> {
-    if !path.starts_with("proc/") && !path.starts_with("etc/") {
-        return None; // ไฟล์ทั่วไปมาทางนี้ทุกครั้งที่ถูก stat/open: ต้องออกให้เร็วที่สุด
-    }
-    let memory = crate::heap::stats();
-    Some(match path {
-        "proc/meminfo" => {
-            let (free, cached) = (crate::heap::free_bytes(), FS.lock().cached_bytes());
-            let (used, total) = crate::swap::usage();
-            let kb = |name: &str, n: usize| format!("{:<15} {:>9} kB\n", name, n / 1024);
-            [kb("MemTotal:", memory.size), kb("MemFree:", free), kb("MemAvailable:", free + cached), kb("Buffers:", 0), kb("Cached:", cached), kb("SwapTotal:", total * 4096), kb("SwapFree:", (total - used) * 4096)].concat()
-        }
-        "proc/swaps" => {
-            let (used, total) = crate::swap::usage();
-            format!("Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n{}", if total > 0 { format!("/swapfile                               file\t\t{}\t\t{}\t\t-2\n", total * 4, used * 4) } else { String::new() })
-        }
-        "proc/self/maps" => tasks::current_space()?.with(|m| m.describe()),
-        "proc/self/statm" | "proc/self/status" => {
-            let (size, here, swap) = tasks::current_space()?.with(|m| (m.regions.iter().map(|(s, r)| r.end - s).sum::<u64>() / PAGE, m.resident, m.swapped));
-            if path.ends_with("statm") {
-                format!("{} {} 0 0 0 {} 0\n", size, here, size)
-            } else {
-                let (uid, name) = (tasks::cred().uid, state(|s| String::from(fs::base_name(&s.exe))));
-                let mut out = format!("Name:\t{}\nState:\tR (running)\nPid:\t{}\nPPid:\t{}\n", name, tasks::current_process(), state(|s| s.parent));
-                out.push_str(&format!("Uid:\t{0}\t{0}\t{0}\t{0}\nVmSize:\t{1:>8} kB\nVmRSS:\t{2:>8} kB\nVmSwap:\t{3:>8} kB\nThreads:\t{4}\n", uid, size * 4, here * 4, swap * 4, tasks::thread_count()));
-                out
-            }
-        }
-        "proc/uptime" => format!("{}.{:02} 0.00\n", ticks() / TIMER_HZ, ticks() % TIMER_HZ),
-        "proc/version" => String::from("Linux version 5.15.0 (My Rust OS, Linux programs layer)\n"),
-        "proc/cpuinfo" => (0..tasks::cores()).map(|i| format!("processor\t: {}\nmodel name\t: x86_64\n\n", i)).collect(),
-        "proc/loadavg" => String::from("0.00 0.00 0.00 1/1 1\n"),
-        "proc/mounts" | "proc/self/mounts" => String::from("/dev/root / ext4 rw,relatime 0 0\n"),
-        // การตั้งค่าเน็ตที่ไลบรารี C อ่านเอง (มีไฟล์จริงบนดิสก์ = ใช้ไฟล์นั้น)
-        "etc/resolv.conf" if !FS.lock().exists(path) => {
-            let ip = crate::net::dns_server()?;
-            // fe80::... ใช้ได้เฉพาะเมื่อบอกว่าการ์ดไหน
-            let text = format!("nameserver {}", ip);
-            text.clone() + if text.contains(" fe80:") { "%eth0\n" } else { "\n" }
-        }
-        "etc/hosts" if !FS.lock().exists(path) => String::from("127.0.0.1\tlocalhost myos\n::1\tlocalhost\n"),
-        "proc/self/cmdline" => state(|s| format!("{}\0", s.exe)),
-        _ => return None,
-    })
-}
-
 fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
     let path = match path_at(folder, name) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let path = if flags & 0x43 == 0 { command_file(&path).unwrap_or(path) } else { path };
-    if let Some(object) = special(&path) {
-        return add_fd(object, flags, 0);
-    }
+    let mut path = if flags & 0x43 == 0 { settle(path) } else { path };
     let access = flags & 3;
     let (readable, writable) = (access != 1, access == 1 || access == 2);
+    let mut text = None;
+    let mut made_up = false; // โฟลเดอร์ที่แต่งขึ้น (/proc, /dev)
+    for _ in 0..8 {
+        match proc::node(&path) {
+            None => break,
+            Some(Node::Link(..)) if flags & 0x20000 != 0 && flags & 0x20_0000 == 0 => return errno(FsError::Loop),
+            Some(Node::Link(_, Some(next))) => {
+                path = next;
+                continue;
+            }
+            Some(Node::Link(_, None)) => return -ENOENT,
+            Some(Node::Opened(object)) => match object {
+                Object::Folder { path: p, .. } => {
+                    path = p;
+                    continue;
+                }
+                Object::Pty(p, false) => return pty::open(p, flags),
+                Object::File(f) => return reopen(&f, flags),
+                Object::Socket(_) | Object::Unix(_) => return -ENXIO,
+                object => return add_fd(object, flags, 0),
+            },
+            Some(Node::Thing(_)) if flags & 0x10000 != 0 => return -ENOTDIR,
+            Some(Node::Thing(_)) if path == "dev/ptmx" => return pty::create(flags),
+            Some(Node::Thing(Object::Pty(p, _))) => return pty::open(p, flags),
+            Some(Node::Thing(object)) => return add_fd(object, flags, 0),
+            Some(Node::Folder(_)) => made_up = true,
+            // เขียนได้แค่ค่าที่เราไม่ได้ใช้ (บอกตรง ๆ ว่าไม่ได้สำหรับที่เหลือ)
+            Some(Node::Text(_)) if writable => return if path.ends_with("/oom_score_adj") || path.ends_with("/comm") { add_fd(Object::Null, flags, 0) } else { -EACCES },
+            Some(Node::Text(t)) => text = Some(t),
+        }
+        break;
+    }
     let (create, only_new, truncate) = (flags & 0x40 != 0, flags & 0x80 != 0, flags & 0x200 != 0);
     let (is_dir, exists) = {
         let fs = FS.lock();
@@ -1783,13 +1841,13 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
         if create && only_new && fs.exists(&path) {
             return -EEXIST;
         }
-        (path.is_empty() || special_folder(&path).is_some() || fs.is_dir(&path), fs.exists(&fs.real(&path, true)))
+        (path.is_empty() || made_up || fs.is_dir(&path), text.is_some() || fs.exists(&fs.real(&path, true)))
     };
     if is_dir {
         if writable || create {
             return -EISDIR;
         }
-        let allowed = if special_folder(&path).is_some() { Ok(()) } else { FS.lock().check(&path, fs::R) };
+        let allowed = if made_up { Ok(()) } else { FS.lock().check(&path, fs::R) };
         if let Err(e) = allowed {
             return errno(e);
         }
@@ -1799,7 +1857,7 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
         return if exists { -ENOTDIR } else { -ENOENT }; // O_DIRECTORY
     }
     // ท่อมีชื่อ / socket / device บนดิสก์
-    let special = if exists { FS.lock().stat(&path).ok().filter(|e| e.special != 0) } else { None };
+    let special = if exists && text.is_none() { FS.lock().stat(&path).ok().filter(|e| e.special != 0) } else { None };
     if let Some(e) = special {
         let want = if readable { fs::R } else { 0 } | if writable { fs::W } else { 0 };
         let allowed = FS.lock().check(&path, want);
@@ -1809,9 +1867,7 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
             _ => -ENXIO,
         };
     }
-    let mut text = None;
-    if let Some(t) = proc_file(&path) {
-        text = Some(t);
+    if text.is_some() {
     } else if !exists {
         if !create {
             return -ENOENT;
@@ -1849,6 +1905,33 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
         },
     };
     let file = File { path, handle: Arc::new(handle), pos: 0, readable, writable, append: flags & 0x400 != 0, seals: None };
+    add_fd(Object::File(Arc::new(SpinLock::new(file))), flags, 0)
+}
+
+// เปิดซ้ำจาก /proc/self/fd/N: ไฟล์เดิม ตำแหน่งใหม่ (ใช้ได้แม้ไฟล์ไม่มีชื่อแล้ว เช่น memfd)
+fn reopen(old: &Arc<SpinLock<File>>, flags: u64) -> i64 {
+    let (path, handle, seals) = { let f = old.lock(); (f.path.clone(), f.handle.clone(), f.seals.clone()) };
+    let (readable, writable) = (flags & 3 != 1, flags & 3 != 0);
+    let cred = tasks::cred();
+    let allowed = match handle.stat() {
+        Some(e) => {
+            let want = if readable { fs::R } else { 0 } | if writable { fs::W } else { 0 };
+            e.meta.allows(&cred, want)
+        }
+        None => { let f = old.lock(); (f.readable || !readable) && (f.writable || !writable) }
+    };
+    if !allowed {
+        return -EACCES;
+    }
+    if flags & 0x200 != 0 && writable {
+        if seals.as_ref().is_some_and(|s| s.load(Ordering::SeqCst) & (more::SEAL_SHRINK | more::SEAL_WRITE) != 0) {
+            return -EPERM;
+        }
+        if let Err(e) = handle.set_len(0) {
+            return errno(e);
+        }
+    }
+    let file = File { path, handle, pos: 0, readable, writable, append: flags & 0x400 != 0, seals };
     add_fd(Object::File(Arc::new(SpinLock::new(file))), flags, 0)
 }
 
@@ -1901,6 +1984,7 @@ fn read_bytes(fd: u64, object: Object, out: &mut [u8], at: Option<u64>) -> i64 {
         Object::Timer(t) => number(out, more::read_timer(fd, &t, is_nonblocking(fd))),
         Object::Signals(set) => more::read_signals(set.load(Ordering::SeqCst), out, is_nonblocking(fd)),
         Object::Epoll(_) | Object::Process(_) => -EINVAL,
+        Object::Pty(p, master) => p.read(fd, master, out),
         Object::Terminal => {
             let id = state(|s| s.terminal);
             let nonblocking = is_nonblocking(fd);
@@ -2006,7 +2090,7 @@ fn write_bytes(fd: u64, object: &Object, bytes: &[u8], at: Option<u64>) -> i64 {
                 return -EBADF;
             }
             let from = if f.append { None } else { Some(at.map_or(f.pos, |a| a as usize)) };
-            if let Some(seals) = f.seals.filter(|&s| s != 0) {
+            if let Some(seals) = f.sealed().filter(|&s| s != 0) {
                 let end = from.unwrap_or(f.handle.len()) + bytes.len();
                 if seals & (more::SEAL_WRITE | more::SEAL_FUTURE) != 0 || seals & more::SEAL_GROW != 0 && end > f.handle.len() {
                     return -EPERM;
@@ -2043,6 +2127,7 @@ fn write_bytes(fd: u64, object: &Object, bytes: &[u8], at: Option<u64>) -> i64 {
             8
         }
         Object::Epoll(_) | Object::Timer(_) | Object::Signals(_) | Object::Process(_) => -EINVAL,
+        Object::Pty(p, master) => p.write(fd, *master, bytes),
         Object::PipeWrite(pipe) | Object::PipeBoth(pipe) => {
             let nonblocking = is_nonblocking(fd);
             // ก้อนไม่เกิน 4096 ไบต์ต้องลงทีเดียวทั้งก้อน (สัญญาของ Unix): หลายโปรแกรมเขียนท่อเดียวกันแล้วบรรทัดไม่ปนกัน
@@ -2187,6 +2272,7 @@ struct Stat {
     links: u32,
     room: u64,
     times: [u32; 3], // atime, mtime, ctime
+    device: u64,     // ไฟล์อุปกรณ์: เป็นอุปกรณ์อะไร
 }
 
 // เลขประจำไฟล์ของสิ่งที่ไม่ได้อยู่ในระบบไฟล์ (/dev, /proc, ดิสก์ FAT): คำนวณจากชื่อ (ชื่อเดียวกันได้เลขเดิมเสมอ)
@@ -2196,19 +2282,22 @@ fn inode(path: &str) -> u64 {
 
 // follow = เจอทางลัด (symlink) ให้ดูของที่ปลายทาง ไม่ใช่ตัวทางลัด
 fn stat_path(path: &str, follow: bool) -> Result<Stat, i64> {
-    if let Some(real) = command_file(path) {
-        return stat_path(&real, follow);
-    }
+    let path = &*if follow { settle(String::from(path)) } else { command_file(path).unwrap_or_else(|| String::from(path)) };
     let now = crate::tls::unix_now() as u32;
-    let other = |mode, size| Ok(Stat { mode, size, uid: 0, gid: 0, inode: inode(path), links: 1, room: size, times: [now; 3] });
-    if special(path).is_some() {
-        return other(0o020666, 0);
-    }
-    if let Some(text) = proc_file(path) {
-        return other(0o100444, text.len() as u64);
-    }
-    if special_folder(path).is_some() {
-        return other(0o040755, 4096);
+    let (uid, gid) = if path.starts_with("proc/") { proc::owner_of(path) } else { (0, 0) };
+    let other = |mode, size| Ok(Stat { mode, size, uid, gid, inode: inode(path), links: 1, room: size, times: [now; 3], device: 0 });
+    match proc::node(path) {
+        None => {}
+        Some(Node::Text(text)) => return other(0o100444, text.len() as u64),
+        Some(Node::Folder(_)) => return other(0o040755, 4096),
+        Some(Node::Thing(o @ Object::Pty(..))) => return stat_object(o),
+        Some(Node::Thing(o)) => return other(0o020666, 0).map(|s| Stat { device: proc::device_number(&o, path), ..s }),
+        Some(Node::Link(text, to)) => return match to {
+            Some(to) if follow => stat_path(&to, true),
+            _ if follow => Err(-ENOENT),
+            _ => other(0o120777, text.len() as u64),
+        },
+        Some(Node::Opened(o)) => return if follow { stat_object(o) } else { other(0o120700, 64) },
     }
     let e = if follow { FS.lock().stat(path) } else { FS.lock().lstat(path) }.map_err(errno)?;
     Ok(stat_of(path, &e))
@@ -2222,12 +2311,17 @@ fn stat_of(path: &str, e: &fs::Entry) -> Stat {
         None => (0o100000, e.size as u64),
     };
     let inode = if e.id == 0 { inode(path) } else { e.id };
-    Stat { mode: kind | e.meta.mode as u32, size, uid: e.meta.uid, gid: e.meta.gid, inode, links: e.links, room: e.room, times: [e.atime, e.mtime, e.ctime] }
+    Stat { mode: kind | e.meta.mode as u32, size, uid: e.meta.uid, gid: e.meta.gid, inode, links: e.links, room: e.room, times: [e.atime, e.mtime, e.ctime], device: 0 }
 }
 
 fn stat_fd(fd: u64) -> Result<Stat, i64> {
-    let own = |mode, size, path: &str| Stat { mode, size, uid: tasks::cred().uid, gid: tasks::cred().gid, inode: inode(path), links: 1, room: size, times: [crate::tls::unix_now() as u32; 3] };
-    Ok(match object(fd).ok_or(-EBADF)? {
+    stat_object(object(fd).ok_or(-EBADF)?)
+}
+
+fn stat_object(object: Object) -> Result<Stat, i64> {
+    let own = |mode, size, path: &str| Stat { mode, size, uid: tasks::cred().uid, gid: tasks::cred().gid, inode: inode(path), links: 1, room: size, times: [crate::tls::unix_now() as u32; 3], device: 0 };
+    let device = proc::device_number(&object, "");
+    Ok(match object {
         Object::File(file) => {
             let (path, handle) = {
                 let f = file.lock();
@@ -2242,8 +2336,12 @@ fn stat_fd(fd: u64) -> Result<Stat, i64> {
             s
         }
         Object::Folder { path, .. } => stat_path(&path, true)?,
-        Object::Terminal => own(0o020620, 0, "dev/tty"),
-        Object::Null | Object::Zero | Object::Random | Object::Full => own(0o020666, 0, "dev/null"),
+        Object::Terminal => Stat { device, ..own(0o020620, 0, "dev/tty") },
+        Object::Pty(p, master) => {
+            let ((uid, gid), device) = p.about();
+            if master { Stat { device: 0x502, ..own(0o020666, 0, "dev/ptmx") } } else { Stat { uid, gid, device, ..own(0o020620, 0, &format!("dev/pts/{}", p.number)) } }
+        }
+        Object::Null | Object::Zero | Object::Random | Object::Full => Stat { device, uid: 0, gid: 0, ..own(0o020666, 0, "dev/null") },
         // เลขประจำตัวต่างกันทุกท่อ/socket: โปรแกรมใช้ดูว่า fd สองตัวเป็นของชิ้นเดียวกันไหม
         Object::PipeRead(p) | Object::PipeWrite(p) | Object::PipeBoth(p) => Stat { inode: Arc::as_ptr(&p) as u64 >> 4, ..own(0o010600, 0, "") },
         Object::Socket(s) => Stat { inode: Arc::as_ptr(&s) as u64 >> 4, ..own(0o140777, 0, "") },
@@ -2265,6 +2363,7 @@ fn put_stat(address: u64, s: Result<Stat, i64>) -> i64 {
     set(24, &s.mode.to_le_bytes());
     set(28, &s.uid.to_le_bytes());
     set(32, &s.gid.to_le_bytes());
+    set(40, &s.device.to_le_bytes());
     set(48, &s.size.to_le_bytes());
     set(56, &4096u64.to_le_bytes());
     set(64, &s.room.div_ceil(512).to_le_bytes());
@@ -2294,6 +2393,9 @@ fn put_statx(address: u64, s: Result<Stat, i64>) -> i64 {
     for (at, t) in [(64, a), (80, c), (96, c), (112, m)] {
         set(at, &(t as u64).to_le_bytes());
     }
+    set(128, &((s.device >> 8) as u32).to_le_bytes());
+    set(132, &((s.device & 0xFF) as u32).to_le_bytes());
+    set(140, &1u32.to_le_bytes()); // เลขดิสก์ (ตรงกับ st_dev = 1 ใน put_stat)
     put(address, &b)
 }
 
@@ -2310,8 +2412,10 @@ fn list_folder(fd: u64, address: u64, room: u64) -> i64 {
     let mut list = at.lock();
     if list.at == 0 {
         let mut names = alloc::vec![(String::from("."), 4, 0), (String::from(".."), 4, 0)];
-        names.extend(special_folder(&path).unwrap_or(&[]).iter().map(|n| (String::from(*n), if path == "dev" { 2 } else { 8 }, 0)));
-        names.extend(FS.lock().list_dir(&path).into_iter().map(|e| (e.name, if e.link.is_some() { 10 } else if e.is_dir { 4 } else { 8 }, e.id)));
+        if let Some(Node::Folder(list)) = proc::node(&path) {
+            names.extend(list.into_iter().map(|(n, kind)| (n, kind, 0)));
+        }
+        names.extend(FS.lock().list_dir(&path).into_iter().map(|e| (e.name, if e.link.is_some() { 10 } else if e.is_dir { 4 } else if e.special != 0 { (e.special >> 12) as u8 } else { 8 }, e.id)));
         list.names = names;
     }
     let mut out = Vec::new();
@@ -2347,10 +2451,16 @@ fn access(folder: u64, name: u64, mode: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if path.is_empty() || special_folder(&path).is_some() || special(&path).is_some() || proc_file(&path).is_some() {
+    let path = settle(path);
+    match proc::node(&path) {
+        None => {}
+        Some(Node::Text(_)) => return if mode & 3 != 0 { -EACCES } else { 0 },
+        Some(Node::Link(_, None)) => return -ENOENT,
+        Some(_) => return 0,
+    }
+    if path.is_empty() && mode & 2 == 0 {
         return 0;
     }
-    let path = command_file(&path).unwrap_or(path);
     let fs = FS.lock();
     if let Err(e) = fs.stat(&path) {
         return errno(e);
@@ -2361,6 +2471,7 @@ fn access(folder: u64, name: u64, mode: u64) -> i64 {
 fn control(fd: u64, request: u64, argument: u64) -> i64 {
     match (object(fd), request) {
         (None, _) => -EBADF,
+        (Some(Object::Pty(p, master)), _) if !matches!(request, 0x5421 | 0x5450 | 0x5451) => p.control(master, request, argument),
         // FIONBIO: ไม่ต้องรอเวลาอ่าน/เขียน
         (Some(_), 0x5421) => match user_slice(argument, 4).and_then(|b| u32_at(&b, 0)) {
             Some(on) => {
@@ -2552,7 +2663,7 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
                 if !f.readable || shared && allowed & WRITE != 0 && !f.writable {
                     return -EACCES;
                 }
-                if shared && allowed & WRITE != 0 && f.seals.is_some_and(|s| s & (more::SEAL_WRITE | more::SEAL_FUTURE) != 0) {
+                if shared && allowed & WRITE != 0 && f.sealed().is_some_and(|s| s & (more::SEAL_WRITE | more::SEAL_FUTURE) != 0) {
                     return -EPERM;
                 }
                 if shared && allowed & WRITE != 0 && !f.handle.can_share() {
@@ -2570,6 +2681,9 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
         let start = if fixed {
             if hint % PAGE != 0 || !in_user(hint, length) {
                 return Err(-EINVAL);
+            }
+            if hint < USER_BASE && !m.has_low() {
+                return Err(-ENOMEM); // ช่วงล่างมีเฉพาะโปรแกรมแบบที่อยู่ตายตัว
             }
             if flags & 0x10_0000 != 0 && m.regions.range(..hint + length).next_back().is_some_and(|(_, r)| r.end > hint) {
                 return Err(-EEXIST); // MAP_FIXED_NOREPLACE
@@ -2871,7 +2985,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         319 => match fs::open_nameless() {
             // memfd_create: ไฟล์ที่ไม่มีชื่อ ใช้เป็นหน่วยความจำร่วม
             Ok(h) => {
-                let seals = Some(if b & 2 != 0 { 0 } else { more::SEAL_SEAL }); // MFD_ALLOW_SEALING
+                let seals = Some(Arc::new(AtomicU32::new(if b & 2 != 0 { 0 } else { more::SEAL_SEAL }))); // MFD_ALLOW_SEALING
                 let file = File { path: String::from("memfd"), handle: Arc::new(h), pos: 0, readable: true, writable: true, append: false, seals };
                 add_fd(Object::File(Arc::new(SpinLock::new(file))), if b & 1 != 0 { 0x80002 } else { 2 }, 0)
             }
@@ -2880,6 +2994,8 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         // xattr (ข้อมูลเสริมติดไฟล์): เรายังไม่เก็บ ตอบแบบระบบไฟล์ที่ไม่มี โปรแกรมจะข้ามไปเอง
         194..=196 => 0,
         188..=193 | 197..=199 => -95, // EOPNOTSUPP
+        // sync_file_range: "เริ่มเขียนช่วงนี้ลงดิสก์ได้แล้ว" งานบันทึกของเราทำเองทุก 0.2 วินาทีอยู่แล้ว
+        277 => if object(a).is_some() { 0 } else { -EBADF },
         74 | 75 | 162 | 306 => {
             // fsync fdatasync sync syncfs: กลับมาเมื่อลงดิสก์แล้วจริง
             if let (74 | 75, Some(Object::File(file))) = (number, object(a)) {
@@ -2975,7 +3091,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
                     if !f.writable {
                         return -EINVAL;
                     }
-                    let (handle, seals) = (f.handle.clone(), f.seals.unwrap_or(0));
+                    let (handle, seals) = (f.handle.clone(), f.sealed().unwrap_or(0));
                     drop(f);
                     if seals & more::SEAL_GROW != 0 && b as usize > handle.len() || seals & more::SEAL_SHRINK != 0 && (b as usize) < handle.len() {
                         return -EPERM;
@@ -2987,7 +3103,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             }
         }
         79 => {
-            let text = state(|s| format!("/{}\0", s.cwd));
+            let text = state(|s| format!("/{}\0", seen(&s.root, &s.cwd)));
             if text.len() as u64 > b {
                 return -ERANGE;
             }
@@ -3018,18 +3134,27 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         267 => read_link(a, b, c, d),
         90 => path(HERE, a, &|p| simple(FS.lock().chmod(p, b as u16 & 0o7777))),
         268 => path(a, b, &|p| simple(FS.lock().chmod(p, c as u16 & 0o7777))),
-        91 => match object(a) {
-            Some(Object::File(file)) => {
-                let p = file.lock().path.clone();
-                simple(FS.lock().chmod(&p, b as u16 & 0o7777))
+        91 | 93 => {
+            // fchmod / fchown: ที่ fd (ไฟล์ที่ไม่มีชื่อแล้วไม่มีผลกับใคร)
+            let path = match object(a) {
+                Some(Object::File(file)) => file.lock().path.clone(),
+                Some(Object::Folder { path, .. }) => path,
+                Some(_) => return 0,
+                None => return -EBADF,
+            };
+            if path.is_empty() || !FS.lock().exists(&path) {
+                return 0;
             }
-            Some(_) => 0,
-            None => -EBADF,
-        },
+            if number == 93 { change_owner(&path, b, c) } else { simple(FS.lock().chmod(&path, b as u16 & 0o7777)) }
+        }
         92 => path(HERE, a, &|p| change_owner(p, b, c)),
         // lchown / AT_SYMLINK_NOFOLLOW: เจ้าของของตัวทางลัดไม่มีผลอะไร ข้ามไป
         94 | 260 if path_at(if number == 94 { HERE } else { a }, if number == 94 { a } else { b }).is_ok_and(|p| (number == 94 || e & 0x100 != 0) && FS.lock().read_link(&p).is_ok()) => 0,
         94 => path(HERE, a, &|p| change_owner(p, b, c)),
+        // fchownat ที่ fd เลย: ชื่อว่าง + AT_EMPTY_PATH
+        260 if e & 0x1000 != 0 && text_at(b).is_ok_and(|t| t.is_empty()) => handle(93, a, c, d, 0, 0, 0),
+        452 if d & 0x1000 != 0 && text_at(b).is_ok_and(|t| t.is_empty()) => handle(91, a, c, 0, 0, 0, 0),
+        452 => path(a, b, &|p| simple(FS.lock().chmod(p, c as u16 & 0o7777))), // fchmodat2
         260 => path(a, b, &|p| change_owner(p, c, d)),
         95 => state(|s| core::mem::replace(&mut s.umask, a as u16 & 0o777)) as i64,
         96 => {
@@ -3052,14 +3177,6 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             out[104..108].copy_from_slice(&1u32.to_le_bytes()); // หน่วยของตัวเลขข้างบน = 1 ไบต์
             put(a, &out)
         }
-        102 | 107 => tasks::cred().uid as i64,
-        104 | 108 => tasks::cred().gid as i64,
-        118 | 120 => {
-            let id = if number == 118 { tasks::cred().uid } else { tasks::cred().gid };
-            if [a, b, c].into_iter().any(|p| put(p, &id.to_le_bytes()) < 0) { -EFAULT } else { 0 }
-        }
-        105 | 106 | 113 | 114 | 117 | 119 => -EPERM, // เปลี่ยนตัวตน: ใช้ su/sudo ของ OS แทน
-        115 => 0,
         109 => {
             // setpgid(pid, กลุ่ม) 0 = ตัวเอง
             let me = tasks::current_process();
@@ -3076,10 +3193,17 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         111 => state(|s| s.group) as i64,
         121 => STATES.lock().iter().find(|s| if a == 0 { s.pid == tasks::current_process() } else { s.pid == a as u32 }).map_or(-ESRCH, |s| s.group as i64),
         112 => state(|s| {
-            s.group = s.pid;
+            // setsid: เริ่ม session ใหม่ ไม่มีเทอร์มินัลประจำจนกว่าจะเปิด
+            if s.group == s.pid && s.session == s.pid {
+                return -EPERM;
+            }
+            (s.group, s.session, s.pty) = (s.pid, s.pid, None);
             s.pid as i64
         }),
-        124 => state(|s| s.terminal) as i64,
+        124 => {
+            let me = tasks::current_process();
+            STATES.lock().iter().find(|s| s.pid == if a == 0 { me } else { a as u32 }).map_or(-ESRCH, |s| s.session as i64)
+        }
         137 | 138 => {
             // statfs: ขนาดดิสก์ (หน่วย 4096)
             let (used, capacity) = crate::storage::info().map_or((0, 64 << 20), |d| (d.used as u64, d.capacity as u64));
@@ -3149,8 +3273,14 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
 }
 
 fn change_folder(path: &str) -> i64 {
+    let mut path = settle(String::from(path));
+    while let Some(Node::Link(_, Some(to))) = proc::node(&path) {
+        path = to;
+    }
+    let path = &*path;
+    let made_up = matches!(proc::node(path), Some(Node::Folder(_)));
     let fs = FS.lock();
-    if !path.is_empty() && special_folder(path).is_none() {
+    if !path.is_empty() && !made_up {
         match fs.stat(path) {
             Ok(e) if !e.is_dir => return -ENOTDIR,
             Ok(_) => {}
@@ -3237,11 +3367,18 @@ fn rename(from_folder: u64, from: u64, to_folder: u64, to: u64, flags: u64) -> i
 
 fn read_link(folder: u64, name: u64, out: u64, room: u64) -> i64 {
     let text = match path_at(folder, name) {
-        Ok(p) if p == "proc/self/exe" => state(|s| format!("/{}", s.exe)),
-        Ok(p) => match FS.lock().read_link(&p) {
-            Ok(target) => target,
-            Err(FsError::InvalidName) => return -EINVAL, // มีอยู่ แต่ไม่ใช่ลิงก์
-            Err(e) => return errno(e),
+        Ok(p) => match proc::node(&p) {
+            Some(Node::Link(text, _)) => text,
+            Some(Node::Opened(object)) => proc::describe(&object),
+            Some(_) => return -EINVAL,
+            None => {
+                let found = FS.lock().read_link(&p);
+                match found {
+                    Ok(target) => target,
+                    Err(FsError::InvalidName) => return -EINVAL, // มีอยู่ แต่ไม่ใช่ลิงก์
+                    Err(e) => return errno(e),
+                }
+            }
         },
         Err(e) => return e,
     };
@@ -3299,7 +3436,7 @@ fn set_times(folder: u64, name: u64, times: u64, flags: u64, unit: u64) -> i64 {
             Err(e) => return e,
         }
     };
-    if path.is_empty() && name == 0 || special(&path).is_some() || fs::is_mounted(&path) {
+    if path.is_empty() && name == 0 || proc::node(&path).is_some() || fs::is_mounted(&path) {
         return 0;
     }
     simple(FS.lock().set_times(&path, set[0], set[1], flags & 0x100 == 0))

@@ -116,6 +116,26 @@ isr_common:
     push r13
     push r14
     push r15
+    // เราอยู่ฝั่ง MIRROR: โปรแกรมแบบที่อยู่ตายตัวใช้ช่วงล่างของที่อยู่เอง ตารางหน้าตอนมันทำงานจึงไม่มีเคอร์เนลที่ที่อยู่ปกติ
+    // มาจาก ring 3 (หรือพลาดระหว่างกำลังกลับไป: rip อยู่ฝั่ง MIRROR = ติดลบ) ให้ใช้ตารางของเคอร์เนลก่อน แล้วย้ายมาที่อยู่ปกติ
+    test byte ptr [rsp + 144], 3
+    jnz .Lfrom_program
+    cmp dword ptr [rsp + 140], 0
+    jns .Lkernel_tables
+.Lfrom_program:
+    swapgs
+    mov rax, gs:[24]
+    swapgs
+    test rax, rax
+    jz .Lkernel_tables
+    mov cr3, rax
+.Lkernel_tables:
+    movabs rcx, 0xFFFF800000000000
+    lea rax, [rip + .Lusual_place]
+    sub rax, rcx
+    sub rsp, rcx
+    jmp rax
+.Lusual_place:
     cmp byte ptr [rip + use_smap], 0
     je .Lno_smap
     clac                    // โปรแกรมหรือโค้ดที่ถูกขัดอาจเปิดประตูไปแรมของโปรแกรมไว้ handler ไม่ได้ขอ (vm.rs, SMAP)
@@ -156,6 +176,22 @@ isr_common:
 .Lrestore_old:
     fxrstor [rsp]
 .Lrestored:
+    // กลับไปโปรแกรมที่ใช้ช่วงล่างเอง: ย้ายไปฝั่ง MIRROR ก่อน แล้วค่อยเปลี่ยนเป็นตารางหน้าของมัน
+    test byte ptr [rbp + 144], 3
+    jz .Lleave
+    swapgs
+    mov rax, gs:[16]
+    swapgs
+    test rax, rax
+    jz .Lleave
+    movabs rcx, 0xFFFF800000000000
+    add rbp, rcx
+    lea rdx, [rip + .Lmirrored]
+    add rdx, rcx
+    jmp rdx
+.Lmirrored:
+    mov cr3, rax
+.Lleave:
     mov rsp, rbp
     pop r15
     pop r14
@@ -206,6 +242,8 @@ isr_table:
 "#
 );
 
+use crate::vm::MIRROR; // ตรงกับตัวเลข 0xFFFF800000000000 ใน assembly ข้างบน
+
 const STUB_COUNT: usize = 64; // 0-31 exception, 32-47 อุปกรณ์ผ่าน PIC, 48 = ยก CPU, 49-63 = Local APIC (apic.rs)
 
 // extern = "มีของชิ้นนี้อยู่ที่อื่น (ใน assembly) ตัวลิงก์จะหาให้"
@@ -218,19 +256,29 @@ extern "C" {
 pub const SYSCALL_VECTOR: u64 = 0x80;
 pub const LINUX_VECTOR: u64 = 0x81; // ไม่ใช่ interrupt จริง: เลขที่ linux_syscall_entry ใส่ให้
 
-// ข้อมูลประจำคอร์ที่ gs ชี้: [stack ของ interrupt, ที่พัก rsp ของโปรแกรม]
-static mut PER_CPU: [[u64; 2]; crate::gdt::MAX_CPUS] = [[0; 2]; crate::gdt::MAX_CPUS];
+// ข้อมูลประจำคอร์ที่ gs ชี้: [stack ของ interrupt, ที่พัก rsp ของโปรแกรม, ตารางหน้าตอนโปรแกรมทำงาน, ตารางหน้าของเคอร์เนล]
+// สองช่องหลังเป็น 0 เมื่องานที่คอร์นี้ทำอยู่ใช้ตารางเดียวกันทั้งสองฝั่ง (โปรแกรมทั่วไป)
+static mut PER_CPU: [[u64; 4]; crate::gdt::MAX_CPUS] = [[0; 4]; crate::gdt::MAX_CPUS];
+
+// คอร์นี้เปลี่ยนไปทำงานที่ใช้ตารางหน้าคู่นี้ (เรียกตอนปิด interrupt)
+pub fn set_tables(low: u64, kernel: u64) {
+    let cpu = crate::gdt::cpu_id();
+    unsafe {
+        PER_CPU[cpu][2] = low;
+        PER_CPU[cpu][3] = if low != 0 { kernel } else { 0 };
+    }
+}
 
 // เปิดคำสั่ง syscall บนคอร์นี้ (ทุกคอร์ต้องทำเอง: MSR เป็นของใครของมัน)
 pub fn enable_syscall(cpu: usize, stack_top: u64) {
     use crate::apic::{read_msr, write_msr};
     unsafe {
         PER_CPU[cpu][0] = stack_top;
-        write_msr(0xC000_0102, &raw const PER_CPU[cpu] as u64); // KERNEL_GS_BASE
+        write_msr(0xC000_0102, &raw const PER_CPU[cpu] as u64 + MIRROR); // KERNEL_GS_BASE
         write_msr(0xC000_0101, 0);
     }
     write_msr(0xC000_0081, (crate::gdt::CODE_SELECTOR as u64) << 32); // STAR: segment ตอนเข้าเคอร์เนล
-    write_msr(0xC000_0082, linux_syscall_entry as *const () as u64); // LSTAR: กระโดดไปไหน
+    write_msr(0xC000_0082, linux_syscall_entry as *const () as u64 + MIRROR); // LSTAR: กระโดดไปไหน
     write_msr(0xC000_0084, 0x4_7700); // SFMASK: ล้าง interrupt, trap, direction, nested, alignment check
     write_msr(0xC000_0080, read_msr(0xC000_0080) | 1); // EFER.SCE
 }
@@ -306,10 +354,10 @@ pub fn init() {
         for i in 0..STUB_COUNT {
             // double fault (8) ใช้ stack ของตัวเอง ที่เหลือใช้ stack interrupt ร่วมกัน
             let ist = if i == 8 { IST_DOUBLE_FAULT } else { IST_INTERRUPTS };
-            (*idt)[i] = IdtEntry::new((*table)[i], ist);
+            (*idt)[i] = IdtEntry::new((*table)[i] + MIRROR, ist);
         }
         // system call: 0xEE = เหมือน 0x8E แต่ DPL 3 (โปรแกรม ring 3 สั่ง int 0x80 ได้ ช่องอื่นสั่งแล้วโดน exception)
-        let mut syscall = IdtEntry::new(isr_stub_128 as *const () as u64, IST_INTERRUPTS);
+        let mut syscall = IdtEntry::new(isr_stub_128 as *const () as u64 + MIRROR, IST_INTERRUPTS);
         syscall.type_attr = 0xEE;
         (*idt)[SYSCALL_VECTOR as usize] = syscall;
     }
@@ -319,7 +367,7 @@ pub fn init() {
 // ให้คอร์ที่เรียกใช้ตาราง interrupt นี้ (ตารางเดียวใช้ร่วมทุกคอร์)
 pub fn load() {
     unsafe {
-        let pointer = TablePointer { limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16, base: &raw const IDT as u64 };
+        let pointer = TablePointer { limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16, base: &raw const IDT as u64 + MIRROR };
         asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
     }
 }

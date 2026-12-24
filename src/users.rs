@@ -21,7 +21,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha512};
 
-pub const MAX_GROUPS: usize = 8;
+pub const MAX_GROUPS: usize = 32;
 pub const SUDO_GROUP: &str = "sudo"; // สมาชิกกลุ่มนี้ใช้ sudo ได้ (แบบ Debian/Ubuntu)
 pub const MAX_PASSWORD: usize = 64;
 const ROUNDS: u32 = 50_000;
@@ -33,15 +33,31 @@ pub struct Cred {
     pub gid: u32, // กลุ่มหลัก: ไฟล์ใหม่ได้กลุ่มนี้
     groups: [u32; MAX_GROUPS],
     count: u8,
+    pub root: u8, // มองระบบไฟล์จากรากไหน (0 = รากจริง, n = รากแยกอันที่ n ใน fs.rs แบบ chroot)
 }
 
 impl Cred {
-    pub const ROOT: Cred = Cred { uid: 0, gid: 0, groups: [0; MAX_GROUPS], count: 0 };
+    pub const ROOT: Cred = Cred { uid: 0, gid: 0, groups: [0; MAX_GROUPS], count: 0, root: 0 };
     // ยังไม่มีใครล็อกอิน: ไม่มีสิทธิ์พิเศษใด ๆ
-    pub const NOBODY: Cred = Cred { uid: 65534, gid: 65534, groups: [0; MAX_GROUPS], count: 0 };
+    pub const NOBODY: Cred = Cred { uid: 65534, gid: 65534, groups: [0; MAX_GROUPS], count: 0, root: 0 };
 
     pub fn in_group(&self, gid: u32) -> bool {
         self.gid == gid || self.groups[..self.count as usize].contains(&gid)
+    }
+
+    // กลุ่มเสริม
+    pub fn groups(&self) -> &[u32] {
+        &self.groups[..self.count as usize]
+    }
+
+    // false = มากเกินที่เก็บได้
+    pub fn set_groups(&mut self, new: &[u32]) -> bool {
+        if new.len() > MAX_GROUPS {
+            return false;
+        }
+        self.groups[..new.len()].copy_from_slice(new);
+        self.count = new.len() as u8;
+        true
     }
 
     pub fn is_root(&self) -> bool {
@@ -133,7 +149,7 @@ pub fn groups_of(user: &User) -> Vec<(String, u32)> {
 }
 
 pub fn cred_of(user: &User) -> Cred {
-    let mut cred = Cred { uid: user.uid, gid: user.gid, groups: [0; MAX_GROUPS], count: 0 };
+    let mut cred = Cred { uid: user.uid, gid: user.gid, groups: [0; MAX_GROUPS], count: 0, root: 0 };
     for (_, gid) in groups_of(user).into_iter().skip(1).take(MAX_GROUPS) {
         cred.groups[cred.count as usize] = gid;
         cred.count += 1;

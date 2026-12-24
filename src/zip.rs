@@ -243,6 +243,41 @@ pub fn unpack(src: &dyn Source, item: &Item, out: &mut dyn FnMut(&[u8]) -> Res<(
     Ok(())
 }
 
+// ไฟล์ .gz: หัวสั้น ๆ + DEFLATE + CRC และขนาดท้ายไฟล์
+pub fn gunzip(src: &dyn Source, out: &mut dyn FnMut(&[u8]) -> Res<()>) -> Res<()> {
+    let damaged = || String::from("the file is damaged");
+    let size = src.size();
+    if size < 18 {
+        return Err(damaged());
+    }
+    let mut head = vec![0u8; size.min(4096) as usize];
+    src.read(0, &mut head)?;
+    if !head.starts_with(&[0x1F, 0x8B, 8]) {
+        return Err(String::from("not a .gz file"));
+    }
+    let flags = head[3];
+    let mut at = 10;
+    if flags & 4 != 0 {
+        at += 2 + u16_at(&head, at) as usize;
+    }
+    for _ in 0..(flags >> 3 & 1) + (flags >> 4 & 1) {
+        // ชื่อไฟล์เดิม, หมายเหตุ: จบด้วย \0
+        at += head.get(at..).and_then(|h| h.iter().position(|&b| b == 0)).ok_or_else(damaged)? + 1;
+    }
+    at += (flags >> 1 & 1) as usize * 2;
+    let mut tail = [0u8; 8];
+    src.read(size - 8, &mut tail)?;
+    let (mut crc, mut made) = (Crc::new(), 0u64);
+    let mut input = Input { src, at: at as u64, end: size - 8, buffer: Vec::new(), pos: 0, hold: 0, count: 0 };
+    inflate(&mut input, &mut |data| {
+        crc.add(data);
+        made += data.len() as u64;
+        out(data)
+    })
+    .map_err(|e| if e.is_empty() { damaged() } else { e })?;
+    if crc.get() != u32_at(&tail, 0) || made as u32 != u32_at(&tail, 4) { Err(damaged()) } else { Ok(()) }
+}
+
 struct Input<'a> {
     src: &'a dyn Source,
     at: u64,

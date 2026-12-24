@@ -56,7 +56,7 @@ impl Meta {
     }
 
     // คนนี้ทำสิ่งที่ขอ (R/W/X รวมกันได้) ได้ไหม ดูแค่ชุดแรกที่ตรง: เจ้าของ → กลุ่ม → คนอื่น (กติกาของ Unix)
-    fn allows(&self, cred: &Cred, want: u16) -> bool {
+    pub fn allows(&self, cred: &Cred, want: u16) -> bool {
         if cred.uid == 0 {
             // root ผ่านทุกอย่าง ยกเว้นรันไฟล์ที่ไม่มีใครรันได้เลย
             return want & X == 0 || self.mode & 0o111 != 0;
@@ -152,6 +152,15 @@ pub fn base_name(path: &str) -> &str {
 // ต่อชื่อเข้ากับโฟลเดอร์
 pub fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() { String::from(name) } else { alloc::format!("{}/{}", dir, name) }
+}
+
+// โฟลเดอร์ที่รากแยก (chroot) ใช้ร่วมกับระบบจริง: บ้านของผู้ใช้, ดิสก์ USB, ที่ชั่วคราว (ที่วาง socket คุยกัน) และของที่เคอร์เนลแต่งขึ้น
+pub fn is_shared(path: &str) -> bool {
+    match path.split('/').next().unwrap_or("") {
+        "proc" | "dev" | "sys" | "home" | "tmp" => true,
+        "mnt" => !crate::fat::names().is_empty(), // ไม่มีดิสก์เสียบอยู่ = ใช้โฟลเดอร์ว่างของห้องนั้นเอง
+        _ => false,
+    }
 }
 
 // แปลงสิ่งที่ผู้ใช้พิมพ์เป็น path เต็ม: "/" นำหน้า = เริ่มจากราก ไม่งั้นเริ่มจาก cwd
@@ -368,6 +377,7 @@ pub struct Usage {
 pub struct RamFs {
     nodes: BTreeMap<Id, Node>,
     next: Id,
+    roots: Vec<String>, // รากแยก (chroot) ที่เคยเปิดใช้ เช่น "debian": ลิงก์ข้างในที่ขึ้นต้นด้วย / หมายถึงรากนี้
     links: usize, // มี symlink กี่อัน (0 = ไม่ต้องเสียเวลาหาลิงก์ใน path)
     // สิ่งที่ยังไม่ได้บันทึกลงดิสก์
     dirty: BTreeSet<Id>,
@@ -501,6 +511,7 @@ impl RamFs {
             nodes: BTreeMap::new(),
             next: 1 << 32,
             links: 0,
+            roots: Vec::new(),
             dirty: BTreeSet::new(),
             names: BTreeSet::new(),
             dead: Vec::new(),
@@ -1128,12 +1139,19 @@ impl RamFs {
         if self.links == 0 {
             return Cow::Borrowed(path);
         }
+        let root = self.root_of(path);
         let mut done = String::new();
         let mut todo: Vec<String> = path.split('/').rev().filter(|p| !p.is_empty()).map(String::from).collect();
         let mut left = 40; // ลิงก์ชี้วนกันเอง: เลิกตาม
         while let Some(part) = todo.pop() {
             if part == ".." {
-                done.truncate(parent(&done).len());
+                // ขึ้นไปได้ไม่เกินรากของตัวเอง ของที่ใช้ร่วมกับข้างนอก (/home) อยู่ใต้รากของคนที่ดูอยู่
+                if done != root {
+                    done.truncate(parent(&done).len());
+                }
+                if done.is_empty() {
+                    done.push_str(root);
+                }
                 continue;
             }
             let next = join(&done, &part);
@@ -1143,6 +1161,9 @@ impl RamFs {
                         left -= 1;
                         if target.starts_with('/') {
                             done.clear();
+                            if !is_shared(target.trim_start_matches('/')) {
+                                done.push_str(root);
+                            }
                         }
                         todo.extend(target.split('/').rev().filter(|p| !p.is_empty() && *p != ".").map(String::from));
                         continue;
@@ -1152,6 +1173,33 @@ impl RamFs {
             done = next;
         }
         Cow::Owned(done)
+    }
+
+    // path นี้อยู่ใต้รากไหน: ของในโฟลเดอร์ debian ใช้ราก debian ไม่ว่าใครเป็นคนดู นอกนั้นใช้รากของคนที่ดู
+    fn root_of(&self, path: &str) -> &str {
+        if self.roots.is_empty() {
+            return "";
+        }
+        let inside = self.roots.iter().find(|r| path.strip_prefix(r.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
+        inside.map_or_else(|| self.root_name(cred().root), |r| r)
+    }
+
+    pub fn root_name(&self, number: u8) -> &str {
+        (number as usize).checked_sub(1).and_then(|i| self.roots.get(i)).map_or("", |r| r)
+    }
+
+    // ใช้โฟลเดอร์นี้เป็นรากแยก คืนหมายเลข (0 = รากจริง) None = เต็ม
+    pub fn add_root(&mut self, path: &str) -> Option<u8> {
+        if path.is_empty() {
+            return Some(0);
+        }
+        let at = self.roots.iter().position(|r| r == path).or_else(|| {
+            (self.roots.len() < 200).then(|| {
+                self.roots.push(String::from(path));
+                self.roots.len() - 1
+            })
+        })?;
+        Some(at as u8 + 1)
     }
 
     fn has_dir(&self, path: &str) -> bool {

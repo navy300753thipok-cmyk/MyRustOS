@@ -30,6 +30,15 @@ fn cr3() -> u64 {
     value & ADDRESS
 }
 
+// ให้หน่วยความจำของเคอร์เนลทั้งหมดมีที่อยู่ที่สองที่ MIRROR (ตารางชุดเดียวกัน จึงเห็นตรงกันเสมอ) ต้องเรียกก่อน gdt::init
+// ทางเข้า/ออก ring 3 (interrupts.rs) อยู่ฝั่งนี้: โปรแกรมที่ใช้ช่วงล่างเองเอาที่อยู่ปกติของเคอร์เนลไปใช้แล้ว
+pub fn mirror() {
+    unsafe {
+        let p4 = cr3() as *mut u64;
+        *p4.add((crate::vm::MIRROR >> 39) as usize & 0x1FF) = *p4;
+    }
+}
+
 // ตารางชั้นถัดไปของช่อง entry (ยังไม่มี = สร้างใหม่ว่าง ๆ)
 fn next_table(entry: &mut u64) -> *mut u64 {
     if *entry & PRESENT == 0 {
