@@ -115,6 +115,10 @@ mod bt_hid;
 mod bt_host;
 mod bt_audio;
 mod sbc;
+mod virgl;
+mod virtio;
+mod virtio_gpu;
+mod virtio_input;
 mod vm;
 mod swap;
 mod hda;
@@ -270,7 +274,7 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
         None
     };
 
-    if let Some(screen) = screen {
+    if let Some(screen) = display::start(screen) {
         vga::disable_text_mode(); // จอเป็นกราฟิกแล้ว ข้อความแบบเก่าออกได้แค่ serial
         run_desktop(screen); // ไม่กลับมาอีก
     }
@@ -343,7 +347,7 @@ pub extern "C" fn kernel_main(multiboot_info: usize, magic: u32) -> ! {
 // ---------- desktop แบบกราฟิก ----------
 // -> ! = ฟังก์ชันนี้ไม่มีวันจบ (วนรับเหตุการณ์ไปตลอด)
 fn run_desktop(mut screen: Screen) -> ! {
-    display::init(screen.width(), screen.height());
+    virtio_input::init();
     let mouse_ok = ps2::init_mouse();
     serial_println!(
         "mouse: {}",
@@ -397,20 +401,24 @@ fn run_desktop(mut screen: Screen) -> ! {
             }
         }
 
+        // เมาส์ของเครื่องเสมือนที่บอกตำแหน่งตรง ๆ
+        virtio_input::poll(|monitor, x, y, wheel, buttons| desktop.mouse_at(monitor, x, y, wheel, buttons));
+
         // ดูนาฬิกา 10 ครั้งต่อวินาที (วัดจากจำนวน timer interrupt ไม่ใช่นับรอบ loop แล้ว)
         let now = pic::ticks();
         if now - last_clock_check >= pic::TIMER_HZ / 10 {
             last_clock_check = now;
             desktop.tick();
+            display::watch();
         }
 
         // ให้แอปที่เคลื่อนไหวเอง (นาฬิกา กราฟ) ขยับตามเวลา
         desktop.animate(now);
 
-        // มีคนเลือกความละเอียดใหม่ (Settings > Display หรือค่าที่จำไว้ตอนล็อกอิน)
-        if let Some((width, height)) = display::take_request() {
-            screen = screen.resized(width, height);
-            desktop.screen_resized(width, height);
+        // มีคนเลือกความละเอียดใหม่ (Settings > Display หรือค่าที่จำไว้ตอนล็อกอิน) หรือเสียบ/ถอดจอ
+        if let Some((new_screen, layout)) = display::update(&screen) {
+            screen = new_screen;
+            desktop.screen_resized(layout);
         }
         desktop.present(&screen);
         if let Some(area) = desktop.take_shot() {

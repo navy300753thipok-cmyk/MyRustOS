@@ -18,6 +18,7 @@ use crate::video::{self, Video};
 use crate::login::Login;
 use crate::users::{self, User};
 use crate::usergfx::{self, UserWin};
+use crate::virtio_gpu;
 use crate::editor::{self, Editor};
 use crate::framebuffer::Screen;
 use crate::files::{self, Files};
@@ -524,6 +525,8 @@ pub struct Desktop {
     start_found: Vec<Found>,
     start_pick: usize, // แถวที่ Enter จะเปิด
     clock: Option<DateTime>,
+    second: Option<Rect>,     // จอที่สอง ต่อทางขวาของจอหลัก (width, height = จอหลัก ที่มีแถบเมนูกับ Dock)
+    card_pointer: Option<(Cursor, i32, i32)>, // การ์ดจอวาดลูกศรให้อยู่: รูปและตำแหน่งที่บอกมันล่าสุด
     dirty: Rect,
     opened: i32, // นับหน้าต่างที่เคยเปิด ใช้วางหน้าต่างใหม่แบบเหลื่อมกัน
     last_title_click: Option<(usize, u64)>,  // คลิกแถบชื่อล่าสุด: ดับเบิลคลิก = ขยาย/คืนขนาด
@@ -616,6 +619,8 @@ impl Desktop {
             chosen_icons: Vec::new(),
             foreground: 0,
             desktop_focus: false,
+            second: None,
+            card_pointer: None,
         }
     }
 
@@ -633,28 +638,32 @@ impl Desktop {
     }
 
     // จอเปลี่ยนขนาด: จัดหน้าต่างและไอคอนให้อยู่ในจอใหม่ทั้งหมด
-    pub fn screen_resized(&mut self, width: usize, height: usize) {
+    pub fn screen_resized(&mut self, layout: crate::display::Layout) {
+        let (width, height) = layout.main;
         self.anim = None;
+        // หน้าต่างที่อยู่บนจอที่สองยังอยู่บนจอที่สอง ถ้ายังมีจอนั้น
+        let on_second: Vec<bool> = self.windows.iter().map(|w| w.as_ref().is_some_and(|w| self.monitor_of(w.rect) == 1)).collect();
         self.width = width as i32;
         self.height = height as i32;
+        self.second = layout.second.map(|(w, h)| Rect::new(self.width, 0, w as i32, h as i32));
+        self.card_pointer = None;
         art::load_lake(width, height);
-        self.pointer_x = self.pointer_x.min(self.width - 1);
-        self.pointer_y = self.pointer_y.min(self.height - 1);
+        self.move_pointer(0, 0);
         self.drag = None;
         self.snap = None;
         self.drawn_pointer = None; // ลูกศรเก่าอยู่บนภาพของโหมดเก่า ไม่ต้องลบ
-        let work = self.work();
-        let fit = |r: Rect, resizable: bool| {
+        let fit = |r: Rect, resizable: bool, work: Rect| {
             let (w, h) = if resizable { (r.w.min(work.w), r.h.min(work.h)) } else { (r.w, r.h) };
-            Rect::new(r.x.clamp(0, (work.w - w).max(0)), r.y.clamp(work.y, (work.bottom() - h).max(work.y)), w, h)
+            Rect::new(r.x.clamp(work.x, (work.right() - w).max(work.x)), r.y.clamp(work.y, (work.bottom() - h).max(work.y)), w, h)
         };
         for slot in 0..self.windows.len() {
             let Some(win) = &self.windows[slot] else { continue };
             let (placement, resizable) = (win.placement, win.resizable());
-            let placed = self.placement_rect(placement);
+            let monitor = (on_second[slot] && self.second.is_some()) as usize;
+            let (placed, work) = (self.placement_rect(placement, monitor), self.work_on(monitor));
             let Some(win) = &mut self.windows[slot] else { continue };
-            win.normal_rect = fit(win.normal_rect, resizable);
-            win.set_rect(if placement == Placement::Normal { fit(win.rect, resizable) } else { placed });
+            win.normal_rect = fit(win.normal_rect, resizable, work);
+            win.set_rect(if placement == Placement::Normal { fit(win.rect, resizable, work) } else { placed });
         }
         // ไอคอนที่ตกขอบจอ: หาช่องว่างให้ใหม่
         let cols = ((self.width - ICON_MARGIN) / ICON_W).max(1);
@@ -787,7 +796,40 @@ impl Desktop {
     }
 
     fn mark_all(&mut self) {
-        self.mark(Rect::new(0, 0, self.width, self.height));
+        self.mark(self.canvas());
+    }
+
+    // ทั้งฉาก (ทุกจอรวมกัน)
+    fn canvas(&self) -> Rect {
+        Rect::new(0, 0, self.width, self.height).union(self.second.unwrap_or(NO_RECT))
+    }
+
+    // จอที่จุดนี้อยู่ (0 = จอหลัก, 1 = จอที่สอง)
+    fn monitor_at(&self, x: i32) -> usize {
+        (self.second.is_some() && x >= self.width) as usize
+    }
+
+    fn monitor_of(&self, r: Rect) -> usize {
+        self.monitor_at(r.x + r.w / 2)
+    }
+
+    fn monitor(&self, index: usize) -> Rect {
+        match self.second {
+            Some(second) if index == 1 => second,
+            _ => Rect::new(0, 0, self.width, self.height),
+        }
+    }
+
+    // ที่วางหน้าต่างของจอนี้: จอที่สองไม่มีแถบเมนูกับ Dock จึงใช้ได้เต็มจอ
+    fn work_on(&self, monitor: usize) -> Rect {
+        if monitor == 1 && self.second.is_some() { self.monitor(1) } else { self.work() }
+    }
+
+    // ขยับลูกศร ให้อยู่บนจอใดจอหนึ่งเสมอ (สองจอสูงไม่เท่ากันได้)
+    fn move_pointer(&mut self, dx: i32, dy: i32) {
+        self.pointer_x = (self.pointer_x + dx).clamp(0, self.canvas().w - 1);
+        let screen = self.monitor(self.monitor_at(self.pointer_x));
+        self.pointer_y = (self.pointer_y + dy).clamp(0, screen.h - 1);
     }
 
     // พื้นที่ทำงาน = ใต้แถบเมนู เหนือ Dock (หน้าต่างที่ขยายเต็มจอใช้กรอบนี้)
@@ -1093,9 +1135,9 @@ impl Desktop {
 
     // เพิ่งรู้ว่าวิดีโอขนาดเท่าไร: หน้าต่างพอดีกับภาพ ไม่มีขอบดำ
     fn fit_video(&mut self) {
-        let work = self.work();
-        let most = ((work.w * 3 / 4).max(480) as usize, (work.h * 3 / 4).max(270) as usize);
         for slot in self.windows_of(AppKind::Video) {
+            let work = self.work_on(self.windows[slot].as_ref().map_or(0, |w| self.monitor_of(w.rect)));
+            let most = ((work.w * 3 / 4).max(480) as usize, (work.h * 3 / 4).max(270) as usize);
             let Some(Some(win)) = self.windows.get_mut(slot) else { continue };
             let App::Video(v) = &win.app else { continue };
             let Some((w, h)) = v.natural(most) else { continue };
@@ -1467,18 +1509,24 @@ impl Desktop {
     }
 
     // กรอบของการวางแต่ละแบบ (Normal ใช้ขนาดเดิมของหน้าต่าง จึงไม่มีในนี้)
-    fn placement_rect(&self, p: Placement) -> Rect {
-        let work = self.work();
+    fn placement_rect(&self, p: Placement, monitor: usize) -> Rect {
+        let work = self.work_on(monitor);
         match p {
-            Placement::Left => Rect::new(0, work.y, work.w / 2, work.h),
-            Placement::Right => Rect::new(work.w / 2, work.y, work.w - work.w / 2, work.h),
+            Placement::Left => Rect::new(work.x, work.y, work.w / 2, work.h),
+            Placement::Right => Rect::new(work.x + work.w / 2, work.y, work.w - work.w / 2, work.h),
             _ => work,
         }
     }
 
     // เปลี่ยนการวาง: ขยายเต็มจอ, snap ครึ่งจอ, หรือคืนขนาดเดิม
     fn place(&mut self, slot: usize, p: Placement) {
-        let target = self.placement_rect(p);
+        // ลากมาวาง = จอที่เมาส์อยู่, สั่งด้วยปุ่มหรือแป้น = จอที่หน้าต่างอยู่
+        let monitor = match (&self.drag, &self.windows[slot]) {
+            (Some(Drag::Move { .. }), _) => self.monitor_at(self.pointer_x),
+            (_, Some(win)) => self.monitor_of(win.rect),
+            _ => 0,
+        };
+        let target = self.placement_rect(p, monitor);
         let Some(win) = &mut self.windows[slot] else { return };
         if !win.resizable() {
             return; // แอปขนาดตายตัวขยายไม่ได้
@@ -1532,8 +1580,7 @@ impl Desktop {
 
     pub fn mouse(&mut self, event: &MouseEvent) {
         self.touched = crate::pic::ticks();
-        self.pointer_x = (self.pointer_x + event.dx).clamp(0, self.width - 1);
-        self.pointer_y = (self.pointer_y - event.dy).clamp(0, self.height - 1); // dy บวก = ขึ้น
+        self.move_pointer(event.dx, -event.dy); // dy บวก = ขึ้น
 
         if let Some(login) = &mut self.login {
             // หน้าล็อกอิน: มีแค่คลิกซ้าย
@@ -1571,6 +1618,13 @@ impl Desktop {
             self.right_click();
         }
         self.right_down = right;
+    }
+
+    // เมาส์ที่บอกตำแหน่งตรง ๆ (แท็บเล็ตของเครื่องเสมือน): x, y เป็นส่วนใน 32768 ของจอนั้น
+    pub fn mouse_at(&mut self, monitor: usize, x: i32, y: i32, wheel: i32, buttons: crate::mouse::Buttons) {
+        let screen = self.monitor(monitor);
+        let (x, y) = (screen.x + x * screen.w / 32768, screen.y + y * screen.h / 32768);
+        self.mouse(&MouseEvent { dx: x - self.pointer_x, dy: self.pointer_y - y, wheel, buttons });
     }
 
     // ปุ่มที่เมาส์ชี้อยู่เปลี่ยนไหม เปลี่ยนก็วาดปุ่มเก่าและใหม่ (ไฮไลต์ตามเมาส์ แบบ Windows)
@@ -1618,8 +1672,9 @@ impl Desktop {
     fn update_drag(&mut self) {
         let Some(drag) = self.drag else { return };
         let (px, py) = (self.pointer_x, self.pointer_y);
-        let work = self.work();
-        let width = self.width;
+        let here = self.monitor_at(px);
+        let work = self.work_on(here);
+        let width = self.canvas().w;
         let mut changed = NO_RECT;
         let mut new_drag = None;
         let mut snap = None;
@@ -1641,7 +1696,7 @@ impl Desktop {
                     win.placement = Placement::Normal;
                     win.set_rect(Rect::new(px - offset_x, (py - offset_y).max(work.y), normal.w, normal.h));
                     new_drag = Some(Drag::Move { slot, offset_x, offset_y, start_x, start_y });
-                    changed = work; // ทั้งพื้นที่ทำงาน (หน้าต่างเต็มจอหดลง)
+                    changed = old.union(win.area()); // หน้าต่างเต็มจอหดลง
                 } else {
                     // ไม่ให้ลากจนแถบชื่อหลุดจอ จะได้ลากกลับมาได้เสมอ
                     let x = (px - offset_x).clamp(-(win.rect.w - 80), width - 80);
@@ -1657,7 +1712,7 @@ impl Desktop {
                         Some(Placement::Left)
                     } else if px >= width - 1 {
                         Some(Placement::Right)
-                    } else if py < BAR_H {
+                    } else if py < work.y.max(1) {
                         Some(Placement::Maximized)
                     } else {
                         None
@@ -1742,11 +1797,8 @@ impl Desktop {
             self.mark(self.hot_area(trash));
         }
         if snap != self.snap {
-            if let Some(p) = self.snap {
-                self.mark(self.placement_rect(p));
-            }
-            if let Some(p) = snap {
-                self.mark(self.placement_rect(p));
+            for p in [self.snap, snap].into_iter().flatten() {
+                self.mark(self.placement_rect(p, 0).union(self.placement_rect(p, 1)));
             }
             self.snap = snap;
         }
@@ -2638,7 +2690,7 @@ impl Desktop {
                     return;
                 }
                 let area = self.active_window().filter(|_| window).and_then(|s| self.windows[s].as_ref()).map(|w| w.rect);
-                self.shot = Some(area.unwrap_or(Rect::new(0, 0, self.width, self.height)));
+                self.shot = Some(area.unwrap_or(self.canvas()));
                 return;
             }
             Key::Lock => return self.lock(),
@@ -3009,6 +3061,7 @@ impl Desktop {
             }
         }
         if art::take_changed() {
+            art::load_lake(self.width as usize, self.height as usize); // จอเปลี่ยนขนาดระหว่างที่ทำภาพอยู่ (ขนาดตรงแล้ว = ไม่ทำอะไร)
             self.mark_all();
         }
         self.reap_apps();
@@ -3098,7 +3151,12 @@ impl Desktop {
         let cursor = self.cursor_shape();
         let (bitmap, w, h, hot_x, hot_y) = cursor_bitmap(cursor);
         let pointer = Rect::new(self.pointer_x - hot_x, self.pointer_y - hot_y, w, h);
-        let pointer_moved = self.drawn_pointer != Some((pointer, cursor));
+        // เมาส์แบบบอกตำแหน่งตรง + การ์ด virtio: ให้การ์ดวาดลูกศรเอง ขยับได้ทันทีโดยไม่แตะฉากเลย
+        let by_card = screen.is_card() && crate::virtio_input::found();
+        if by_card {
+            self.point_card(cursor);
+        }
+        let pointer_moved = if by_card { self.drawn_pointer.is_some() } else { self.drawn_pointer != Some((pointer, cursor)) };
         if self.dirty.is_empty() && !pointer_moved {
             return; // ไม่มีอะไรเปลี่ยน ไม่ต้องวาด
         }
@@ -3130,9 +3188,43 @@ impl Desktop {
                 screen.restore(old);
             }
         }
-        screen.front().draw_bitmap(pointer.x, pointer.y, bitmap, BLACK, WHITE);
-        crate::gfx::finish_stream();
-        self.drawn_pointer = Some((pointer, cursor));
+        self.drawn_pointer = None;
+        if !by_card {
+            screen.draw_pointer(pointer, bitmap, BLACK, WHITE);
+            self.drawn_pointer = Some((pointer, cursor));
+        }
+        screen.show();
+    }
+
+    // บอกการ์ดว่าลูกศรอยู่ไหน รูปอะไร (เฉพาะเมื่อเปลี่ยน)
+    fn point_card(&mut self, cursor: Cursor) {
+        let now = (cursor, self.pointer_x, self.pointer_y);
+        if self.card_pointer == Some(now) {
+            return;
+        }
+        let output = self.monitor_at(self.pointer_x);
+        let (x, y) = (self.pointer_x - self.monitor(output).x, self.pointer_y);
+        let before = self.card_pointer.replace(now);
+        let old_output = before.map(|b| self.monitor_at(b.1));
+        if before.is_some_and(|b| b.0 == cursor) && old_output == Some(output) {
+            return virtio_gpu::move_pointer(output, x, y);
+        }
+        if let Some(old) = old_output.filter(|&o| o != output) {
+            virtio_gpu::hide_pointer(old);
+        }
+        let (bitmap, _, _, hot_x, hot_y) = cursor_bitmap(cursor);
+        let mut picture = vec![0u32; virtio_gpu::POINTER_SIZE * virtio_gpu::POINTER_SIZE];
+        for (y, row) in bitmap.iter().enumerate() {
+            for (x, c) in row.bytes().enumerate() {
+                // ไบต์บนสุด = ความทึบ: ที่ว่างรอบลูกศรต้องใส
+                picture[y * virtio_gpu::POINTER_SIZE + x] = match c {
+                    b'#' => 0xFF00_0000,
+                    b'.' => 0xFFFF_FFFF,
+                    _ => 0,
+                };
+            }
+        }
+        virtio_gpu::set_pointer(&picture, (hot_x as u32, hot_y as u32), output, x, y);
     }
 
     // รูปลูกศรตามสิ่งที่ชี้: ขอบหน้าต่าง = ลูกศรสองหัวบอกทิศที่ปรับได้
@@ -3165,9 +3257,16 @@ impl Desktop {
         }
     }
 
+    fn draw_wallpaper(&self, c: &mut Canvas) {
+        wallpaper::draw(c, self.wallpaper, Rect::new(0, 0, self.width, self.height));
+        if let Some(second) = self.second {
+            wallpaper::draw(c, self.wallpaper, second);
+        }
+    }
+
     fn draw(&self, c: &mut Canvas) {
         if let Some(login) = &self.login {
-            wallpaper::draw(c, self.wallpaper, self.width, self.height);
+            self.draw_wallpaper(c);
             login.draw(c, self.width, self.height);
             return;
         }
@@ -3180,7 +3279,7 @@ impl Desktop {
         let hidden = self.anim.as_ref().and_then(|a| a.slot); // กำลังเคลื่อนไหวอยู่: วาดเป็นภาพแทน
         let first = self.order.iter().rposition(|slot| Some(*slot) != hidden && covers(&slot));
         if first.is_none() {
-            wallpaper::draw(c, self.wallpaper, self.width, self.height);
+            self.draw_wallpaper(c);
             self.draw_icons(c);
         }
 
@@ -3200,7 +3299,7 @@ impl Desktop {
         }
         // กรอบตัวอย่างตอนลากไปชนขอบจอ (ปล่อยแล้วหน้าต่างจะไปอยู่ตรงนี้)
         if let Some(p) = self.snap {
-            let r = self.placement_rect(p);
+            let r = self.placement_rect(p, self.monitor_at(self.pointer_x));
             let r = Rect::new(r.x + 6, r.y + 6, r.w - 12, r.h - 12);
             c.blend_rect(r, Rgb(200, 220, 255), 90);
             c.stroke_rect(r, Rgb(220, 232, 255));
@@ -4386,8 +4485,9 @@ impl Desktop {
         let Some(m) = &self.menu else { return NO_RECT };
         // sum::<i32>() = รวมเลขทั้งหมด (บอกชนิดผลรวมใน <>)
         let h = m.items.iter().map(|it| if it.cmd == MenuCmd::Separator { SEP_H } else { CTX_ITEM_H }).sum::<i32>() + 8;
-        let x = if m.x + MENU_W > self.width { (m.x - MENU_W).max(0) } else { m.x };
-        let y = if m.y + h > self.height { (m.y - h).max(0) } else { m.y };
+        let screen = self.monitor(self.monitor_at(m.x));
+        let x = if m.x + MENU_W > screen.right() { (m.x - MENU_W).max(screen.x) } else { m.x };
+        let y = if m.y + h > screen.bottom() { (m.y - h).max(0) } else { m.y };
         Rect::new(x, y, MENU_W, h)
     }
 

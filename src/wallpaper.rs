@@ -59,12 +59,14 @@ pub fn preview(c: &mut Canvas, index: usize, r: Rect) {
     }
 }
 
-pub fn draw(c: &mut Canvas, index: usize, width: i32, height: i32) {
+// พื้นหลังของจอหนึ่งใบ (area = จอนั้นอยู่ตรงไหนของฉาก)
+pub fn draw(c: &mut Canvas, index: usize, area: Rect) {
     let w = &WALLPAPERS[index % WALLPAPERS.len()];
-    if index == 0 && crate::art::draw_lake(c, Rect::new(0, 0, width, height)) {
+    let (width, height) = (area.w, area.h);
+    if area.intersect(c.clip()).is_empty() || index == 0 && crate::art::draw_lake(c, area) {
         return;
     }
-    c.fill_gradient(Rect::new(0, 0, width, height), w.top, w.bottom);
+    c.fill_gradient(area, w.top, w.bottom);
     if w.stars {
         // ดาว: ตำแหน่ง "สุ่ม" ที่ได้เท่าเดิมทุกครั้ง (คำนวณจากเลขลำดับ) วาดใหม่กี่รอบดาวก็ไม่ขยับ
         let mut seed: u32 = 12345;
@@ -75,7 +77,7 @@ pub fn draw(c: &mut Canvas, index: usize, width: i32, height: i32) {
             let y = (seed >> 8) as i32 % (height * 2 / 3);
             let bright = 150 + (seed % 100) as u8;
             let size = if seed % 7 == 0 { 2 } else { 1 };
-            c.fill_rect(Rect::new(x, y, size, size), Rgb(bright, bright, bright));
+            c.fill_rect(Rect::new(area.x + x, area.y + y, size, size), Rgb(bright, bright, bright));
         }
     }
 }

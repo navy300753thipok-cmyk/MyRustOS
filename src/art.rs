@@ -8,8 +8,10 @@
 
 use crate::gfx::{Canvas, Rect, Rgb};
 use crate::image::Image;
+use crate::spin::SpinLock;
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
@@ -81,14 +83,13 @@ fn picture(letter: char, which: usize) -> Option<&'static [u8]> {
 
 // ---------- พื้นหลัง ----------
 
-static LAKE: AtomicPtr<Image> = AtomicPtr::new(core::ptr::null_mut());
+// Arc: คนที่กำลังวาดถือภาพเดิมไว้ได้จนวาดเสร็จ แม้เพิ่งมีภาพขนาดใหม่มาแทน (แล้วภาพเก่าคืน RAM เอง)
+static LAKE: SpinLock<Option<Arc<Image>>> = SpinLock::new(None);
 static LOADING: AtomicBool = AtomicBool::new(false);
 static CHANGED: AtomicBool = AtomicBool::new(false);
 
-pub fn lake() -> Option<&'static Image> {
-    let image = LAKE.load(Ordering::Acquire);
-    // SAFETY: ภาพที่เคยประกาศแล้วไม่ถูกคืน (เปลี่ยนความละเอียดจอไม่กี่ครั้ง ทิ้งไว้ได้)
-    unsafe { image.as_ref() }
+pub fn lake() -> Option<Arc<Image>> {
+    LAKE.lock().clone()
 }
 
 // มีภาพใหม่ตั้งแต่ถามครั้งก่อนไหม
@@ -109,12 +110,14 @@ pub fn load_lake(w: usize, h: usize) {
     let task = crate::tasks::spawn("wallpaper", false, move || {
         match crate::image::decode(include_bytes!("art/lake.jpg")) {
             Ok(image) => {
-                LAKE.store(Box::leak(Box::new(cover(image, w, h))), Ordering::Release);
-                CHANGED.store(true, Ordering::Release);
+                let image = Arc::new(cover(image, w, h));
+                let old = LAKE.lock().replace(image);
+                drop(old); // คืนหลังปล่อยกุญแจแล้ว
             }
             Err(_) => serial_println!("art: lake.jpg cannot be read"),
         }
         LOADING.store(false, Ordering::Release);
+        CHANGED.store(true, Ordering::Release); // หลัง LOADING: ถ้าจอเปลี่ยนขนาดไปอีกแล้ว desktop จะสั่งทำใหม่ได้ทันที
         String::new()
     });
     match task {

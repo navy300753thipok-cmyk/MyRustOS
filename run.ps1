@@ -9,10 +9,18 @@
 #                        127.0.0.1 = only this PC can use it, not the rest of your network
 #   -audiodev / hda    : a sound card (Intel HD Audio) that plays through Windows
 #                        (timer-period=1000: QEMU skips 43 ms of sound now and then; this makes it rarer)
-#   -display gtk,zoom-to-fit=on : the 1920x1080 picture shrinks to fit the window
-#                        (Ctrl+Alt+F = full screen, sharp 1:1 on a 1920x1080 monitor; again = back)
+#   -device virtio-vga-gl : the graphics card. The OS talks to it with commands, and QEMU lets the real graphics card of
+#                        this PC do the work (OpenGL). Two displays: choose "Extend" in Settings > Display
+#   -device virtio-tablet : a mouse that tells where it is, one for each display: it moves in and out of the window freely
+#   -display sdl,gl=on : the window. Drag its edge to make it bigger or smaller; Ctrl+Alt+F = full screen, sharp 1:1 on a
+#                        1920x1080 monitor (again = back). The picture is as big as the window, if you did not
+#                        choose a size in Settings > Display
+#                        (the GTK window of QEMU, used before, made the OS start 4 times slower on Windows and lost key presses)
 #   -accel whpx -accel tcg : use the real CPU (Windows Hypervisor Platform, about 3x faster);
 #                        if Windows does not have it, fall back to the slow software CPU
+#
+#   .\run.ps1 -Simple  : the old graphics card and mouse, if the new ones do not work on this PC (Ctrl+Alt+G lets the mouse go)
+param([switch]$Simple)
 $ErrorActionPreference = "Stop"
 $qemu = "C:\Program Files\qemu\qemu-system-x86_64.exe"
 $iso = Join-Path $PSScriptRoot "os.iso"
@@ -76,4 +84,34 @@ try {
 } catch {
     Write-Host "Port 8080 of Windows is in use: http://localhost:8080 will not reach this copy of the OS."
 }
-& $qemu -display "gtk,zoom-to-fit=on" -smp $cores -accel whpx -accel tcg -cdrom $iso -drive "file=$disk,format=raw,index=0,media=disk" -m "$($memory)M" -nic "user,model=rtl8139$forward" -audiodev dsound,id=snd0,timer-period=1000 -device intel-hda -device hda-output,audiodev=snd0
+$common = @("-smp", $cores, "-accel", "whpx", "-accel", "tcg", "-cdrom", $iso,
+    "-drive", "file=$disk,format=raw,index=0,media=disk", "-m", "$($memory)M", "-nic", "user,model=rtl8139$forward",
+    "-audiodev", "dsound,id=snd0,timer-period=1000", "-device", "intel-hda", "-device", "hda-output,audiodev=snd0")
+$card = @("-display", "sdl,gl=on", "-vga", "none", "-device", "virtio-vga-gl,id=card,max_outputs=2,xres=1920,yres=1080",
+    "-device", "virtio-tablet-pci,display=card,head=0", "-device", "virtio-tablet-pci,display=card,head=1",
+    "-chardev", "wctablet,id=first", "-monitor", "stdio")
+if (-not $Simple) {
+    $start = Get-Date
+    $info = New-Object Diagnostics.ProcessStartInfo $qemu
+    $info.Arguments = (($card + $common) | ForEach-Object { "`"$_`"" }) -join " "
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $process = [Diagnostics.Process]::Start($info)
+    # QEMU can freeze when the OS switches the mouse from "moved by" to "is at" while the real mouse is in the window: the
+    # thread that plays the CPU then waits for the thread of the window, and that one waits for the first.
+    # So switch before the OS starts: an unused drawing tablet (wctablet), chosen through the monitor of QEMU.
+    # (first an empty line: the monitor loses the first letter)
+    $process.StandardInput.Write("`n")
+    $process.StandardInput.WriteLine("mouse_set 1")
+    $process.StandardInput.Flush()
+    # QEMU opens its window partly outside of the screen: fill the screen instead
+    Add-Type -Namespace MyOS -Name Window -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);'
+    while (-not $process.HasExited -and $process.MainWindowHandle -eq 0) { Start-Sleep -Milliseconds 100; $process.Refresh() }
+    if (-not $process.HasExited) { [void][MyOS.Window]::ShowWindow($process.MainWindowHandle, 3) }
+    $process.WaitForExit()
+    # it could not even start (no OpenGL on this PC): use the old card
+    if ($process.ExitCode -eq 0 -or ((Get-Date) - $start).TotalSeconds -gt 8) { exit $process.ExitCode }
+    Write-Host "The 3D graphics card did not start; trying the simple one."
+}
+& $qemu -display sdl @common

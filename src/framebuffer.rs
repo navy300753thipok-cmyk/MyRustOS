@@ -7,28 +7,38 @@
 // - ฉากใหญ่แบ่งเป็นแถบแนวนอน ให้หลายคอร์ช่วยกันวาดคนละแถบลง back buffer (render_bands)
 //   แล้วคอร์แรกก๊อปไปจอจริงคนเดียวหลังทุกแถบเสร็จ ภาพจึงขึ้นพร้อมกัน ไม่เห็นเป็นท่อน
 // - ลูกศรเมาส์วาดบนจอจริงทับไว้อีกชั้น จะได้ขยับเมาส์โดยไม่ต้องวาดทั้งฉากใหม่
+// - "จอจริง" มีสองแบบ: หน่วยความจำจอที่ CPU เขียนเอง (ทุกเครื่อง) กับการ์ด virtio ที่มาดึงภาพจาก back buffer ไปเอง
+//   (virtio_gpu.rs) ส่วนอื่นของระบบเรียกเหมือนกันทั้งสองแบบ: render → restore/draw_pointer → show
 
-use crate::gfx::{Canvas, PixelFormat, Rect};
+use crate::gfx::{Canvas, PixelFormat, Rect, Rgb};
 use crate::multiboot::FramebufferInfo;
 use crate::spin::SpinLock;
-use crate::{gfx, paging, tasks};
+use crate::{gfx, paging, tasks, virtio_gpu};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-// back buffer จองไว้สำหรับจอใหญ่สุด 1920x1200 (ประมาณ 9 MB อยู่ใน .bss ซึ่ง GRUB ล้างเป็น 0 ให้ตอนโหลด)
-// จอที่ใหญ่กว่านี้จะใช้แค่มุมซ้ายบนขนาด 1920x1200
-const MAX_WIDTH: usize = 1920;
-const MAX_HEIGHT: usize = 1200;
-static BACK_BUFFER: SpinLock<[u32; MAX_WIDTH * MAX_HEIGHT]> = SpinLock::new([0; MAX_WIDTH * MAX_HEIGHT]);
+// จอที่ใหญ่กว่านี้ใช้แค่มุมซ้ายบน (4K: back buffer 33 MB)
+const MAX_WIDTH: usize = 3840;
+const MAX_HEIGHT: usize = 2160;
+// ขนาดพอดีกับจอที่ใช้อยู่ บนการ์ดมีแถวเพิ่มข้างท้ายไว้เตรียมภาพลูกศร
+static BACK_BUFFER: SpinLock<Vec<u32>> = SpinLock::new(Vec::new());
+const POINTER_ROWS: usize = 32;
 
-// ข้อมูลจอที่ panic handler ใช้วาดข้อความ error ได้ แม้ส่วนอื่นของระบบจะพังแล้ว
+// จอที่ได้ตอนบูต: panic handler ใช้วาดข้อความ error ได้ แม้ส่วนอื่นของระบบจะพังแล้ว
 static PANIC_SCREEN: SpinLock<Option<Screen>> = SpinLock::new(None);
+
+fn blank(pixels: usize) -> Option<Vec<u32>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(pixels).ok()?; // RAM ไม่พอ = บอกคนเรียก ไม่ใช่ล้มทั้งเครื่อง
+    v.resize(pixels, 0);
+    Some(v)
+}
 
 // Copy ได้เพราะข้างในมีแต่ตัวเลข (address เก็บเป็น usize ไม่ใช่ pointer จึงใส่ใน static ได้)
 #[derive(Clone, Copy)]
 pub struct Screen {
-    base: usize,   // address ของพิกเซลแรกบนจอจริง
+    base: usize,   // address ของพิกเซลแรกบนจอจริง (0 = จอของการ์ด virtio)
     stride: usize, // พิกเซลต่อแถวในหน่วยความจำจอ = pitch / 4
     width: usize,
     height: usize,
@@ -52,10 +62,32 @@ impl Screen {
                 blue_shift: info.blue_shift,
             },
         };
+        *BACK_BUFFER.lock() = blank(screen.width * screen.height)?;
         paging::setup_pat();
         screen.use_write_combining(true);
         *PANIC_SCREEN.lock() = Some(screen);
         Some(screen)
+    }
+
+    // ฉากขนาดนี้บนการ์ด virtio: places = จอแต่ละใบแสดงส่วนไหนของฉาก None = การ์ดไม่รับหรือ RAM ไม่พอ (ใช้ของเดิมต่อได้)
+    pub fn on_card(width: usize, height: usize, places: &[Rect]) -> Option<Screen> {
+        let buffer = blank(width * (height + POINTER_ROWS))?;
+        if !virtio_gpu::set_scene(&buffer, width, height, places) {
+            return None;
+        }
+        *BACK_BUFFER.lock() = buffer;
+        Some(Screen { base: 0, stride: width, width, height, format: PixelFormat { red_shift: 16, green_shift: 8, blue_shift: 0 } })
+    }
+
+    // การ์ด virtio เลิกตอบ: กลับไปใช้หน่วยความจำจอที่ได้ตอนบูต
+    pub fn from_boot() -> Option<Screen> {
+        let screen = (*PANIC_SCREEN.lock())?;
+        *BACK_BUFFER.lock() = blank(screen.width * screen.height)?;
+        Some(screen)
+    }
+
+    pub fn is_card(&self) -> bool {
+        self.base == 0
     }
 
     pub fn width(&self) -> usize {
@@ -71,6 +103,7 @@ impl Screen {
     }
 
     // เปลี่ยนความละเอียดระหว่างใช้งาน (เฉพาะการ์ดจอที่ display.rs เปลี่ยนโหมดได้) ที่อยู่ของหน่วยความจำจอเท่าเดิม
+    // คนเรียกต้องเรียก reserve ก่อนเปลี่ยนโหมด (จะได้ไม่เปลี่ยนไปขนาดที่วาดไม่ได้)
     pub fn resized(&self, width: usize, height: usize) -> Screen {
         let screen = Screen { stride: width, width: width.min(MAX_WIDTH), height: height.min(MAX_HEIGHT), ..*self };
         screen.use_write_combining(true); // ภาพใหญ่ขึ้น = ใช้หน่วยความจำจอมากขึ้น
@@ -84,7 +117,9 @@ impl Screen {
         self.format
     }
 
+    // (จอของการ์ดไม่มีแบบนี้ ใช้ draw_pointer)
     pub fn front(&self) -> Canvas<'static> {
+        assert!(self.base != 0);
         let pixels = unsafe { core::slice::from_raw_parts_mut(self.base as *mut u32, self.stride * self.height) };
         Canvas::new(pixels, self.width, self.height, self.stride, self.format)
     }
@@ -98,10 +133,45 @@ impl Screen {
     // draw อาจถูกเรียกหลายครั้งพร้อมกันจากหลายคอร์ (คนละแถบ) จึงต้องเป็น Fn (อ่านอย่างเดียว) และ Sync (ใช้ข้ามคอร์ได้)
     // คอมไพเลอร์ตรวจให้: ถ้า closure แก้ข้อมูลหรือถือของที่แชร์ไม่ได้ จะคอมไพล์ไม่ผ่าน
     pub fn render(&self, dirty: Rect, draw: &(dyn Fn(&mut Canvas) + Sync)) {
+        if self.is_card() {
+            virtio_gpu::settle(); // การ์ดอาจยังอ่านภาพของเฟรมก่อนอยู่ ห้ามวาดทับ
+        }
         let mut back = BACK_BUFFER.lock();
         let back = &mut back[..self.width * self.height];
         self.draw_scene(back, dirty, draw);
         self.copy_to_front(back, dirty);
+    }
+
+    // วาดลูกศรทับฉากบนจอ (ฉากใน back buffer ไม่เปลี่ยน จึงลบได้ด้วย restore)
+    pub fn draw_pointer(&self, area: Rect, bitmap: &[&str], dark: Rgb, light: Rgb) {
+        if !self.is_card() {
+            self.front().draw_bitmap(area.x, area.y, bitmap, dark, light);
+            gfx::finish_stream();
+            return;
+        }
+        // การ์ดดึงภาพจาก RAM เท่านั้น: ประกอบ "ฉากตรงนั้น + ลูกศร" ในแถวที่จองไว้ท้าย back buffer แล้วให้มันดึงจากตรงนั้นแทน
+        let r = area.intersect(self.bounds());
+        if r.is_empty() || r.h as usize > POINTER_ROWS {
+            return;
+        }
+        virtio_gpu::settle();
+        let mut back = BACK_BUFFER.lock();
+        let (scene, spare) = back.split_at_mut(self.width * self.height);
+        for y in 0..r.h as usize {
+            let from = (r.y as usize + y) * self.width + r.x as usize;
+            spare[y * self.width..][..r.w as usize].copy_from_slice(&scene[from..from + r.w as usize]);
+        }
+        let mut canvas = Canvas::new(spare, self.width, POINTER_ROWS, self.width, self.format);
+        canvas.set_clip(Rect::new(0, 0, r.w, r.h));
+        canvas.draw_bitmap(area.x - r.x, area.y - r.y, bitmap, dark, light);
+        virtio_gpu::transfer(r, self.width * self.height);
+    }
+
+    // จบเฟรม: ทุกอย่างที่วาดไปขึ้นจอพร้อมกัน (จอแบบเดิมขึ้นไปแล้วตอนก๊อป)
+    pub fn show(&self) {
+        if self.is_card() {
+            virtio_gpu::flush();
+        }
     }
 
     fn draw_scene(&self, back: &mut [u32], dirty: Rect, draw: &(dyn Fn(&mut Canvas) + Sync)) {
@@ -183,6 +253,10 @@ impl Screen {
         if r.is_empty() {
             return;
         }
+        if self.is_card() {
+            virtio_gpu::transfer(r, r.y as usize * self.width + r.x as usize);
+            return;
+        }
         let combining = COMBINING.load(Ordering::Relaxed);
         for y in r.y as usize..r.bottom() as usize {
             let src = &back[y * self.width + r.x as usize..][..r.w as usize];
@@ -216,7 +290,26 @@ impl Screen {
             let same = if picture[..] == back[..] { "same picture" } else { "PICTURE DIFFERS" };
             out.push_str(&alloc::format!("draw  {:<13} {:>6} us  {}.{:02}x  {}\n", name, time, *before / time.max(1), *before * 100 / time.max(1) % 100, same));
         }
+        if self.is_card() {
+            // เวลาที่ CPU ของเราเสียไป กับเวลาจนภาพขึ้นจอจริง
+            virtio_gpu::finish();
+            let mut asked = 0;
+            let mut rounds = 0;
+            let time = average(|| {
+                let start = crate::anim::cycles();
+                self.copy_to_front(back, all);
+                self.show();
+                asked += crate::anim::cycles() - start;
+                rounds += 1;
+                virtio_gpu::finish();
+            });
+            out.push_str(&alloc::format!("card  {:<13} {:>6} us\n", "ask", crate::anim::micros(asked) / rounds));
+            out.push_str(&alloc::format!("card  {:<13} {:>6} us\n", "on screen", time));
+        }
         for (name, on) in [("before", false), ("combined", true)] {
+            if self.is_card() {
+                break;
+            }
             self.use_write_combining(on);
             let time = average(|| self.copy_to_front(back, all));
             out.push_str(&alloc::format!("copy  {:<13} {:>6} us\n", name, time));
@@ -325,10 +418,33 @@ pub fn bench_job() -> String {
 
 // ให้ panic handler ขอจอไปวาด (ไม่รอถ้ามีคนถือล็อกอยู่ กันค้าง)
 pub fn panic_screen() -> Option<Screen> {
-    PANIC_SCREEN.try_lock().and_then(|guard| *guard)
+    let screen = PANIC_SCREEN.try_lock().and_then(|guard| *guard)?;
+    if virtio_gpu::alive() {
+        // ถอยไปใช้จอแบบเดิม ซึ่งไม่ต้องพึ่งคิวที่อาจค้างอยู่กลางทาง
+        virtio_gpu::let_go();
+        let wide = crate::display::canvas_width();
+        if let Some(back) = BACK_BUFFER.try_lock().filter(|b| wide > 0 && b.len() / wide >= screen.height) {
+            for y in 0..screen.height {
+                let n = wide.min(screen.width);
+                // SAFETY: แถว y ของจอตอนบูต กว้างไม่เกิน stride
+                unsafe { core::ptr::copy_nonoverlapping(back[y * wide..].as_ptr(), (screen.base as *mut u32).add(y * screen.stride), n) };
+            }
+        }
+    }
+    Some(screen)
 }
 
-// ขนาดจอ (หน้า About ของ Settings) ไม่รู้ = (0, 0)
+// เตรียม back buffer ให้พอสำหรับขนาดใหม่ (จอแบบเดิม) false = RAM ไม่พอ
+pub fn reserve(width: usize, height: usize) -> bool {
+    let mut back = BACK_BUFFER.lock();
+    if back.len() < width * height {
+        let Some(bigger) = blank(width * height) else { return false };
+        *back = bigger;
+    }
+    true
+}
+
+// ขนาดจอหลัก (หน้า About ของ Settings) โหมดข้อความ = (0, 0)
 pub fn screen_size() -> (usize, usize) {
-    PANIC_SCREEN.lock().as_ref().map_or((0, 0), |s| (s.width(), s.height()))
+    crate::display::current()
 }

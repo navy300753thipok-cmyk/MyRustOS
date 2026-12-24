@@ -1911,6 +1911,7 @@ impl Terminal {
                     let _ = writeln!(self, "core {:2}  {:3}%  {}", i, load, bar);
                 }
             }
+            "gpu" if args.trim() == "test" => self.start_job("gpu test", crate::virgl::test),
             "gpu" => {
                 for card in crate::gpu::cards() {
                     let _ = writeln!(self, "{}", card.name());
@@ -1918,7 +1919,7 @@ impl Terminal {
                         let _ = writeln!(self, "  {:<12} {}", label, value);
                     }
                 }
-                let _ = writeln!(self, "The CPU draws the screen; the card only shows it (no acceleration yet).");
+                let _ = writeln!(self, "The CPU draws the screen, the card shows it. \"gpu test\" tries the 3D mode of a virtio card.");
             }
             "whoami" => {
                 let name = users::name_of(tasks::cred().uid);

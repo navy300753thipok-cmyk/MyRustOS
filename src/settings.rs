@@ -333,22 +333,44 @@ impl Settings {
         Rect::new(b.x, b.y + 72 + i as i32 * 36, 300, 32)
     }
 
+    fn second_rect(&self, i: usize) -> Rect {
+        let r = self.mode_rect(i);
+        Rect::new(r.right() + 24, r.y, 200, r.h)
+    }
+
     fn draw_display(&self, c: &mut Canvas, x: i32, y: i32, b: Rect) {
         c.draw_text(b.x, b.y + 46, "Display resolution", TEXT.now());
         let now = display::current();
+        let (size, second, has_second) = display::choice();
         if !display::can_change() {
             c.draw_text(b.x, b.y + 74, &format!("{} x {}", now.0, now.1), DIM.now());
             c.draw_text(b.x, b.y + 98, "This graphics card is set once, when the computer starts.", DIM.now());
             c.draw_text(b.x, b.y + 116, "1920 x 1080 is used if the screen can show it.", DIM.now());
             return;
         }
-        for (i, &mode) in display::MODES.iter().enumerate() {
-            let r = self.mode_rect(i);
+        let button = |c: &mut Canvas, r: Rect, on: bool, text: &str| {
             let r = Rect::new(r.x + x, r.y + y, r.w, r.h);
-            let on = mode == now;
             c.blend_round(r, 6, if on { ACCENT } else { BUTTON.now() }, 255);
+            c.draw_text(r.x + 12, r.y + 8, text, if on { Rgb(255, 255, 255) } else { TEXT.now() });
+        };
+        let modes = display::modes();
+        for (i, &mode) in modes.iter().enumerate() {
             let note = if mode == display::RECOMMENDED { "  (Recommended)" } else { "" };
-            c.draw_text(r.x + 12, r.y + 8, &format!("{} x {}{}", mode.0, mode.1, note), TEXT.now());
+            button(c, self.mode_rect(i), size == Some(mode), &format!("{} x {}{}", mode.0, mode.1, note));
+        }
+        if !display::on_card() {
+            return;
+        }
+        let text = if size.is_none() { format!("Same as the window  ({} x {})", now.0, now.1) } else { String::from("Same as the window") };
+        button(c, self.mode_rect(modes.len()), size.is_none(), &text);
+        let right = self.second_rect(0);
+        c.draw_text(right.x + x, b.y + 46, "Second display", TEXT.now());
+        if !has_second {
+            c.draw_text(right.x + x, b.y + 80, "This card has one output", DIM.now());
+            return;
+        }
+        for (i, (kind, _, name)) in display::Second::ALL.iter().enumerate() {
+            button(c, self.second_rect(i), second == *kind, name);
         }
     }
 
@@ -593,9 +615,14 @@ impl Settings {
                 }
             }
             Page::Display => {
-                if let Some(i) = (0..display::MODES.len()).find(|&i| self.mode_rect(i).contains(x, y)) {
-                    let (w, h) = display::MODES[i];
-                    display::choose(w, h);
+                let modes = display::modes();
+                let (size, _, has_second) = display::choice();
+                let last = modes.len() + display::on_card() as usize; // แถวสุดท้าย = ตามขนาดหน้าต่าง
+                if !display::can_change() {
+                } else if let Some(i) = (0..last).find(|&i| self.mode_rect(i).contains(x, y)) {
+                    display::choose(modes.get(i).copied(), None);
+                } else if let Some(i) = (0..3).find(|&i| has_second && self.second_rect(i).contains(x, y)) {
+                    display::choose(size, Some(display::Second::ALL[i].0));
                 }
             }
             Page::Bluetooth => {

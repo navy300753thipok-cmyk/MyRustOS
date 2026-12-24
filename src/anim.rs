@@ -65,6 +65,20 @@ pub fn cycles() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
+// รอบ CPU → ไมโครวินาที (วัดความเร็วนาฬิกาจากช่วงที่เปิดเครื่องมา ใช้ได้หลังบูตสักครู่)
+pub fn micros(count: u64) -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static FIRST: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let (now, tick) = (cycles(), crate::pic::ticks());
+    if FIRST[0].load(Ordering::Relaxed) == 0 {
+        FIRST[1].store(tick, Ordering::Relaxed);
+        FIRST[0].store(now, Ordering::Relaxed);
+    }
+    let ticks = tick - FIRST[1].load(Ordering::Relaxed);
+    let per_tick = (now - FIRST[0].load(Ordering::Relaxed)) / ticks.max(1);
+    if ticks == 0 || per_tick == 0 { 0 } else { (count as u128 * (1_000_000 / crate::pic::TIMER_HZ) as u128 / per_tick as u128) as u64 }
+}
+
 impl Meter {
     pub const fn new() -> Meter {
         Meter { first: (0, 0), paused_until: 0, frames: 0, late: 0, worst: 0 }

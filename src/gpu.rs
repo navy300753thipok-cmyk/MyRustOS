@@ -174,6 +174,7 @@ impl Card {
                 (0..1000).for_each(|_| core::hint::spin_loop()); // นาฬิกานับทีละไม่กี่สิบนาโนวินาที รอแค่ไมโครวินาทีก็เห็น
                 out.push(("Clock", String::from(if chip.read(TIME_0) != before { "running" } else { "not running" })));
             }
+            None if self.vendor == crate::virtio::VENDOR => out.extend(crate::virtio_gpu::details()),
             None if self.vendor == NVIDIA => out.push(("Chip", String::from("does not answer"))),
             None => {}
         }
