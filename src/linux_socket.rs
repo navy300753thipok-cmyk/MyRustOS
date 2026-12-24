@@ -790,7 +790,7 @@ fn events(object: &Object) -> u16 {
     let reading = |p: &Arc<Pipe>| if !p.data.lock().is_empty() { IN } else { 0 } | if p.writers.load(Ordering::SeqCst) == 0 && p.opened[1].load(Ordering::SeqCst) + (p.opened[0].load(Ordering::SeqCst) == 0) as u32 > 0 { HANG_UP } else { 0 };
     let writing = |p: &Arc<Pipe>| if p.readers.load(Ordering::SeqCst) == 0 { FAILED } else if p.data.lock().len() < PIPE_ROOM - 4095 { OUT } else { 0 };
     match object {
-        Object::Terminal => OUT | if terminal_ready() { IN } else { 0 },
+        Object::Terminal(id) => OUT | if terminal_ready(*id) { IN } else { 0 },
         Object::PipeRead(p) => reading(p),
         Object::PipeWrite(p) => writing(p),
         Object::PipeBoth(p) => reading(p) & IN | writing(p) & OUT,

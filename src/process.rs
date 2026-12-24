@@ -1373,7 +1373,7 @@ pub fn try_line(pid: u32, buffer: &mut [u8], show: bool) -> Option<i64> {
             }
             b'\r' | b'\n' => {
                 p.typing.push(b'\n');
-                echo.push(b'\n');
+                echo.extend_from_slice(if p.vt { b"\r\n" } else { b"\n" }); // VT100: \n ลงแถวอย่างเดียว
                 p.ready.extend(p.typing.drain(..));
             }
             4 => {

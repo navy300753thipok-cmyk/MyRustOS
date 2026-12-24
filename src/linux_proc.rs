@@ -46,12 +46,13 @@ fn device(name: &str) -> Option<Node> {
     Some(match name {
         "" => {
             let mut all = names(&["full", "null", "random", "tty", "urandom", "zero"], DEVICE);
+            all.extend(TERMINALS.lock().iter().map(|t| (format!("tty{}", t.number), DEVICE)));
             all.extend(names(&["fd", "stderr", "stdin", "stdout"], LINK));
             all.push((String::from("ptmx"), DEVICE));
             all.extend(names(&["pts", "shm"], FOLDER));
             Node::Folder(all)
         }
-        "ptmx" | "pts/ptmx" => Node::Thing(Object::Terminal), // แต่ละครั้งที่เปิดได้เทอร์มินัลเสมือนอันใหม่ (ดู open)
+        "ptmx" | "pts/ptmx" => Node::Thing(Object::Terminal(0)), // แต่ละครั้งที่เปิดได้เทอร์มินัลเสมือนอันใหม่ (ดู open)
         "pts" => Node::Folder(pty::numbers().iter().map(|n| (format!("{}", n), DEVICE)).collect()),
         _ if name.starts_with("pts/") => Node::Thing(Object::Pty(pty::find(name[4..].parse().ok()?)?, false)),
         "null" => Node::Thing(Object::Null),
@@ -59,7 +60,13 @@ fn device(name: &str) -> Option<Node> {
         "full" => Node::Thing(Object::Full),
         "random" | "urandom" => Node::Thing(Object::Random),
         // เทอร์มินัลประจำของโปรแกรมที่ถาม: หน้าต่างของเรา หรือเทอร์มินัลเสมือน (อยู่ใน tmux)
-        "tty" => Node::Thing(state(|s| s.pty.clone()).map_or(Object::Terminal, |p| Object::Pty(p, false))),
+        "tty" => Node::Thing(state(|s| s.pty.clone().map(|p| Object::Pty(p, false)).unwrap_or(Object::Terminal(if s.session == s.terminal { s.terminal } else { 0 })))),
+        _ if name.starts_with("tty") => {
+            let number: u32 = name[3..].parse().ok()?;
+            let id = TERMINALS.lock().iter().find(|t| t.number == number)?.id;
+            let cred = tasks::cred();
+            (cred.is_root() || tasks::owner(id) == Some(cred.uid)).then(|| Node::Thing(Object::Terminal(id)))?
+        }
         "fd" => link("/proc/self/fd"),
         "stdin" => link("/proc/self/fd/0"),
         "stdout" => link("/proc/self/fd/1"),
@@ -247,6 +254,7 @@ struct About {
     parent: u32,
     group: u32,
     session: u32,
+    tty: u64, // เทอร์มินัลประจำ (เลขอุปกรณ์)
     line: Arc<[u8]>,
     exe: String,
     cwd: String,
@@ -259,7 +267,12 @@ struct About {
 }
 
 fn about(pid: u32) -> Option<About> {
+    let numbers: Vec<(u32, u32)> = TERMINALS.lock().iter().map(|t| (t.id, t.number)).collect();
     STATES.lock().iter().find(|s| s.pid == pid).map(|s| About {
+        tty: match &s.pty {
+            Some(p) => p.about().1,
+            None => numbers.iter().find(|n| n.0 == s.terminal && s.session == s.terminal).map_or(0, |n| 0x400 | n.1 as u64),
+        },
         parent: s.parent,
         group: s.group,
         session: s.session,
@@ -350,7 +363,7 @@ fn of_process(pid: u32, path: &str) -> Option<Node> {
             let name: String = t.name.as_str().chars().take(15).collect();
             let flags = if about.is_some() || t.user { 0 } else { 0x20_0000 }; // งานของเคอร์เนล
             format!("{} ({}) {} {} {} {} {} {} {} 0 0 0 0 {} 0 0 0 {} {} {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 {} {} 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-                pid, name, letter(&t, ended), parent, group, session, if session != 0 { 0x8800 } else { 0 }, group, flags, time, 20 + t.nice as i32, t.nice, t.threads, started, size * PAGE, here,
+                pid, name, letter(&t, ended), parent, group, session, about.as_ref().map_or(0, |a| a.tty), group, flags, time, 20 + t.nice as i32, t.nice, t.threads, started, size * PAGE, here,
                 about.as_ref().map_or(0, |a| a.pending), about.as_ref().map_or(0, |a| a.blocked))
         }
         "status" => {
@@ -416,7 +429,10 @@ pub fn describe(object: &Object) -> String {
             }
         }
         Object::Folder { path, .. } => format!("/{}", seen(&root, path)),
-        Object::Terminal => String::from("/dev/tty"),
+        Object::Terminal(id) => match terminal(*id, |t| t.number) {
+            Some(n) => format!("/dev/tty{}", n),
+            None => String::from("/dev/tty"),
+        },
         Object::Pty(_, true) => String::from("/dev/ptmx"),
         Object::Pty(p, false) => format!("/dev/pts/{}", p.number),
         Object::Null => String::from("/dev/null"),
@@ -442,8 +458,8 @@ pub fn device_number(object: &Object, name: &str) -> u64 {
         Object::Full => 0x107,
         Object::Random if name.ends_with("urandom") => 0x109,
         Object::Random => 0x108,
-        Object::Terminal if name.ends_with("ptmx") => 0x502,
-        Object::Terminal => 0x500,
+        Object::Terminal(_) if name.ends_with("ptmx") => 0x502,
+        Object::Terminal(id) => terminal(*id, |t| 0x400 | t.number as u64).unwrap_or(0x500),
         Object::Pty(p, _) => p.about().1,
         _ => 0,
     }

@@ -270,6 +270,8 @@ pub struct Terminal {
     select: Option<((usize, usize), (usize, usize))>, // ลากเมาส์เลือกข้อความบนจอ: (จุดเริ่ม, จุดปลาย) แบบ (แถวนับแต่เปิดหน้าต่าง, ช่อง) เลื่อนจอแล้วยังชี้ที่เดิม
     cwd: String,               // โฟลเดอร์ปัจจุบัน (path เต็ม "" = ราก) แต่ละ terminal มีของตัวเอง แบบ shell ของ Unix
     escape: String,          // รหัสควบคุม VT100 ที่ยังมาไม่ครบ (ขึ้นต้นด้วย ESC)
+    margin: Option<(usize, usize)>, // โปรแกรมเต็มจอขอให้เลื่อนเฉพาะแถวนี้ถึงแถวนี้ (ESC [ r)
+    marked: (usize, usize, Color),  // ตำแหน่งที่โปรแกรมสั่งให้จำ (ESC 7)
     saved: Option<Picture>,  // จอเดิมระหว่างที่ vi ใช้ "จอสำรอง" ออกแล้วเอากลับมา
     hide_cursor: bool,
     quiet: bool, // โปรแกรมหน้าจอเป็นเครื่องมือ: จบด้วยรหัส 0 ไม่ต้องพิมพ์สรุป
@@ -315,6 +317,8 @@ impl Terminal {
             select: None,
             foreground: None,
             escape: String::new(),
+            margin: None,
+            marked: (0, 0, Color::Normal),
             saved: None,
             hide_cursor: false,
             quiet: false,
@@ -798,6 +802,8 @@ impl Terminal {
                 while self.col % 8 != 0 && self.col > 0 {
                     self.put_char(' ');
                 }
+            } else if c == '\n' && vt {
+                self.index(); // ลงหนึ่งแถว ช่องเดิม (กลับต้นบรรทัดเป็นหน้าที่ของ \r ซึ่งเคอร์เนลเติมให้โปรแกรมทั่วไป)
             } else if c == '\n' || !c.is_control() {
                 self.put_char(c);
             }
@@ -832,9 +838,16 @@ impl Terminal {
             let whole = core::mem::take(&mut self.escape);
             match kind {
                 '[' => self.control_sequence(&whole[2..whole.len() - 1], c),
-                'M' if self.row == 0 => self.insert_lines(1),
-                'M' => self.row -= 1,
-                'D' | 'E' => self.new_line(),
+                'M' if self.row == self.area().0 => self.insert_lines(1),
+                'M' => self.row = self.row.saturating_sub(1),
+                'D' => self.index(),
+                'E' => self.new_line(),
+                '7' => self.marked = (self.row, self.col, self.color),
+                '8' => self.back_to_mark(),
+                'c' => {
+                    (0..self.rows).for_each(|r| self.erase(r, 0, MAX_COLS));
+                    (self.row, self.col, self.color, self.margin) = (0, 0, Color::Normal, None);
+                }
                 _ => {}
             }
         }
@@ -893,15 +906,26 @@ impl Terminal {
             }
             'L' => self.insert_lines(n),
             'M' => {
-                for _ in 0..n.min(self.rows - self.row) {
-                    self.chars.remove(self.row);
-                    self.marks.remove(self.row);
-                    self.colors.remove(self.row);
-                    self.chars.push([BLANK; MAX_COLS]);
-                    self.marks.push([[0; 2]; MAX_COLS]);
-                    self.colors.push([Color::Normal; MAX_COLS]);
-                }
+                let bottom = self.area().1.max(self.row);
+                self.shift(self.row, bottom, n);
             }
+            'S' if !private => {
+                let (top, bottom) = self.area();
+                self.shift(top, bottom, n);
+            }
+            'T' if !private => {
+                let ((top, _), row) = (self.area(), self.row);
+                self.row = top;
+                self.insert_lines(n);
+                self.row = row;
+            }
+            'r' if !private => {
+                let (top, bottom) = (n - 1, numbers.get(1).copied().filter(|&b| b > 0).unwrap_or(self.rows).min(self.rows) - 1);
+                self.margin = Some((top, bottom)).filter(|&(t, b)| t < b && (t, b) != (0, last_row));
+                (self.row, self.col) = (0, 0);
+            }
+            's' if !private => self.marked = (self.row, self.col, self.color),
+            'u' if !private => self.back_to_mark(),
             'm' => {
                 for &n in &numbers {
                     self.color = match n {
@@ -913,6 +937,10 @@ impl Terminal {
                         35 | 95 => Color::Magenta,
                         36 | 96 => Color::Cyan,
                         90 => Color::Gray,
+                        // ตัวดำบนพื้นสี (แถบสถานะของ tmux): เรามีแค่แบบกลับสี
+                        41..=47 | 100..=107 => Color::Inverse,
+                        49 if self.color == Color::Inverse => Color::Normal,
+                        30 if self.color == Color::Inverse => Color::Inverse,
                         0 | 27 | 30 | 37 | 39 | 97 => Color::Normal,
                         _ => self.color, // ตัวหนา ขีดเส้นใต้ สีพื้น: ไม่มี
                     };
@@ -944,11 +972,46 @@ impl Terminal {
         }
     }
 
+    // แถวแรกกับแถวสุดท้ายที่เลื่อนได้
+    fn area(&self) -> (usize, usize) {
+        self.margin.filter(|m| m.1 < self.rows).unwrap_or((0, self.rows - 1))
+    }
+
+    // ลงหนึ่งแถว ถึงแถวสุดท้ายแล้ว = เลื่อนขึ้น
+    fn index(&mut self) {
+        let (top, bottom) = self.area();
+        if self.row != bottom {
+            self.row = (self.row + 1).min(self.rows - 1);
+        } else if (top, bottom) == (0, self.rows - 1) {
+            self.scroll();
+        } else {
+            self.shift(top, bottom, 1);
+        }
+    }
+
+    // เอาแถวบนของช่วงนี้ออก n แถว ที่เหลือเลื่อนขึ้น แถวว่างเข้ามาข้างล่าง
+    fn shift(&mut self, top: usize, bottom: usize, n: usize) {
+        for _ in 0..n.min(bottom + 1 - top) {
+            self.chars.remove(top);
+            self.marks.remove(top);
+            self.colors.remove(top);
+            self.chars.insert(bottom, [BLANK; MAX_COLS]);
+            self.marks.insert(bottom, [[0; 2]; MAX_COLS]);
+            self.colors.insert(bottom, [Color::Normal; MAX_COLS]);
+        }
+    }
+
+    fn back_to_mark(&mut self) {
+        let (row, col, color) = self.marked;
+        (self.row, self.col, self.color) = (row.min(self.rows - 1), col.min(self.cols - 1), color);
+    }
+
     fn insert_lines(&mut self, n: usize) {
-        for _ in 0..n.min(self.rows - self.row) {
-            self.chars.pop();
-            self.marks.pop();
-            self.colors.pop();
+        let bottom = self.area().1.max(self.row);
+        for _ in 0..n.min(bottom + 1 - self.row) {
+            self.chars.remove(bottom);
+            self.marks.remove(bottom);
+            self.colors.remove(bottom);
             self.chars.insert(self.row, [BLANK; MAX_COLS]);
             self.marks.insert(self.row, [[0; 2]; MAX_COLS]);
             self.colors.insert(self.row, [Color::Normal; MAX_COLS]);
@@ -956,6 +1019,7 @@ impl Terminal {
     }
 
     fn other_screen(&mut self, on: bool) {
+        self.margin = None;
         if on && self.saved.is_none() {
             self.saved = Some(Picture { chars: self.chars.clone(), marks: self.marks.clone(), colors: self.colors.clone(), row: self.row, col: self.col });
             (0..self.rows).for_each(|r| self.erase(r, 0, MAX_COLS));
@@ -1181,11 +1245,7 @@ impl Terminal {
 
     fn new_line(&mut self) {
         self.col = 0;
-        if self.row + 1 < self.rows {
-            self.row += 1;
-        } else {
-            self.scroll();
-        }
+        self.index();
     }
 
     // เก็บแถวบนสุดก่อนที่จะหายไปจากจอ (จอสำรองของ vi ไม่เก็บ)
@@ -2715,6 +2775,7 @@ impl Terminal {
     pub fn resize(&mut self, w: i32, h: i32) {
         self.width = w;
         self.height = h;
+        self.margin = None; // โปรแกรมได้ SIGWINCH แล้วตั้งใหม่เอง
         let cols = (((w - 2 * PADDING) / GLYPH_WIDTH as i32).max(20) as usize).min(MAX_COLS);
         let rows = ((h - 2 * PADDING) / GLYPH_HEIGHT as i32).max(4) as usize;
         // แถวลดลง: ตัดแถวบนสุดทิ้ง ให้บรรทัดที่กำลังพิมพ์ยังอยู่ในจอ

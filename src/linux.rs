@@ -137,7 +137,7 @@ struct Pipe {
 
 #[derive(Clone)]
 enum Object {
-    Terminal,
+    Terminal(u32), // หน้าต่าง Terminal ของเรา (เลขเดียวกับ State.terminal) = /dev/tty1, tty2, ...
     File(Arc<SpinLock<File>>), // Arc: dup() ได้ fd ใหม่ที่ใช้ตำแหน่งอ่านร่วมกัน
     Folder { path: String, at: Arc<SpinLock<Listing>> },
     Null,
@@ -304,6 +304,7 @@ impl Ids {
 // ค่าที่ผูกกับหน้าต่าง terminal ไม่ใช่กับโปรแกรม: vi เปลี่ยนโหมดแล้ว shell ที่เป็นแม่ก็เห็น
 struct Terminal {
     id: u32,
+    number: u32, // /dev/tty เบอร์นี้
     foreground: u32,   // กลุ่มงานที่ได้รับ Ctrl+C
     settings: [u8; 36], // struct termios
 }
@@ -354,20 +355,13 @@ fn deliverable() -> u64 {
     (own | state(|s| s.pending)) & !blocked
 }
 
-fn terminal<R>(f: impl FnOnce(&mut Terminal) -> R) -> R {
-    let id = state(|s| s.terminal);
-    let mut all = TERMINALS.lock();
-    match all.iter().position(|t| t.id == id) {
-        Some(i) => f(&mut all[i]),
-        None => {
-            drop(all);
-            stopped()
-        }
-    }
+// None = หน้าต่างนั้นปิดไปแล้ว
+fn terminal<R>(id: u32, f: impl FnOnce(&mut Terminal) -> R) -> Option<R> {
+    TERMINALS.lock().iter_mut().find(|t| t.id == id).map(f)
 }
 
-fn line_flags() -> u32 {
-    terminal(|t| u32_at(&t.settings, LFLAG).unwrap_or(0))
+fn line_flags(id: u32) -> u32 {
+    terminal(id, |t| u32_at(&t.settings, LFLAG).unwrap_or(0)).unwrap_or(0)
 }
 
 // รอจนมีเหตุการณ์ใหม่ (seen = เลขที่จดไว้ก่อนเช็กเงื่อนไข) มี signal มา = เลิกรอ
@@ -670,12 +664,13 @@ pub fn forget(pid: u32) {
     if !TERMINALS.lock().iter().any(|t| t.id == pid) {
         return;
     }
+    // ที่แยก session ของตัวเองออกไปแล้ว (setsid: เซิร์ฟเวอร์ของ tmux, daemon) ตั้งใจอยู่ต่อโดยไม่มีเทอร์มินัล
     let mut gone = Vec::new();
     {
         let mut all = STATES.lock();
         let mut i = 0;
         while i < all.len() {
-            if all[i].terminal == pid { gone.push(all.swap_remove(i)) } else { i += 1 }
+            if all[i].terminal == pid && (all[i].session == pid || all[i].ended.is_some()) { gone.push(all.swap_remove(i)) } else { i += 1 }
         }
     }
     TERMINALS.lock().retain(|t| t.id != pid);
@@ -1634,10 +1629,12 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
     // เปิดจากไฟล์ = ใช้ RAM ร่วมกับ page cache โปรแกรมที่ฝังมากับ OS ไม่มีไฟล์ ใช้เนื้อที่ให้มา
     let file = Arc::new(fs::open_handle(&exe).ok().filter(|h| h.len() == elf.len()).unwrap_or_else(|| fs::Handle::text(elf.to_vec())));
     let program = build(&file, &exe, &root, &words, &environment)?;
-    let terminal = || Some(Fd::new(Object::Terminal, 2));
+    let terminal = || Some(Fd::new(Object::Terminal(tasks::current_id()), 2));
     let pid = tasks::current_id();
     process::set_vt(pid);
-    TERMINALS.lock().push(Terminal { id: pid, foreground: pid, settings: default_settings() });
+    let mut terminals = TERMINALS.lock();
+    let number = (1..).find(|n| !terminals.iter().any(|t| t.number == *n)).unwrap_or(0);
+    terminals.push(Terminal { id: pid, number, foreground: pid, settings: default_settings() });
     STATES.lock().push(State {
         pid,
         parent: 0,
@@ -1824,6 +1821,7 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
             Some(Node::Thing(_)) if flags & 0x10000 != 0 => return -ENOTDIR,
             Some(Node::Thing(_)) if path == "dev/ptmx" => return pty::create(flags),
             Some(Node::Thing(Object::Pty(p, _))) => return pty::open(p, flags),
+            Some(Node::Thing(Object::Terminal(0))) => return -ENXIO, // ไม่มีเทอร์มินัลประจำ
             Some(Node::Thing(object)) => return add_fd(object, flags, 0),
             Some(Node::Folder(_)) => made_up = true,
             // เขียนได้แค่ค่าที่เราไม่ได้ใช้ (บอกตรง ๆ ว่าไม่ได้สำหรับที่เหลือ)
@@ -1985,12 +1983,14 @@ fn read_bytes(fd: u64, object: Object, out: &mut [u8], at: Option<u64>) -> i64 {
         Object::Signals(set) => more::read_signals(set.load(Ordering::SeqCst), out, is_nonblocking(fd)),
         Object::Epoll(_) | Object::Process(_) => -EINVAL,
         Object::Pty(p, master) => p.read(fd, master, out),
-        Object::Terminal => {
-            let id = state(|s| s.terminal);
+        Object::Terminal(id) => {
             let nonblocking = is_nonblocking(fd);
             loop {
                 let seen = tasks::event_count();
-                let flags = line_flags();
+                if terminal(id, |_| ()).is_none() {
+                    return 0; // หน้าต่างปิดไปแล้ว
+                }
+                let flags = line_flags(id);
                 let got = if flags & 2 != 0 { process::try_line(id, out, flags & 8 != 0) } else { process::try_keys(id, out) };
                 if let Some(n) = got {
                     return n;
@@ -2080,8 +2080,24 @@ fn write(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
 
 fn write_bytes(fd: u64, object: &Object, bytes: &[u8], at: Option<u64>) -> i64 {
     match object {
-        Object::Terminal => {
-            print(bytes);
+        Object::Terminal(id) => {
+            if terminal(*id, |_| ()).is_none() {
+                return -5; // EIO
+            }
+            // OPOST + ONLCR: โปรแกรมทั่วไปพิมพ์แค่ \n เคอร์เนลเติม "กลับต้นบรรทัด" ให้ โปรแกรมเต็มจอปิดไว้แล้วสั่งเอง
+            let settings = terminal(*id, |t| u32_at(&t.settings, 4).unwrap_or(5)).unwrap_or(5);
+            if settings & 5 == 5 && bytes.contains(&b'\n') {
+                let mut out = Vec::with_capacity(bytes.len() + 64);
+                for &b in bytes {
+                    if b == b'\n' {
+                        out.push(b'\r');
+                    }
+                    out.push(b);
+                }
+                process::print(*id, &out);
+            } else {
+                process::print(*id, bytes);
+            }
             bytes.len() as i64
         }
         Object::File(file) => {
@@ -2168,10 +2184,6 @@ fn write_bytes(fd: u64, object: &Object, bytes: &[u8], at: Option<u64>) -> i64 {
     }
 }
 
-fn print(bytes: &[u8]) {
-    process::print(state(|s| s.terminal), bytes);
-}
-
 // readv/writev: ตารางของ (ที่อยู่, ความยาว) หลายก้อนในคำสั่งเดียว
 fn vector(fd: u64, table: u64, count: u64, at: Option<u64>, writing: bool) -> i64 {
     if count > 1024 {
@@ -2181,7 +2193,7 @@ fn vector(fd: u64, table: u64, count: u64, at: Option<u64>, writing: bool) -> i6
     let raw = raw.to_vec();
     // ที่ไม่ใช่ไฟล์: ทั้งตารางเป็นการอ่าน/เขียนครั้งเดียว (ก้อน UDP ต้องไม่ถูกแบ่ง และต้องไม่ไปรอก้อนที่สองเมื่อได้ของแล้ว)
     let Some(object) = object(fd) else { return -EBADF };
-    if !matches!(object, Object::File(_) | Object::Terminal) {
+    if !matches!(object, Object::File(_) | Object::Terminal(_)) {
         let parts: Vec<(u64, u64)> = raw.chunks_exact(16).map(|p| (u64_at(p, 0).unwrap_or(0), u64_at(p, 8).unwrap_or(0))).collect();
         return if writing { gather(&parts).map_or_else(|e| e, |data| write_bytes(fd, &object, &data, at)) } else {
             let room = parts.iter().fold(0u64, |t, p| t.saturating_add(p.1)).min(1 << 20) as usize;
@@ -2290,7 +2302,7 @@ fn stat_path(path: &str, follow: bool) -> Result<Stat, i64> {
         None => {}
         Some(Node::Text(text)) => return other(0o100444, text.len() as u64),
         Some(Node::Folder(_)) => return other(0o040755, 4096),
-        Some(Node::Thing(o @ Object::Pty(..))) => return stat_object(o),
+        Some(Node::Thing(o @ (Object::Pty(..) | Object::Terminal(1..)))) if path != "dev/tty" => return stat_object(o),
         Some(Node::Thing(o)) => return other(0o020666, 0).map(|s| Stat { device: proc::device_number(&o, path), ..s }),
         Some(Node::Link(text, to)) => return match to {
             Some(to) if follow => stat_path(&to, true),
@@ -2336,7 +2348,7 @@ fn stat_object(object: Object) -> Result<Stat, i64> {
             s
         }
         Object::Folder { path, .. } => stat_path(&path, true)?,
-        Object::Terminal => Stat { device, ..own(0o020620, 0, "dev/tty") },
+        Object::Terminal(_) => Stat { device, ..own(0o020620, 0, &proc::describe(&object)[1..]) },
         Object::Pty(p, master) => {
             let ((uid, gid), device) = p.about();
             if master { Stat { device: 0x502, ..own(0o020666, 0, "dev/ptmx") } } else { Stat { uid, gid, device, ..own(0o020620, 0, &format!("dev/pts/{}", p.number)) } }
@@ -2510,40 +2522,42 @@ fn control(fd: u64, request: u64, argument: u64) -> i64 {
             put(argument, &(left as u32).to_le_bytes())
         }
         // TCGETS: ถามว่าเป็น terminal ไหม (isatty) และตั้งค่าไว้อย่างไร
-        (Some(Object::Terminal), 0x5401) => {
-            let t = terminal(|t| t.settings);
+        (Some(Object::Terminal(id)), _) if terminal(id, |_| ()).is_none() => -5, // หน้าต่างปิดไปแล้ว (EIO)
+        (Some(Object::Terminal(id)), 0x5401) => {
+            let t = terminal(id, |t| t.settings).unwrap_or([0; 36]);
             put(argument, &t)
         }
         // TCGETS2 / TCSETS2: เหมือนกันแต่มีความเร็วสาย (ขาเข้า, ขาออก) ต่อท้าย
-        (Some(Object::Terminal), 0x802C_542A) => {
-            let t = terminal(|t| t.settings);
+        (Some(Object::Terminal(id)), 0x802C_542A) => {
+            let t = terminal(id, |t| t.settings).unwrap_or([0; 36]);
             put(argument, &[&t[..], &38400u32.to_le_bytes(), &38400u32.to_le_bytes()].concat())
         }
-        (Some(Object::Terminal), 0x402C_542B..=0x402C_542D) => control(fd, 0x5402, argument),
+        (Some(Object::Terminal(_)), 0x402C_542B..=0x402C_542D) => control(fd, 0x5402, argument),
         // TCSETS: shell และ editor ปิด "รับทีละบรรทัด" เพื่อรับทุกแป้นเอง
-        (Some(Object::Terminal), 0x5402..=0x5404) => match user_slice(argument, 36) {
+        (Some(Object::Terminal(id)), 0x5402..=0x5404) => match user_slice(argument, 36) {
             Some(b) => {
                 let b: [u8; 36] = (&*b).try_into().unwrap_or([0; 36]);
-                terminal(|t| t.settings = b);
+                terminal(id, |t| t.settings = b);
                 0
             }
             None => -EFAULT,
         },
-        (Some(Object::Terminal), 0x540E) => 0, // ขอเป็นเจ้าของ terminal
-        (Some(Object::Terminal), 0x540F) => {
-            let group = terminal(|t| t.foreground);
+        (Some(Object::Terminal(_)), 0x540E) => 0, // ขอเป็นเจ้าของ terminal
+        (Some(Object::Terminal(id)), 0x540F) => {
+            let group = terminal(id, |t| t.foreground).unwrap_or(0);
             put(argument, &group.to_le_bytes())
         }
-        (Some(Object::Terminal), 0x5410) => match user_slice(argument, 4).and_then(|b| u32_at(&b, 0)) {
+        (Some(Object::Terminal(id)), 0x5410) => match user_slice(argument, 4).and_then(|b| u32_at(&b, 0)) {
             Some(group) => {
-                terminal(|t| t.foreground = group);
+                terminal(id, |t| t.foreground = group);
                 0
             }
             None => -EFAULT,
         },
-        (Some(Object::Terminal), 0x5429) => put(argument, &state(|s| s.terminal).to_le_bytes()),
-        (Some(Object::Terminal), 0x5413) => {
-            let (rows, columns) = process::size(state(|s| s.terminal));
+        (Some(Object::Terminal(id)), 0x5429) => put(argument, &id.to_le_bytes()),
+        (Some(Object::Terminal(_)), 0x5409 | 0x540A | 0x540B | 0x540C | 0x540D | 0x5425) => 0, // รอส่งหมด, หยุด/เดินต่อ, ทิ้งที่ค้าง
+        (Some(Object::Terminal(id)), 0x5413) => {
+            let (rows, columns) = process::size(id);
             put(argument, &(rows as u64 | (columns as u64) << 16).to_le_bytes())
         }
         _ => -ENOTTY,
@@ -2630,9 +2644,8 @@ fn make_pipe(address: u64, flags: u64) -> i64 {
     put(address, &[(r as u32).to_le_bytes(), (w as u32).to_le_bytes()].concat())
 }
 
-fn terminal_ready() -> bool {
-    let id = state(|s| s.terminal);
-    if line_flags() & 2 != 0 { process::has_line(id) } else { process::has_key(id) }
+fn terminal_ready(id: u32) -> bool {
+    if line_flags(id) & 2 != 0 { process::has_line(id) } else { process::has_key(id) }
 }
 
 // ---------- หน่วยความจำ ----------
