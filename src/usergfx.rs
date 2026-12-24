@@ -58,7 +58,9 @@ pub const STATE: u32 = 12; // x = 1 ขยายเต็ม
 pub enum Style {
     Framed, // desktop วาดแถบชื่อให้
     Bare,   // โปรแกรมวาดแถบชื่อเองในภาพ (โปรแกรม GNOME)
-    Popup { parent: u32, x: i32, y: i32 }, // เมนู/ป้ายคำแนะนำ ลอยเหนือหน้าต่าง parent นับจากมุมภาพของมัน
+    // เมนู/ป้ายคำแนะนำ ลอยเหนือหน้าต่าง parent ที่ (x, y) นับจากมุมภาพของมัน
+    // inner = ส่วนที่เป็นเมนูจริงในภาพ รอบ ๆ คือเงาที่โปรแกรมวาดมาเอง (ไม่มีรอบ ๆ = desktop วาดเงาให้)
+    Popup { parent: u32, x: i32, y: i32, inner: Rect },
 }
 
 // หน้าต่างโต้ตอบ (ถามว่าจะบันทึกไหม, ค้นหา) เป็นของหน้าต่าง id: อยู่เหนือมันเสมอ
@@ -386,19 +388,21 @@ pub fn place_of(id: u32) -> Option<Rect> {
     with(id, |s| s.place)
 }
 
-// ขนาดจอหลัก กับพื้นที่ที่ไม่โดนแถบเมนูและ Dock บัง (desktop บอกไว้ให้งานอื่นถามได้)
-static SCREEN: SpinLock<((i32, i32), Rect)> = SpinLock::new(((1920, 1080), Rect { x: 0, y: 0, w: 1920, h: 1080 }));
+// ขนาดจอหลัก, พื้นที่ที่ไม่โดนแถบเมนูและ Dock บัง, จอที่สองถ้ามี (desktop บอกไว้ให้งานอื่นถามได้)
+static SCREEN: SpinLock<((i32, i32), Rect, Option<Rect>)> = SpinLock::new(((1920, 1080), Rect { x: 0, y: 0, w: 1920, h: 1080 }, None));
 
-pub fn set_screen(size: (i32, i32), work: Rect) {
-    *SCREEN.lock() = (size, work);
+pub fn set_screen(size: (i32, i32), work: Rect, second: Option<Rect>) {
+    *SCREEN.lock() = (size, work, second);
 }
 
 pub fn screen_size() -> (i32, i32) {
     SCREEN.lock().0
 }
 
-pub fn work_area() -> Rect {
-    SCREEN.lock().1
+// พื้นที่ใช้ได้ของจอที่หน้าต่างนี้อยู่ (นับจากจุดกลาง เหมือน monitor_of ใน desktop.rs)
+pub fn work_area(window: Rect) -> Rect {
+    let (_, main, second) = *SCREEN.lock();
+    second.filter(|s| window.x + window.w / 2 >= s.x).unwrap_or(main)
 }
 
 // desktop หยิบภาพล่าสุดไปแล้วและหน้าต่างมองเห็นได้: โปรแกรมวาดเฟรมต่อไปได้ None = หน้าต่างไม่มีแล้ว

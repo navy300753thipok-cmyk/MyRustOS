@@ -96,9 +96,10 @@ pub fn open_door() {
 }
 
 // ตัวแปรที่บอกโปรแกรมว่ามีหน้าต่างให้ใช้ และเราไม่มีการ์ดจอให้มัน (วาดด้วย CPU)
+// GSETTINGS_BACKEND: โปรแกรม GNOME เก็บค่าที่ตั้งไว้ลงไฟล์ตรง ๆ ไม่ต้องมี D-Bus
 pub fn environment(uid: u32) -> Vec<String> {
     let mut vars = alloc::vec![format!("XDG_RUNTIME_DIR=/{}", runtime_dir(uid)), format!("WAYLAND_DISPLAY={}", DISPLAY)];
-    for v in ["XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=MyRustOS", "GDK_BACKEND=wayland", "QT_QPA_PLATFORM=wayland", "GSK_RENDERER=cairo", "LIBGL_ALWAYS_SOFTWARE=1", "MOZ_ENABLE_WAYLAND=1"] {
+    for v in ["XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=MyRustOS", "GDK_BACKEND=wayland", "QT_QPA_PLATFORM=wayland", "GSK_RENDERER=cairo", "LIBGL_ALWAYS_SOFTWARE=1", "MOZ_ENABLE_WAYLAND=1", "GSETTINGS_BACKEND=keyfile"] {
         vars.push(String::from(v));
     }
     if !crate::theme::light() {
@@ -409,7 +410,6 @@ struct Top {
 struct Pop {
     id: u32,
     parent: u32, // surface
-    rule: Positioner,
     rect: Rect,
     grab: bool,
 }
@@ -443,11 +443,26 @@ impl Surf {
         self.buffer.as_ref().map_or((0, 0), |b| (b.width / self.scale, b.height / self.scale))
     }
 
-    // ส่วนที่แสดง (พิกัดของ surface)
-    fn shown(&self) -> Rect {
+    // ส่วนที่เป็นหน้าต่างจริง ไม่รวมเงา (พิกัดของ surface)
+    fn body(&self) -> Rect {
         let (w, h) = self.size();
         let whole = Rect::new(0, 0, w, h);
         self.geometry.map(|g| g.intersect(whole)).filter(|g| !g.is_empty()).unwrap_or(whole)
+    }
+
+    // ส่วนที่แสดง: หน้าต่างใช้เงาของ desktop จึงตัดเงาของโปรแกรมออก เมนูลอยเอามาทั้งภาพ (เงาเข้ากับรูปทรงของมัน เช่นมีหาง)
+    fn shown(&self) -> Rect {
+        if let Role::Popup(_) = self.role {
+            let (w, h) = self.size();
+            return Rect::new(0, 0, w, h);
+        }
+        self.body()
+    }
+
+    // ตัวหน้าต่างจริงอยู่ห่างจากมุมของภาพที่แสดงเท่าไร
+    fn inset(&self) -> (i32, i32) {
+        let (body, shown) = (self.body(), self.shown());
+        (body.x - shown.x, body.y - shown.y)
     }
 
     fn takes(&self, x: i32, y: i32) -> bool {
@@ -1300,6 +1315,9 @@ impl Client {
         }
         match mapped {
             Some(w) => {
+                if let Some(style) = self.popup_style(id) {
+                    usergfx::set_style(w, style);
+                }
                 let few = layers.len() <= 4;
                 if !usergfx::paint(w, size, damage, few, |pixels, width, part| draw(&layers, pixels, width, part, see_through)) {
                     return self.fail(id, "not enough memory for this window");
@@ -1313,9 +1331,9 @@ impl Client {
                 let framed = self.surfaces.get(&id).is_some_and(|s| s.framed);
                 let (style, title, limits) = match self.surfaces.get(&id).map(|s| &s.role) {
                     Some(Role::Toplevel(t)) => (if framed { Style::Framed } else { Style::Bare }, t.title.clone(), t.limits),
-                    Some(Role::Popup(p)) => {
-                        let Some(parent) = self.surfaces.get(&p.parent).and_then(|s| s.window) else { return };
-                        (Style::Popup { parent, x: p.rect.x, y: p.rect.y }, String::new(), [(0, 0); 2])
+                    Some(Role::Popup(_)) => {
+                        let Some(style) = self.popup_style(id) else { return };
+                        (style, String::new(), [(0, 0); 2])
                     }
                     _ => return,
                 };
@@ -1426,7 +1444,7 @@ impl Client {
                 if !matches!(s.role, Role::None) {
                     return Err("the surface has a role already");
                 }
-                s.role = Role::Popup(Pop { id: new, parent, rule, rect, grab: false });
+                s.role = Role::Popup(Pop { id: new, parent, rect, grab: false });
                 self.add(new, Thing::Popup(surface))?;
             }
             3 => {
@@ -1453,8 +1471,18 @@ impl Client {
     fn place_popup(&self, parent: u32, rule: &Positioner) -> Rect {
         // พื้นที่ใช้ได้ของจอ นับจากมุมของหน้าต่างแม่
         let place = self.surfaces.get(&parent).and_then(|s| s.window).and_then(usergfx::place_of).unwrap_or(NO_RECT);
-        let work = usergfx::work_area();
-        rule.place(Rect::new(work.x - place.x, work.y - place.y, work.w, work.h))
+        let (x, y) = self.surfaces.get(&parent).map_or((0, 0), |s| s.inset());
+        let work = usergfx::work_area(place);
+        rule.place(Rect::new(work.x - place.x - x, work.y - place.y - y, work.w, work.h))
+    }
+
+    // ภาพของเมนูลอยวางตรงไหนของภาพหน้าต่างแม่
+    fn popup_style(&self, id: u32) -> Option<Style> {
+        let s = self.surfaces.get(&id)?;
+        let Role::Popup(p) = &s.role else { return None };
+        let up = self.surfaces.get(&p.parent)?;
+        let (from, own) = (up.inset(), s.inset());
+        Some(Style::Popup { parent: up.window?, x: p.rect.x + from.0 - own.0, y: p.rect.y + from.1 - own.1, inner: s.body() })
     }
 
     fn set_framed(&mut self, surface: u32, on: bool) {
@@ -1502,7 +1530,7 @@ impl Client {
                 }
                 (s.serial, s.waiting) = (serial, true);
                 if first && version >= 4 {
-                    let work = usergfx::work_area();
+                    let work = usergfx::work_area(NO_RECT);
                     self.tell(top, 2, &[I(work.w), I(work.h)]);
                 }
                 self.tell(top, 0, &[I(now.0 .0), I(now.0 .1), A(&states)]);
@@ -1610,16 +1638,15 @@ impl Client {
                 let rule = *rule;
                 let Some(Role::Popup(p)) = self.surfaces.get(&surface).map(|s| &s.role) else { return Ok(()) };
                 let rect = self.place_popup(p.parent, &rule);
-                let mut style = None;
-                let parent = self.surfaces.get(&p.parent).and_then(|s| s.window);
+                let mut window = None;
                 if let Some(s) = self.surfaces.get_mut(&surface) {
                     if let Role::Popup(p) = &mut s.role {
-                        (p.rule, p.rect) = (rule, rect);
+                        p.rect = rect;
                     }
-                    style = s.window.zip(parent);
+                    window = s.window;
                 }
-                if let Some((w, parent)) = style {
-                    usergfx::set_style(w, Style::Popup { parent, x: rect.x, y: rect.y });
+                if let Some((w, style)) = window.zip(self.popup_style(surface)) {
+                    usergfx::set_style(w, style);
                 }
                 self.tell(id, 2, &[U(token)]);
                 self.configure(surface, true);

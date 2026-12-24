@@ -54,6 +54,10 @@ pub fn init() {
 
 // วาดไอคอนกลางกรอบ size x size (ขนาดที่มีใกล้ที่สุดที่ไม่ล้น) คืน false = ตัวอักษรนี้ไม่ใช่ไอคอนภาพ
 pub fn draw(c: &mut Canvas, x: i32, y: i32, size: i32, letter: char) -> bool {
+    if let Some(p) = program_picture(letter) {
+        c.draw_rgba_scaled(x, y, size, PROGRAM, p);
+        return true;
+    }
     let which = SIZES.iter().rposition(|&s| s as i32 <= size).unwrap_or(0);
     let Some(pixels) = picture(letter, which) else { return false };
     let side = SIZES[which] as i32;
@@ -64,6 +68,9 @@ pub fn draw(c: &mut Canvas, x: i32, y: i32, size: i32, letter: char) -> bool {
 
 // ขนาดไหนก็ได้ถึง 88: ย่อจากภาพใหญ่สุด (Dock ขยายไอคอนทีละพิกเซล)
 pub fn draw_scaled(c: &mut Canvas, x: i32, y: i32, size: i32, letter: char) -> bool {
+    if program_picture(letter).is_some() {
+        return draw(c, x, y, size, letter);
+    }
     let Some(pixels) = picture(letter, SIZES.len() - 1) else { return false };
     c.draw_rgba_scaled(x, y, size, SIZES[SIZES.len() - 1], pixels);
     true
@@ -79,6 +86,82 @@ fn picture(letter: char, which: usize) -> Option<&'static [u8]> {
     let start = index * EACH + SIZES[..which].iter().map(|s| s * s * 4).sum::<usize>();
     // SAFETY: init เก็บก้อนยาว COUNT * EACH ไว้ตลอดไปและไม่มีใครแก้ start + ภาพนี้อยู่ในก้อนเสมอ
     Some(unsafe { core::slice::from_raw_parts(data.add(start), side * side * 4) })
+}
+
+// ---------- ไอคอนของโปรแกรม Linux ----------
+
+// โปรแกรมจาก Debian ที่เปิดหน้าต่าง: แต่ละชื่อได้ที่ของตัวเองใน Dock ไอคอน = อักษรตัวแรกบนสีประจำชื่อ
+// (วาดครั้งเดียวตอนเจอชื่อนี้ครั้งแรก แล้วย่อขยายเหมือนไอคอนภาพ)
+const PROGRAM: usize = 44;
+const PROGRAM_FIRST: u32 = 0xF000;
+const PROGRAM_MOST: usize = 128; // ชื่อที่จำได้ (จำตลอดไป) โปรแกรมเกเรตั้งชื่อใหม่ไม่จบ = เกินนี้ใช้ไอคอนรวม
+
+struct Program {
+    name: &'static str,
+    picture: &'static [u8],
+}
+
+static PROGRAMS: SpinLock<Vec<Program>> = SpinLock::new(Vec::new());
+
+pub fn program(name: &str) -> Option<u16> {
+    let find = |all: &[Program]| all.iter().position(|p| p.name == name).map(|i| i as u16);
+    let known = PROGRAMS.lock();
+    if known.len() >= PROGRAM_MOST || find(&known).is_some() {
+        return find(&known);
+    }
+    drop(known); // วาดโดยไม่ถือล็อก: คอร์ที่กำลังวาดจอจะได้ไม่ต้องรอ
+    let picture = letter_picture(name);
+    let mut known = PROGRAMS.lock();
+    find(&known).or_else(|| {
+        known.push(Program { name: Box::leak(String::from(name).into_boxed_str()), picture: Box::leak(picture.into_boxed_slice()) });
+        Some((known.len() - 1) as u16)
+    })
+}
+
+pub fn program_name(index: u16) -> &'static str {
+    PROGRAMS.lock().get(index as usize).map_or("Program", |p| p.name)
+}
+
+pub fn program_look(index: u16) -> (Rgb, char) {
+    (Rgb(90, 96, 112), char::from_u32(PROGRAM_FIRST + index as u32).unwrap_or('?'))
+}
+
+fn program_picture(letter: char) -> Option<&'static [u8]> {
+    let index = (letter as u32).wrapping_sub(PROGRAM_FIRST) as usize;
+    if index >= PROGRAM_MOST {
+        return None;
+    }
+    PROGRAMS.lock().get(index).map(|p| p.picture)
+}
+
+fn letter_picture(name: &str) -> Vec<u8> {
+    const COLORS: [Rgb; 8] = [
+        Rgb(58, 122, 226), Rgb(224, 92, 74), Rgb(52, 158, 104), Rgb(140, 92, 214),
+        Rgb(222, 138, 40), Rgb(34, 150, 170), Rgb(206, 78, 138), Rgb(98, 112, 136),
+    ];
+    const SIDE: i32 = PROGRAM as i32;
+    let color = COLORS[name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) as usize % COLORS.len()];
+    let first: String = name.chars().take(1).collect();
+    let format = crate::gfx::PixelFormat { red_shift: 16, green_shift: 8, blue_shift: 0 };
+    let square = Rect::new(2, 2, SIDE - 4, SIDE - 4); // ขอบว่างเท่าไอคอนตัวอื่น
+    // สองผืน: หน้าตา (ทึบทั้งผืน) กับรูปร่าง (ขาว = มีภาพ) แล้วรวมเป็นภาพโปร่งแสงผืนเดียว
+    let (mut face, mut shape) = (alloc::vec![0u32; PROGRAM * PROGRAM], alloc::vec![0u32; PROGRAM * PROGRAM]);
+    let mut c = Canvas::new(&mut face, PROGRAM, PROGRAM, PROGRAM, format);
+    for y in 0..SIDE {
+        // สว่างบน เข้มล่าง แบบไอคอนที่เหลือ
+        let light = |v: u8| (v as i32 + (SIDE / 2 - y) * 5 / 4).clamp(0, 255) as u8;
+        c.fill_rect(Rect::new(0, y, SIDE, 1), Rgb(light(color.0), light(color.1), light(color.2)));
+    }
+    let w = crate::gfx::text_width_big(&first);
+    c.draw_text_scaled((SIDE - w) / 2, (SIDE - 32) / 2, &first, Rgb(255, 255, 255), 2);
+    Canvas::new(&mut shape, PROGRAM, PROGRAM, PROGRAM, format).blend_round(square, 10, Rgb(255, 255, 255), 255);
+    let mut out = Vec::with_capacity(PROGRAM * PROGRAM * 4);
+    for (f, s) in face.iter().zip(&shape) {
+        let a = s & 255;
+        out.extend([f & 255, f >> 8 & 255, f >> 16 & 255].map(|v| (v * a / 255) as u8));
+        out.push(a as u8);
+    }
+    out
 }
 
 // ---------- พื้นหลัง ----------

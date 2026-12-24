@@ -112,13 +112,24 @@ enum AppKind {
     Player,
     Video,
     User,
+    Linux(u16), // โปรแกรม Linux ที่บอกชื่อตัวเอง (ลำดับใน art::program)
 }
 
 impl AppKind {
     // แอปที่ปรับขนาดได้ (วาดตามขนาดหน้าต่าง) ตัวอื่นขนาดตายตัว เช่นเกม เครื่องคิดเลข
     // ปุ่มขยายของแอปขนาดตายตัวเป็นสีเทากดไม่ได้ เหมือนกล่องโต้ตอบใน Windows
     fn resizable(self) -> bool {
-        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::NetSurf | AppKind::Viewer | AppKind::Player | AppKind::Video | AppKind::User | AppKind::TaskManager | AppKind::Settings | AppKind::Store | AppKind::App(_))
+        matches!(self, AppKind::Terminal | AppKind::Files | AppKind::Editor | AppKind::NetSurf | AppKind::Viewer | AppKind::Player | AppKind::Video | AppKind::User | AppKind::Linux(_) | AppKind::TaskManager | AppKind::Settings | AppKind::Store | AppKind::App(_))
+    }
+
+    // เปิดหน้าต่างใหม่จากเมนูได้ไหม: โปรแกรมที่สั่งจาก Terminal ไม่ได้ (ไม่รู้ว่าสั่งด้วยอะไร) รูปกับเพลงต้องมีไฟล์ก่อน
+    fn opens_again(self) -> bool {
+        !matches!(self, AppKind::User | AppKind::Linux(_) | AppKind::Viewer | AppKind::Player | AppKind::Video)
+    }
+
+    // ชนิดของหน้าต่างโปรแกรม Linux ตามชื่อที่มันบอก
+    fn of_program(window: u32) -> AppKind {
+        usergfx::app(window).and_then(|name| art::program(&name)).map_or(AppKind::User, AppKind::Linux)
     }
 
     fn name(self) -> &'static str {
@@ -135,6 +146,7 @@ impl AppKind {
             AppKind::Player => "Music",
             AppKind::Video => "Video",
             AppKind::User => "Program",
+            AppKind::Linux(i) => art::program_name(i),
         }
     }
 
@@ -153,6 +165,7 @@ impl AppKind {
             AppKind::Player => Icon::Music,
             AppKind::Video => Icon::Video,
             AppKind::User => Icon::Program,
+            AppKind::Linux(i) => return art::program_look(i),
         }
         .look()
     }
@@ -254,6 +267,14 @@ impl Window {
 
     fn popup(&self) -> bool {
         matches!(self.style, usergfx::Style::Popup { .. })
+    }
+
+    // ส่วนที่รับเมาส์ (เงาที่โปรแกรมวาดรอบเมนูไม่นับ)
+    fn reach(&self) -> Rect {
+        match self.style {
+            usergfx::Style::Popup { inner, .. } => Rect::new(self.rect.x + inner.x, self.rect.y + inner.y, inner.w, inner.h),
+            _ => self.rect,
+        }
     }
 
     fn see_through(&self) -> bool {
@@ -959,11 +980,12 @@ impl Desktop {
     fn dock_items(&self) -> Vec<AppKind> {
         let mut items = Vec::from(DOCK_APPS);
         items.extend(self.apps.iter().map(|(i, _)| AppKind::App(*i)));
-        for win in self.windows.iter().flatten() {
+        for win in self.windows.iter().flatten().filter(|w| !w.popup()) {
             if !items.contains(&win.kind) {
                 items.push(win.kind);
             }
         }
+        items.truncate(((self.width - 40) / DOCK_STEP - 3).max(1) as usize); // เต็มความกว้างจอแล้วพอ
         items
     }
 
@@ -1131,7 +1153,7 @@ impl Desktop {
 
     // หน้าต่างบนสุดที่ (x, y) อยู่ในกรอบ (ไม่นับที่ย่อไว้)
     fn window_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.order.iter().rev().copied().find(|&s| matches!(&self.windows[s], Some(w) if !w.minimized && w.rect.contains(x, y)))
+        self.order.iter().rev().copied().find(|&s| matches!(&self.windows[s], Some(w) if !w.minimized && w.reach().contains(x, y)))
     }
 
     // ---------- จัดการหน้าต่าง ----------
@@ -1162,7 +1184,7 @@ impl Desktop {
             }
             AppKind::Settings => self.open_settings(Page::Home),
             AppKind::NetSurf => self.open_browser(None),
-            AppKind::User => self.open_terminal_app(),
+            AppKind::User | AppKind::Linux(_) => self.open_terminal_app(),
             AppKind::Viewer | AppKind::Player | AppKind::Video => self.open(AppKind::Files), // เลือกรูปจาก Files ก่อน
         }
     }
@@ -1432,13 +1454,14 @@ impl Desktop {
 
     // หน้าต่างของโปรแกรมผู้ใช้: เปิดอันที่โปรแกรมเพิ่งสร้าง, วาดส่วนที่โปรแกรมส่งภาพมา, ปิดอันที่โปรแกรมเลิกใช้
     fn sync_program_windows(&mut self) {
-        usergfx::set_screen((self.width, self.height), self.work());
+        usergfx::set_screen((self.width, self.height), self.work(), self.second);
         let mut opened = false;
         for new in usergfx::take_new() {
             opened = true;
             let title = if new.title.is_empty() { String::from("Program") } else { new.title };
             // หน้าต่างของแอปที่ติดตั้ง ได้ไอคอนและที่ใน Dock ของแอปนั้น
-            let kind = self.launched.iter().find(|(pid, _)| *pid == new.pid).map_or(AppKind::User, |(_, kind)| *kind);
+            let kind = self.launched.iter().find(|(pid, _)| *pid == new.pid).map(|(_, kind)| *kind);
+            let kind = kind.unwrap_or_else(|| if new.raw { AppKind::of_program(new.id) } else { AppKind::User });
             let mut user = UserWin::new(new.id, new.pid, new.w, new.h);
             (user.raw, user.see_through) = (new.raw, new.see_through);
             if let usergfx::Style::Popup { .. } = new.style {
@@ -1454,7 +1477,7 @@ impl Desktop {
         let mut gone = Vec::new();
         let mut changed = NO_RECT;
         let mut moved = NO_RECT;
-        let mut new_menus = false;
+        let (mut new_menus, mut renamed) = (false, false);
         let mut wants = Vec::new();
         let layered = self.layered;
         let (now, drag) = (crate::pic::ticks(), self.drag);
@@ -1469,6 +1492,11 @@ impl Desktop {
             };
             let raw = u.raw;
             new_menus |= change.menus;
+            if change.menus && matches!(win.kind, AppKind::User | AppKind::Linux(_)) {
+                let kind = AppKind::of_program(u.id);
+                renamed |= kind != win.kind;
+                win.kind = kind;
+            }
             wants.extend(change.wants.into_iter().map(|w| (slot, w)));
             if raw {
                 win.fixed = change.fixed || matches!(change.style, usergfx::Style::Popup { .. });
@@ -1495,7 +1523,7 @@ impl Desktop {
                 // เมนูลอยอยู่ตรงไหนขึ้นกับหน้าต่างของมัน (ลากหน้าต่างแล้วเมนูไปด้วย)
                 win.style = change.style;
                 win.owner = change.owner;
-                if let usergfx::Style::Popup { parent, x, y } = win.style {
+                if let usergfx::Style::Popup { parent, x, y, .. } = win.style {
                     if let Some((_, c)) = origins.iter().find(|o| o.0 == parent) {
                         if (win.rect.x, win.rect.y) != (c.x + x, c.y + y) {
                             (win.rect.x, win.rect.y) = (c.x + x, c.y + y);
@@ -1541,6 +1569,9 @@ impl Desktop {
                 self.close_menu();
             }
             self.mark_sheet(Rect::new(0, 0, self.width / 2, BAR_H));
+        }
+        if renamed {
+            self.mark_sheet(self.dock_area());
         }
         self.mark(changed);
     }
@@ -1615,7 +1646,7 @@ impl Desktop {
 
     // เมนูลอยของโปรแกรม: ไม่มีกรอบ ไม่แย่งการใช้งาน อยู่เหนือหน้าต่างของมัน
     fn open_popup(&mut self, kind: AppKind, user: UserWin, style: usergfx::Style, size: (i32, i32)) {
-        let usergfx::Style::Popup { parent, x, y } = style else { return };
+        let usergfx::Style::Popup { parent, x, y, .. } = style else { return };
         let owner = self.windows.iter().flatten().find(|w| matches!(&w.app, App::User(u) if u.id == parent));
         let corner = owner.map_or((0, 0), |w| (w.content().x, w.content().y));
         let rect = Rect::new(corner.0 + x, corner.1 + y, size.0, size.1);
@@ -2694,8 +2725,7 @@ impl Desktop {
             };
         };
         let kind = win.kind;
-        // หน้าต่างของโปรแกรมที่สั่งจาก Terminal เปิดซ้ำจากเมนูไม่ได้ (ไม่รู้ว่าสั่งด้วยอะไร) รูปกับเพลงต้องมีไฟล์ก่อน
-        let again = !matches!(kind, AppKind::User | AppKind::Viewer | AppKind::Player | AppKind::Video);
+        let again = kind.opens_again();
         if which == 0 {
             return vec![
                 item("New window", "", MenuCmd::NewWindow(kind), again),
@@ -3013,7 +3043,7 @@ impl Desktop {
                 if !slots.is_empty() {
                     items.push(separator());
                 }
-                items.push(item("New window", "", MenuCmd::NewWindow(kind), true));
+                items.push(item("New window", "", MenuCmd::NewWindow(kind), kind.opens_again()));
                 if !slots.is_empty() {
                     items.push(item("Quit", "", MenuCmd::Quit(kind), true));
                 }
@@ -3424,7 +3454,7 @@ impl Desktop {
         let (layered, mut recompose) = (self.layered, false);
         if self.windows.iter().flatten().any(|w| matches!(&w.app, App::TaskManager(t) if t.due(now))) {
             for (slot, w) in self.windows.iter().enumerate() {
-                if let Some(w) = w.as_ref().filter(|w| !matches!(w.kind, AppKind::User | AppKind::App(_) | AppKind::NetSurf)) {
+                if let Some(w) = w.as_ref().filter(|w| !matches!(w.kind, AppKind::User | AppKind::Linux(_) | AppKind::App(_) | AppKind::NetSurf)) {
                     open_windows.push(WindowInfo { slot, title: w.title.clone(), icon: w.kind.icon() });
                 }
             }
@@ -3770,7 +3800,9 @@ impl Desktop {
             }
             let Some(win) = &self.windows[slot] else { continue };
             if win.popup() {
-                items.push(Item::Shadow { rect, radius: 9, blur: 16, down: 5, alpha: 0.30 });
+                if win.reach() == rect {
+                    items.push(Item::Shadow { rect, radius: 9, blur: 16, down: 5, alpha: 0.30 });
+                }
                 items.push(if win.see_through() { Item::Float { id, rect } } else { Item::Window { id, rect, radius: 6 } });
                 continue;
             }
@@ -4150,7 +4182,7 @@ impl Desktop {
 
     // หน้าต่างของแอปนี้ เรียงจากบนสุดลงล่าง
     fn windows_of(&self, kind: AppKind) -> Vec<usize> {
-        self.order.iter().rev().copied().filter(|&s| matches!(&self.windows[s], Some(w) if w.kind == kind)).collect()
+        self.order.iter().rev().copied().filter(|&s| matches!(&self.windows[s], Some(w) if w.kind == kind && !w.popup())).collect()
     }
 
     // คลิกไอคอนใน Dock: ยังไม่เปิด = เปิด, เปิดอยู่ = ยกขึ้นมา (ย่ออยู่ก็คืน), ใช้อยู่แล้ว = ย่อลง
@@ -5623,7 +5655,7 @@ fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>, p
         return; // หน้าต่างนี้ไม่อยู่ในส่วนที่ต้องวาด ข้ามทั้งบาน
     }
     if win.popup() {
-        if !plain {
+        if !plain && win.reach() == r {
             draw_shadow(c, r, 200);
         }
         if let App::User(u) = &win.app {

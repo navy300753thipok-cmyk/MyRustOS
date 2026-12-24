@@ -240,6 +240,39 @@ static void unix_tests(void) {
 }
 
 /* the other kinds of descriptors, and system calls that programs of ordinary Linux distributions use */
+/* the desktop is a Wayland compositor: say hello, ask for the list of what it offers, and wait until it has answered everything */
+static void window_tests(void) {
+    struct { unsigned short family; char path[108]; } a = {1, "/tmp/.run-"};
+    static unsigned char in[4096];
+    u32 uid = S0(102), hello[] = {1, 12 << 16 | 1, 2, 1, 12 << 16 | 0, 3}, bad[] = {77, 8 << 16};
+    int at = 10, got = 0, names = 0, done = 0, shell = 0, digits = 1;
+    for (u32 n = uid; n >= 10; n /= 10) digits++;
+    for (int i = digits; i--; uid /= 10) a.path[at + i] = '0' + uid % 10;
+    memcpy(a.path + at + digits, "/wayland-0", 11);
+    int c = S3(41, 1, 1, 0);
+    long joined = S3(42, c, &a, 110);
+    S3(1, c, hello, 24);
+    while (joined == 0 && !done && got < 4000) {
+        long n = S3(0, c, in + got, 4096 - got);
+        if (n <= 0) break;
+        got += n;
+        names = shell = done = 0;
+        for (int p = 0; p + 8 <= got; ) {
+            u32 *m = (u32 *)(in + p);
+            if (m[0] == 2) names++;
+            if (m[0] == 2 && same((char *)(m + 4), "xdg_wm_base")) shell = 1;
+            if (m[0] == 3) done = 1;
+            p += m[1] >> 16;
+        }
+    }
+    check("the desktop offers windows to programs (Wayland)", joined == 0 && names >= 10 && shell && done, joined ? joined : names);
+    S3(1, c, bad, 8);
+    long n = 1;
+    for (got = 0; n > 0; got += n > 0 ? n : 0) n = S3(0, c, in, 4096);
+    check("a program that breaks the rules is told so and cut off", n == 0 && got > 16, got);
+    S1(3, c);
+}
+
 static void fd_tests(void) {
     char text[400];
     u64 n = 0, t1[2], t2[2];
@@ -942,6 +975,7 @@ __attribute__((used)) static void start(u64 *sp) {
     }
     thread_tests();
     unix_tests();
+    window_tests();
     fd_tests();
     memory_tests();
     lock_tests();

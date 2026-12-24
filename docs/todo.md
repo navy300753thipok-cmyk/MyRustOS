@@ -119,7 +119,10 @@
 - ✅ ขั้น 1 (2026-12-24): ห้อง Debian + apt (`sudo debian install`, `sudo apt install NAME`), glibc, โปรแกรมแบบที่อยู่ตายตัว, unix socket และการส่งไฟล์ข้ามโปรแกรม, เทอร์มินัลเสมือน, /proc
   - ลองแล้ว: bash apt dpkg gcc make python3 tmux nano htop top strace
   - ยังไม่ได้: sudo/su ข้างในห้อง (ใช้ `sudo debian` จากข้างนอก), inotify, บริการที่ต้องมี systemd, exec ขณะมีหลาย thread, Ctrl+Z
-- ⬜ ขั้น 2: หน้าต่างของโปรแกรม Linux (Wayland) เริ่มจากโปรแกรมเล็ก
+- ✅ ขั้น 2 (2026-12-24): หน้าต่างของโปรแกรม Linux (Wayland) เช่น `sudo apt install mousepad` แล้วพิมพ์ `mousepad`
+  - ลองแล้ว: mousepad gnome-calculator foot gtk4-widget-factory (GTK), featherpad (Qt) | เมนู หน้าต่างโต้ตอบ พิมพ์ไทย คัดลอก/วาง สองจอ การ์ดจอ 3D โปรแกรมเกเร
+  - ยังไม่ได้: ลากของข้ามโปรแกรม, โปรแกรมที่ใช้ 3D, จอความละเอียดสูง, D-Bus
+  - ทำต่อได้: เปิดโปรแกรมที่ลงแล้วจากเมนูแอป (อ่านไฟล์ .desktop) พร้อมไอคอนจริงของมัน
 - ⬜ ขั้น 3: เครื่องยนต์ของ Chromium แบบไม่มีหน้าต่าง (ถ่ายภาพเว็บ)
 - ⬜ ขั้น 4: Chromium/Brave เต็มตัว + ปุ่มใน App Store
 - Steam: ไกลกว่านั้นมาก (โปรแกรม 32 บิต, 3D ของโปรแกรม)
