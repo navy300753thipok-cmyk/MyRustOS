@@ -37,6 +37,7 @@ pub struct Video {
     bar: bool,
     bar_until: u64,
     pointer: Option<(i32, i32)>,
+    only_picture: bool, // update ครั้งล่าสุดเปลี่ยนแค่ภาพ แถบควบคุมเหมือนเดิม
     width: i32,
     height: i32,
 }
@@ -48,7 +49,7 @@ impl Video {
             m.set_box(PIXEL_WIDTH as usize, PIXEL_HEIGHT as usize);
             m.play(true);
         }
-        Video { path: String::from(path), media, about: None, shown: None, position: 0, playing: true, waiting: true, quiet: 0, bar: true, bar_until: crate::pic::ticks() + HIDE, pointer: None, width: PIXEL_WIDTH, height: PIXEL_HEIGHT }
+        Video { path: String::from(path), media, about: None, shown: None, position: 0, playing: true, waiting: true, quiet: 0, bar: true, bar_until: crate::pic::ticks() + HIDE, pointer: None, only_picture: false, width: PIXEL_WIDTH, height: PIXEL_HEIGHT }
     }
 
     pub fn title(&self) -> String {
@@ -80,7 +81,9 @@ impl Video {
     // คืน (ต้องวาดใหม่, เพิ่งรู้ขนาดภาพ)
     pub fn update(&mut self, now: u64) -> (bool, bool) {
         let Ok(m) = &self.media else { return (false, false) };
+        m.set_raw(crate::compose::active());
         let mut changed = false;
+        let mut picture = false;
         let mut sized = false;
         if self.about.is_none() {
             self.about = m.about();
@@ -88,8 +91,11 @@ impl Video {
             sized = changed;
         }
         if self.shown.as_ref().map_or(0, |s| s.serial) != m.serial.load(Ordering::Acquire) {
+            let had = self.shown.as_ref().map(|s| (s.film.is_some(), s.w, s.h));
             self.shown = m.shown();
-            changed = true;
+            picture = true;
+            // ภาพแรก หรือเพิ่งเปลี่ยนวิธีวาด/ขนาด: ขอบดำรอบภาพเปลี่ยนด้วย
+            changed |= had != self.shown.as_ref().map(|s| (true, s.w, s.h));
         }
         let (playing, waiting) = (m.is_playing(), m.waiting.load(Ordering::Acquire));
         let position = m.now();
@@ -106,7 +112,31 @@ impl Video {
             self.bar = true;
             changed = true;
         }
-        (changed, sized)
+        self.only_picture = !changed;
+        (changed || picture, sized)
+    }
+
+    pub fn only_picture(&self) -> bool {
+        self.only_picture
+    }
+
+    // ภาพดิบที่ให้การ์ดจอแปลงสีเอง: (ภาพ, เลขลำดับ, วางตรงไหนของหน้าต่าง)
+    pub fn film(&self) -> Option<(Arc<crate::h264::Picture>, u32, Rect)> {
+        let s = self.shown.as_ref()?;
+        Some((s.film.clone()?, s.serial, self.place(s)))
+    }
+
+    // ส่วนของหน้าต่างที่ต้องอยู่เหนือภาพ
+    pub fn over_picture(&self) -> Option<Rect> {
+        self.bar.then(|| self.panel())
+    }
+
+    // ภาพพอดีหน้าต่างตามสัดส่วน อยู่ตรงกลาง
+    fn place(&self, s: &media::Shown) -> Rect {
+        // ขณะกำลังเปลี่ยนขนาดหน้าต่าง ภาพขนาดใหม่ยังไม่มา: ยืดภาพเดิมไปก่อน
+        let (w, h) = media::fit((s.w, s.h), (self.width.max(1) as usize, self.height.max(1) as usize));
+        let (w, h) = if (w as i32 - s.w as i32).abs() <= 2 && (h as i32 - s.h as i32).abs() <= 2 { (s.w, s.h) } else { (w, h) };
+        Rect::new((self.width - w as i32) / 2, (self.height - h as i32) / 2, w as i32, h as i32)
     }
 
     pub fn hover(&mut self, at: Option<(i32, i32)>) -> bool {
@@ -210,11 +240,10 @@ impl Video {
     pub fn draw(&self, c: &mut Canvas, x: i32, y: i32) {
         let all = Rect::new(x, y, self.width, self.height);
         match &self.shown {
+            Some(s) if s.film.is_some() => c.fill_rect(all, BACK), // การ์ดวางภาพทับให้
             Some(s) => {
-                // ขณะกำลังเปลี่ยนขนาดหน้าต่าง ภาพขนาดใหม่ยังไม่มา: ยืดภาพเดิมไปก่อน
-                let (w, h) = media::fit((s.w, s.h), (self.width.max(1) as usize, self.height.max(1) as usize));
-                let (w, h) = if (w as i32 - s.w as i32).abs() <= 2 && (h as i32 - s.h as i32).abs() <= 2 { (s.w, s.h) } else { (w, h) };
-                let r = Rect::new(x + (self.width - w as i32) / 2, y + (self.height - h as i32) / 2, w as i32, h as i32);
+                let r = self.place(s);
+                let r = Rect::new(x + r.x, y + r.y, r.w, r.h);
                 for side in [
                     Rect::new(all.x, all.y, all.w, r.y - all.y), Rect::new(all.x, r.bottom(), all.w, all.bottom() - r.bottom()),
                     Rect::new(all.x, r.y, r.x - all.x, r.h), Rect::new(r.right(), r.y, all.right() - r.right(), r.h),

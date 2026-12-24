@@ -86,8 +86,17 @@ impl Screen {
         Some(screen)
     }
 
+    // ฉากที่การ์ดประกอบเองจากหลายภาพ (compose.rs): ไม่มี back buffer
+    pub fn layered(width: usize, height: usize) -> Screen {
+        Screen { base: 0, stride: 0, width, height, format: crate::compose::FORMAT }
+    }
+
     pub fn is_card(&self) -> bool {
         self.base == 0
+    }
+
+    pub fn is_layered(&self) -> bool {
+        self.stride == 0
     }
 
     pub fn width(&self) -> usize {
@@ -174,7 +183,7 @@ impl Screen {
         }
     }
 
-    fn draw_scene(&self, back: &mut [u32], dirty: Rect, draw: &(dyn Fn(&mut Canvas) + Sync)) {
+    pub fn draw_scene(&self, back: &mut [u32], dirty: Rect, draw: &(dyn Fn(&mut Canvas) + Sync)) {
         let dirty = dirty.intersect(self.bounds());
         if dirty.is_empty() {
             return;
@@ -237,6 +246,9 @@ impl Screen {
     // ภาพที่อยู่บนจอตอนนี้ (ไม่มีลูกศรเมาส์) เป็น RGB สามไบต์ต่อจุด
     pub fn picture(&self, r: Rect) -> Vec<u8> {
         let r = r.intersect(self.bounds());
+        if self.is_layered() {
+            return crate::compose::picture(r);
+        }
         let back = BACK_BUFFER.lock();
         let mut out = Vec::with_capacity((r.w * r.h * 3) as usize);
         let f = self.format;
@@ -277,8 +289,14 @@ impl Screen {
 
     // วาดทั้งจอซ้ำ ๆ แบบต่าง ๆ แล้วจับเวลา + เทียบว่าภาพเหมือนกันทุกจุด (จอหยุดตอบสนองราว 2 วินาทีระหว่างวัด)
     pub fn benchmark(&self, draw: &(dyn Fn(&mut Canvas) + Sync)) -> String {
-        let mut back = BACK_BUFFER.lock();
-        let back = &mut back[..self.width * self.height];
+        let mut guard = BACK_BUFFER.lock();
+        // การ์ดประกอบฉากเอง: วัดทางเดิม (CPU วาดทุกอย่าง) บน back buffer ชั่วคราว
+        let mut spare = if self.is_layered() { blank(self.width * self.height) } else { None };
+        let back = match &mut spare {
+            Some(b) => &mut b[..],
+            None if self.is_layered() => return String::from("not enough memory"),
+            None => &mut guard[..self.width * self.height],
+        };
         let all = self.bounds();
         let mut out = alloc::format!("{} x {}, {} core(s) draw\n", self.width, self.height, HELPER_COUNT.load(Ordering::Relaxed) + 1);
         let mut first: Option<(u64, Vec<u32>)> = None;
@@ -290,7 +308,7 @@ impl Screen {
             let same = if picture[..] == back[..] { "same picture" } else { "PICTURE DIFFERS" };
             out.push_str(&alloc::format!("draw  {:<13} {:>6} us  {}.{:02}x  {}\n", name, time, *before / time.max(1), *before * 100 / time.max(1) % 100, same));
         }
-        if self.is_card() {
+        if self.is_card() && !self.is_layered() {
             // เวลาที่ CPU ของเราเสียไป กับเวลาจนภาพขึ้นจอจริง
             virtio_gpu::finish();
             let mut asked = 0;
@@ -432,6 +450,11 @@ pub fn panic_screen() -> Option<Screen> {
         }
     }
     Some(screen)
+}
+
+// การ์ดประกอบฉากเองแล้ว ไม่ต้องใช้ back buffer
+pub fn release() {
+    *BACK_BUFFER.lock() = Vec::new();
 }
 
 // เตรียม back buffer ให้พอสำหรับขนาดใหม่ (จอแบบเดิม) false = RAM ไม่พอ

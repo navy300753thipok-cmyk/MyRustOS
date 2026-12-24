@@ -1911,6 +1911,7 @@ impl Terminal {
                     let _ = writeln!(self, "core {:2}  {:3}%  {}", i, load, bar);
                 }
             }
+            "gpu" if args.trim() == "check" => self.start_job("gpu check", crate::compose::check_job),
             "gpu" if args.trim() == "test" => self.start_job("gpu test", crate::virgl::test),
             "gpu" => {
                 for card in crate::gpu::cards() {

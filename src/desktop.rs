@@ -18,6 +18,7 @@ use crate::video::{self, Video};
 use crate::login::Login;
 use crate::users::{self, User};
 use crate::usergfx::{self, UserWin};
+use crate::compose::Item;
 use crate::virtio_gpu;
 use crate::editor::{self, Editor};
 use crate::framebuffer::Screen;
@@ -216,9 +217,25 @@ struct Window {
     placement: Placement,
     fixed: bool,       // แอปบอกว่าปรับขนาดไม่ได้
     normal_rect: Rect, // ขนาด/ตำแหน่งก่อนขยายหรือ snap (คืนกลับเมื่อ restore)
+    // เมื่อการ์ดประกอบฉาก (compose.rs): ภาพของหน้าต่างนี้อยู่ในการ์ดด้วยเลขนี้ และส่วน stale (นับจากมุมหน้าต่าง) ยังไม่ได้วาดใหม่
+    id: u64,
+    stale: Rect,
+    drawn: (i32, i32), // ขนาดที่วาดไว้ล่าสุด
 }
 
 impl Window {
+    // เนื้อในกรอบ r (พิกัดฉาก) เปลี่ยน: การ์ดประกอบฉาก = จำไว้ที่หน้าต่างนี้บานเดียว, CPU วาด = ทุกอย่างในกรอบต้องวาดใหม่
+    fn touch(&mut self, r: Rect, layered: bool, changed: &mut Rect) {
+        if layered {
+            let r = r.intersect(self.rect);
+            if !r.is_empty() {
+                self.stale = self.stale.union(Rect::new(r.x - self.rect.x, r.y - self.rect.y, r.w, r.h));
+            }
+        } else {
+            *changed = changed.union(r);
+        }
+    }
+
     fn resizable(&self) -> bool {
         self.kind.resizable() && !self.fixed
     }
@@ -528,6 +545,13 @@ pub struct Desktop {
     second: Option<Rect>,     // จอที่สอง ต่อทางขวาของจอหลัก (width, height = จอหลัก ที่มีแถบเมนูกับ Dock)
     card_pointer: Option<(Cursor, i32, i32)>, // การ์ดจอวาดลูกศรให้อยู่: รูปและตำแหน่งที่บอกมันล่าสุด
     dirty: Rect,
+    // ใช้เมื่อการ์ดประกอบฉาก (layered): แต่ละชั้นจำเองว่าส่วนไหนต้องวาดใหม่
+    layered: bool,
+    recompose: bool,        // แค่ของย้ายที่ เนื้อไม่เปลี่ยน
+    sheet_dirty: Rect,      // แถบ Dock เมนู
+    base_stale: Rect,       // พื้นหลังกับไอคอน
+    drawn_focus: Option<u64>,
+    shot_sent: bool,        // ภาพของแอนิเมชันอยู่ในการ์ดแล้ว
     opened: i32, // นับหน้าต่างที่เคยเปิด ใช้วางหน้าต่างใหม่แบบเหลื่อมกัน
     last_title_click: Option<(usize, u64)>,  // คลิกแถบชื่อล่าสุด: ดับเบิลคลิก = ขยาย/คืนขนาด
     right_down: bool,
@@ -559,6 +583,9 @@ pub struct Desktop {
 pub static DESKTOP: SpinLock<Desktop> = SpinLock::new(Desktop::new());
 
 const NO_RECT: Rect = Rect::new(0, 0, 0, 0);
+static WINDOW_IDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+// แผงและเมนูเป็นกระจก (การ์ดเบลอของข้างหลังและทำเงาให้) ไม่งั้นทึบเหมือนเดิม
+static GLASS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 impl Desktop {
     const fn new() -> Desktop {
@@ -621,6 +648,12 @@ impl Desktop {
             desktop_focus: false,
             second: None,
             card_pointer: None,
+            layered: false,
+            recompose: false,
+            sheet_dirty: NO_RECT,
+            base_stale: NO_RECT,
+            drawn_focus: None,
+            shot_sent: false,
         }
     }
 
@@ -793,6 +826,38 @@ impl Desktop {
 
     fn mark(&mut self, r: Rect) {
         self.dirty = self.dirty.union(r);
+        self.sheet_dirty = self.sheet_dirty.union(r);
+    }
+
+    // เปลี่ยนเฉพาะของที่ลอยอยู่บนสุด (แถบเมนู Dock เมนู แจ้งเตือน): ของข้างใต้ยังเหมือนเดิม
+    fn mark_sheet(&mut self, r: Rect) {
+        if self.layered {
+            self.sheet_dirty = self.sheet_dirty.union(r);
+            self.recompose = true;
+        } else {
+            self.mark(r);
+        }
+    }
+
+    // ของย้ายที่ (r = ที่เก่ารวมที่ใหม่) เนื้อของทุกอย่างเหมือนเดิม
+    fn mark_moved(&mut self, r: Rect) {
+        if r.is_empty() {
+            return;
+        }
+        self.recompose = true;
+        // ส่วนที่รอวาดจดไว้เป็นพิกัดฉาก ถ้าหน้าต่างย้ายไปแล้วจะไม่ตรงบาน: จดที่ใหม่เพิ่ม
+        if !self.layered || !self.dirty.is_empty() {
+            self.mark(r);
+        }
+    }
+
+    // ลำดับหรือจำนวนหน้าต่างเปลี่ยน: การ์ดประกอบใหม่เอง ที่ต้องวาดมีแค่แถบเมนู (ชื่อแอป) กับ Dock (จุดใต้ไอคอน)
+    fn mark_windows(&mut self) {
+        if self.layered {
+            self.mark_sheet(self.menu_bar().union(self.dock_area()));
+        } else {
+            self.mark_all();
+        }
     }
 
     fn mark_all(&mut self) {
@@ -903,7 +968,7 @@ impl Desktop {
         self.dock_zoom = (self.dock_zoom + if near { 32 } else { -32 } * ticks).clamp(0, 256);
         if (old.1, old.2) != (self.dock_zoom, self.dock_x) {
             let area = old.0.union(self.dock_paint());
-            self.mark(area);
+            self.mark_sheet(area);
         }
     }
 
@@ -1128,7 +1193,7 @@ impl Desktop {
         match action {
             Some(settings::Action::Wallpaper(i)) => self.set_wallpaper(i),
             Some(settings::Action::LookChanged) => self.mark_all(),
-            Some(settings::Action::LanguageChanged) => self.mark(self.target_rect(Target::Language)),
+            Some(settings::Action::LanguageChanged) => self.mark_sheet(self.target_rect(Target::Language)),
             None => {}
         }
     }
@@ -1271,6 +1336,7 @@ impl Desktop {
         let mut gone = Vec::new();
         let mut changed = NO_RECT;
         let mut new_menus = false;
+        let layered = self.layered;
         for (slot, win) in self.windows.iter_mut().enumerate() {
             let Some(win) = win else { continue };
             let App::User(u) = &win.app else { continue };
@@ -1280,11 +1346,11 @@ impl Desktop {
                     new_menus |= menus;
                     if let Some(t) = title {
                         win.title = t;
-                        changed = changed.union(win.area());
+                        win.touch(win.area(), layered, &mut changed);
                     }
                     if !r.is_empty() && !win.minimized {
                         let c = win.content();
-                        changed = changed.union(Rect::new(c.x + r.x, c.y + r.y, r.w, r.h).intersect(c));
+                        win.touch(Rect::new(c.x + r.x, c.y + r.y, r.w, r.h).intersect(c), layered, &mut changed);
                     }
                 }
             }
@@ -1297,7 +1363,7 @@ impl Desktop {
             if self.bar_menu.is_some() {
                 self.close_menu();
             }
-            self.mark(Rect::new(0, 0, self.width / 2, BAR_H));
+            self.mark_sheet(Rect::new(0, 0, self.width / 2, BAR_H));
         }
         self.mark(changed);
     }
@@ -1314,12 +1380,12 @@ impl Desktop {
             let at = (over == Some(slot) && c.contains(x, y)).then_some((x - c.x, y - c.y));
             if let App::Video(v) = &mut win.app {
                 if v.hover(at) {
-                    changed = changed.union(c);
+                    win.touch(c, self.layered, &mut changed);
                 }
             }
             if let App::Settings(s) = &mut win.app {
                 if s.hover(at) {
-                    changed = changed.union(c);
+                    win.touch(c, self.layered, &mut changed);
                 }
             }
         }
@@ -1365,6 +1431,9 @@ impl Desktop {
             placement: Placement::Normal,
             fixed: false,
             normal_rect: rect,
+            id: WINDOW_IDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            stale: NO_RECT,
+            drawn: (0, 0),
         });
         // ใช้ช่องว่างเดิมถ้ามี ไม่มีก็ต่อท้าย Vec (Vec ขอที่เพิ่มจาก heap เอง)
         let slot = match self.windows.iter().position(|w| w.is_none()) {
@@ -1380,7 +1449,8 @@ impl Desktop {
         self.order.push(slot);
         self.start_open = false;
         self.desktop_focus = false;
-        self.mark_all();
+        self.mark_sheet(shadowed(self.start_rect()));
+        self.mark_windows();
         if let Some(picture) = self.picture_of(slot) {
             self.start_anim(Some(slot), picture, (crate::anim::smaller(rect), 0), (rect, 256), 14);
         }
@@ -1402,22 +1472,23 @@ impl Desktop {
         // วาดที่มุม (0, 0) ของภาพ แบบไม่มีเงาและมุมโค้ง (สองอย่างนั้นวาดสดทุกเฟรม) แล้วคืนค่าเดิม
         win.rect = Rect::new(0, 0, real.0.w, real.0.h);
         win.placement = Placement::Maximized;
-        draw_window(&mut Canvas::new(&mut pixels, w, h, w, format), win, true, None);
+        draw_window(&mut Canvas::new(&mut pixels, w, h, w, format), win, true, None, true);
         (win.rect, win.placement) = real;
         Some((pixels, (w, h)))
     }
 
     fn start_anim(&mut self, slot: Option<usize>, picture: (Vec<u32>, (usize, usize)), from: (Rect, u32), to: (Rect, u32), length: u64) {
         self.anim = Some(Anim::new(slot, picture.0, picture.1, from, to, length));
-        self.mark_all();
+        self.shot_sent = false;
+        self.mark_windows();
     }
 
     // จบทันที: แสดงของจริง
     fn end_anim(&mut self) {
         if let Some(anim) = self.anim.take() {
-            self.mark(shadow_area(anim.rect));
+            self.mark_moved(shadow_area(anim.rect));
             if let Some(Some(win)) = anim.slot.and_then(|s| self.windows.get(s)) {
-                self.mark(win.area());
+                self.mark_moved(win.area());
             }
         }
     }
@@ -1429,7 +1500,7 @@ impl Desktop {
             self.end_anim();
         } else if old != (anim.rect, anim.alpha) {
             let area = shadow_area(old.0).union(shadow_area(anim.rect));
-            self.mark(area);
+            self.mark_moved(area);
         }
     }
 
@@ -1473,7 +1544,7 @@ impl Desktop {
             }
         }
         if changed {
-            self.mark_all();
+            self.mark_windows();
         }
         if was_minimized {
             self.end_anim();
@@ -1505,7 +1576,7 @@ impl Desktop {
             self.order.insert(0, slot);
         }
         self.drag = None;
-        self.mark_all();
+        self.mark_windows();
     }
 
     // กรอบของการวางแต่ละแบบ (Normal ใช้ขนาดเดิมของหน้าต่าง จึงไม่มีในนี้)
@@ -1543,7 +1614,8 @@ impl Desktop {
         win.placement = p;
         win.minimized = false;
         win.set_rect(rect);
-        self.mark_all();
+        win.stale = Rect::new(0, 0, rect.w, rect.h);
+        self.mark_windows();
         if visible && old != rect {
             if let Some(picture) = if program { before } else { self.picture_of(slot) } {
                 self.start_anim(Some(slot), picture, (old, 256), (rect, 256), 16);
@@ -1571,9 +1643,9 @@ impl Desktop {
     }
 
     fn show_toast(&mut self, text: String) {
-        self.mark(shadowed(self.toast_rect()));
+        self.mark_sheet(shadowed(self.toast_rect()));
         self.toast = Some((text, crate::pic::ticks() + 400));
-        self.mark(shadowed(self.toast_rect()));
+        self.mark_sheet(shadowed(self.toast_rect()));
     }
 
     // ---------- เมาส์ ----------
@@ -1676,6 +1748,7 @@ impl Desktop {
         let work = self.work_on(here);
         let width = self.canvas().w;
         let mut changed = NO_RECT;
+        let mut shifted = NO_RECT;
         let mut new_drag = None;
         let mut snap = None;
         match drag {
@@ -1696,14 +1769,14 @@ impl Desktop {
                     win.placement = Placement::Normal;
                     win.set_rect(Rect::new(px - offset_x, (py - offset_y).max(work.y), normal.w, normal.h));
                     new_drag = Some(Drag::Move { slot, offset_x, offset_y, start_x, start_y });
-                    changed = old.union(win.area()); // หน้าต่างเต็มจอหดลง
+                    shifted = old.union(win.area()); // หน้าต่างเต็มจอหดลง
                 } else {
                     // ไม่ให้ลากจนแถบชื่อหลุดจอ จะได้ลากกลับมาได้เสมอ
                     let x = (px - offset_x).clamp(-(win.rect.w - 80), width - 80);
                     let y = (py - offset_y).clamp(work.y, work.bottom() - TITLE_HEIGHT);
                     if x != win.rect.x || y != win.rect.y {
                         win.set_rect(Rect::new(x, y, win.rect.w, win.rect.h));
-                        changed = old.union(win.area());
+                        shifted = old.union(win.area());
                     }
                 }
                 // ชนขอบจอ = เตรียม snap (ปล่อยเมาส์แล้วค่อยวาง)
@@ -1741,7 +1814,7 @@ impl Desktop {
                     let old = win.area();
                     win.placement = Placement::Normal;
                     win.set_rect(r);
-                    changed = old.union(win.area());
+                    shifted = old.union(win.area());
                 }
             }
             Drag::Icon { index, offset_x, offset_y, start_x, start_y, ghost } => {
@@ -1763,7 +1836,7 @@ impl Desktop {
                     App::User(u) => u.mouse(usergfx::MOVE, px - c.x, py - c.y, 1),
                     _ => {}
                 }
-                changed = c;
+                win.touch(c, self.layered, &mut changed);
             }
             Drag::Band { start_x, start_y, rect } => {
                 let (x0, y0) = (start_x.min(px), start_y.min(py).max(work.y));
@@ -1794,7 +1867,7 @@ impl Desktop {
         if self.drag_carries_files() {
             // ถังขยะใน Dock สว่างขึ้นตอนลากของมาชี้ (วาดใหม่แค่ส่วนถัง + ป้าย)
             let trash = self.target_rect(Target::Trash);
-            self.mark(self.hot_area(trash));
+            self.mark_sheet(self.hot_area(trash));
         }
         if snap != self.snap {
             for p in [self.snap, snap].into_iter().flatten() {
@@ -1802,6 +1875,7 @@ impl Desktop {
             }
             self.snap = snap;
         }
+        self.mark_moved(shifted);
         self.mark(changed);
     }
 
@@ -1831,7 +1905,7 @@ impl Desktop {
             }
         }
         if self.drag_carries_files() {
-            self.mark(self.hot_area(self.target_rect(Target::Trash)));
+            self.mark_sheet(self.hot_area(self.target_rect(Target::Trash)));
         }
         match self.drag {
             Some(Drag::Band { rect, .. }) => self.mark(rect),
@@ -1948,8 +2022,8 @@ impl Desktop {
                 return; // คลิกที่ว่างในเมนู: ไม่ทำอะไร
             }
             self.start_open = false;
-            self.mark(shadowed(self.start_rect()));
-            self.mark(self.dock_area());
+            self.mark_sheet(shadowed(self.start_rect()));
+            self.mark_sheet(self.dock_area());
             match item {
                 Some(StartTarget::App(i)) => {
                     if let Some((_, action)) = self.start_items().get(i) {
@@ -1975,7 +2049,7 @@ impl Desktop {
             let menu = self.net_menu_rect();
             let items = self.net_menu_items();
             self.net_menu_open = false;
-            self.mark(shadowed(menu).union(self.target_rect(Target::Net)));
+            self.mark_sheet(shadowed(menu).union(self.target_rect(Target::Net)));
             if items[0].contains(x, y) {
                 net::set_enabled(!net::enabled());
             } else if items[1].contains(x, y) {
@@ -2102,7 +2176,7 @@ impl Desktop {
                     if select {
                         self.drag = Some(Drag::Select { slot });
                     }
-                    self.mark(content.union(Rect::new(content.x, content.y - TITLE_HEIGHT, content.w, TITLE_HEIGHT)));
+                    self.mark_window(slot);
                     self.files_action(action);
                     self.settings_action(settings_action);
                     self.store_action(store_action);
@@ -2145,7 +2219,7 @@ impl Desktop {
         let items = self.bar_items(which);
         self.open_menu(self.target_rect(target).x, BAR_H + 2, items);
         self.bar_menu = Some(which);
-        self.mark(Rect::new(0, 0, self.width / 2, BAR_H));
+        self.mark_sheet(Rect::new(0, 0, self.width / 2, BAR_H));
     }
 
     // เมนูจากแถบบนเปิดอยู่ แล้วเมาส์เลื่อนไปหัวข้ออื่น = เปลี่ยนเมนูตามโดยไม่ต้องคลิก
@@ -2181,7 +2255,7 @@ impl Desktop {
                     }
                 }
                 self.hot = None;
-                self.mark(self.menu_rect());
+                self.mark_sheet(self.menu_rect());
             }
             Key::Char('\n') => {
                 let picked = menu.pick.filter(|&i| can(i, &menu.items)).map(|i| menu.items[i].cmd);
@@ -2401,11 +2475,11 @@ impl Desktop {
     fn open_menu_above_dock(&mut self, x: i32, items: Vec<MenuItem>) {
         self.open_menu(x, 0, items);
         let y = (self.dock_rect().y - 8 - self.menu_rect().h).max(0);
-        self.mark(shadowed(self.menu_rect()));
+        self.mark_sheet(shadowed(self.menu_rect()));
         if let Some(m) = &mut self.menu {
             m.y = y;
         }
-        self.mark(shadowed(self.menu_rect()));
+        self.mark_sheet(shadowed(self.menu_rect()));
     }
 
     fn click_taskbar(&mut self, x: i32, y: i32) {
@@ -2416,22 +2490,22 @@ impl Desktop {
             Target::Start => {
                 self.start_open = true;
                 self.search_start(String::new());
-                self.mark(shadowed(self.start_rect()));
-                self.mark(self.dock_area());
+                self.mark_sheet(shadowed(self.start_rect()));
+                self.mark_sheet(self.dock_area());
             }
             Target::Dock(kind) => self.dock_click(kind),
             Target::Language => {
                 crate::keyboard::toggle_thai();
-                self.mark(self.target_rect(Target::Language));
+                self.mark_sheet(self.target_rect(Target::Language));
             }
             Target::Sound => {
                 self.sound = audio::info();
                 self.sound_menu_open = true;
-                self.mark(shadowed(self.sound_menu_rect()).union(self.target_rect(Target::Sound)));
+                self.mark_sheet(shadowed(self.sound_menu_rect()).union(self.target_rect(Target::Sound)));
             }
             Target::Net => {
                 self.net_menu_open = true;
-                self.mark(shadowed(self.net_menu_rect()).union(self.target_rect(Target::Net)));
+                self.mark_sheet(shadowed(self.net_menu_rect()).union(self.target_rect(Target::Net)));
             }
             Target::Clock => self.open_app("calendar"),
             Target::Downloads => {
@@ -2512,8 +2586,7 @@ impl Desktop {
             _ => false,
         };
         if moved {
-            let content = win.content();
-            self.mark(content);
+            self.mark_window(slot);
         }
     }
 
@@ -2601,7 +2674,7 @@ impl Desktop {
                     Some(Some(Window { app: App::Files(f), .. })) => files_menu = f.right_click(x - content.x, y - content.y),
                     _ => {}
                 }
-                self.mark(content);
+                self.mark_window(slot);
                 // เมนูของแอป Files: บนแถว = ทำกับแถวนั้น, ที่ว่าง = สร้างใหม่
                 let in_trash = matches!(self.windows.get(slot), Some(Some(Window { app: App::Files(f), .. })) if f.in_trash());
                 let can_paste = self.clipboard.is_some() && !in_trash;
@@ -2718,7 +2791,7 @@ impl Desktop {
                 return;
             }
             Key::LanguageChanged => {
-                self.mark(self.target_rect(Target::Language)); // วาดป้ายภาษาใหม่ แอปไม่ต้องรู้
+                self.mark_sheet(self.target_rect(Target::Language)); // วาดป้ายภาษาใหม่ แอปไม่ต้องรู้
                 return;
             }
             // ปุ่มเล่น/ข้ามเพลง (คีย์บอร์ดมัลติมีเดีย ปุ่มบนหูฟัง): ไปที่ Music ไม่ว่าหน้าต่างไหนใช้อยู่
@@ -2946,7 +3019,7 @@ impl Desktop {
             let n = list.len();
             *i = if back { (*i + n - 1) % n } else { (*i + 1) % n };
         }
-        self.mark(shadowed(self.switcher_rect()));
+        self.mark_sheet(shadowed(self.switcher_rect()));
     }
 
     fn finish_switch(&mut self) {
@@ -2976,6 +3049,7 @@ impl Desktop {
         let mut open_windows = Vec::new();
         let mut news = None;
         let mut video_sized = None;
+        let (layered, mut recompose) = (self.layered, false);
         if self.windows.iter().flatten().any(|w| matches!(&w.app, App::TaskManager(t) if t.due(now))) {
             for (slot, w) in self.windows.iter().enumerate() {
                 if let Some(w) = w.as_ref().filter(|w| !matches!(w.kind, AppKind::User | AppKind::App(_) | AppKind::NetSurf)) {
@@ -3018,13 +3092,20 @@ impl Desktop {
                 _ => false,
             };
             if moved && !win.minimized {
-                changed = changed.union(win.area());
+                if let (true, App::Video(v)) = (layered, &win.app) {
+                    if v.only_picture() {
+                        recompose = true; // ภาพใหม่ขึ้นการ์ดตรง ๆ เนื้อหน้าต่างไม่เปลี่ยน
+                        continue;
+                    }
+                }
+                win.touch(win.area(), layered, &mut changed);
             }
         }
         if let Some(text) = news {
             self.show_toast(text);
         }
         self.mark(changed);
+        self.recompose |= recompose;
         if video_sized.is_some() {
             self.fit_video();
         }
@@ -3072,7 +3153,7 @@ impl Desktop {
             // flatten บน iterator ของ Option = ข้ามช่องที่เป็น None
             if let App::Terminal(t) = &mut win.app {
                 if t.poll_jobs() && !win.minimized {
-                    changed = changed.union(win.content());
+                    win.touch(win.content(), self.layered, &mut changed);
                 }
             }
         }
@@ -3092,17 +3173,17 @@ impl Desktop {
         let status = net::status();
         if status != self.net_status {
             self.net_status = status;
-            self.mark(self.target_rect(Target::Net));
+            self.mark_sheet(self.target_rect(Target::Net));
             if self.net_menu_open {
-                self.mark(shadowed(self.net_menu_rect()));
+                self.mark_sheet(shadowed(self.net_menu_rect()));
             }
         }
         // เสียง: ความดัง/รูเสียบเปลี่ยน = วาดไอคอนและเมนูใหม่
         let sound = audio::info();
         if (sound.volume, sound.muted, &sound.card, &sound.outputs) != (self.sound.volume, self.sound.muted, &self.sound.card, &self.sound.outputs) {
-            self.mark(self.target_rect(Target::Sound));
+            self.mark_sheet(self.target_rect(Target::Sound));
             if self.sound_menu_open {
-                self.mark(shadowed(self.sound_menu_rect()));
+                self.mark_sheet(shadowed(self.sound_menu_rect()));
             }
             self.sound = sound;
         }
@@ -3111,15 +3192,15 @@ impl Desktop {
         let downloads = if self.login.is_none() { crate::downloads::active(uid) } else { Vec::new() };
         let look = |d: &[crate::downloads::Item]| (d.len(), crate::downloads::percent(d));
         if look(&downloads) != look(&self.downloads) {
-            self.mark(self.target_rect(Target::Downloads));
+            self.mark_sheet(self.target_rect(Target::Downloads));
             self.downloads = downloads;
-            self.mark(self.target_rect(Target::Downloads));
+            self.mark_sheet(self.target_rect(Target::Downloads));
         }
         if let Some(text) = (if self.login.is_none() { crate::downloads::take_news(uid) } else { Vec::new() }).pop().or_else(|| net::take_events().pop()) {
             // pop = เอาตัวท้าย (ข่าวล่าสุด) ข่าวเก่ากว่าที่ค้างไม่ต้องโชว์
             self.show_toast(text);
         } else if matches!(self.toast, Some((_, until)) if ticks >= until) {
-            self.mark(shadowed(self.toast_rect()));
+            self.mark_sheet(shadowed(self.toast_rect()));
             self.toast = None;
         }
 
@@ -3131,7 +3212,7 @@ impl Desktop {
         let now = if due { rtc::now() } else { self.clock.unwrap_or_else(rtc::now) };
         let shown = self.clock.map(|c| (c.minute, c.hour, c.day));
         if shown != Some((now.minute, now.hour, now.day)) {
-            self.mark(self.target_rect(Target::Clock));
+            self.mark_sheet(self.target_rect(Target::Clock));
         }
         self.clock = Some(now);
     }
@@ -3143,10 +3224,14 @@ impl Desktop {
         if crate::framebuffer::BENCH_WANTED.swap(false, core::sync::atomic::Ordering::AcqRel) {
             let scene: &Desktop = self;
             let mut text = screen.benchmark(&|canvas| scene.draw(canvas));
-            let m = &scene.meter;
+            text.push_str(&self.bench_drag(screen));
+            let m = &self.meter;
             text.push_str(&alloc::format!("\nwindow animations: {} frames, {} late, slowest {} us", m.frames, m.late, m.worst));
             *crate::framebuffer::BENCH_RESULT.lock() = Some(text);
             self.mark_all();
+        }
+        if self.layered && crate::compose::check_wanted() {
+            self.check(screen);
         }
         let cursor = self.cursor_shape();
         let (bitmap, w, h, hot_x, hot_y) = cursor_bitmap(cursor);
@@ -3155,6 +3240,14 @@ impl Desktop {
         let by_card = screen.is_card() && crate::virtio_input::found();
         if by_card {
             self.point_card(cursor);
+        }
+        if screen.is_layered() != self.layered {
+            self.layered = screen.is_layered();
+            GLASS.store(self.layered, core::sync::atomic::Ordering::Relaxed);
+            self.mark_all();
+        }
+        if self.layered {
+            return self.present_card(screen, if by_card { None } else { Some((pointer, cursor)) });
         }
         let pointer_moved = if by_card { self.drawn_pointer.is_some() } else { self.drawn_pointer != Some((pointer, cursor)) };
         if self.dirty.is_empty() && !pointer_moved {
@@ -3196,6 +3289,223 @@ impl Desktop {
         screen.show();
     }
 
+    // ลากหน้าต่างบนสุดไปกลับ 100 ครั้ง: CPU ทำงานเท่าไร และกว่าจะขึ้นจอเท่าไร ต่อเฟรม
+    fn bench_drag(&mut self, screen: &Screen) -> String {
+        let Some(slot) = self.focused() else { return String::new() };
+        let (mut cpu, start) = (0, crate::anim::cycles());
+        for i in 0..100 {
+            let Some(win) = &mut self.windows[slot] else { break };
+            let old = win.area();
+            let r = win.rect;
+            win.set_rect(Rect::new(r.x + if i < 50 { 4 } else { -4 }, r.y, r.w, r.h));
+            let moved = old.union(win.area());
+            let began = crate::anim::cycles();
+            self.mark_moved(moved);
+            if self.layered {
+                let before = crate::compose::CPU_TIME.load(core::sync::atomic::Ordering::Relaxed);
+                self.present_card(screen, None);
+                cpu += crate::compose::CPU_TIME.load(core::sync::atomic::Ordering::Relaxed) - before;
+            } else {
+                let dirty = core::mem::replace(&mut self.dirty, NO_RECT);
+                let scene: &Desktop = self;
+                screen.render(dirty, &|c| scene.draw(c));
+                screen.show();
+                cpu += crate::anim::cycles() - began;
+            }
+        }
+        if screen.is_card() {
+            virtio_gpu::finish();
+        }
+        let all = crate::anim::cycles() - start;
+        alloc::format!("\ndrag a window: {} us of CPU, {} us per frame", crate::anim::micros(cpu) / 100, crate::anim::micros(all) / 100)
+    }
+
+    fn check(&mut self, screen: &Screen) {
+        self.present_card(screen, self.drawn_pointer); // ที่ค้างอยู่ก่อน
+        let before = crate::compose::picture(screen.bounds());
+        self.mark_all();
+        self.present_card(screen, self.drawn_pointer);
+        let after = crate::compose::picture(screen.bounds());
+        crate::compose::check_done(&before, &after, screen.width() as i32);
+    }
+
+    // การ์ดประกอบฉาก: วาดเฉพาะเนื้อของชั้นที่เปลี่ยนและมองเห็น แล้วบอกการ์ดว่าอะไรอยู่ตรงไหน
+    // pointer = ลูกศรที่ต้องวาดเอง (None = การ์ดวาดแยกชั้นให้แล้ว)
+    fn present_card(&mut self, screen: &Screen, pointer: Option<(Rect, Cursor)>) {
+        let pointer_moved = self.drawn_pointer != pointer;
+        let waiting = self.windows.iter().flatten().any(|w| !w.stale.is_empty() && !w.minimized);
+        if self.dirty.is_empty() && self.sheet_dirty.is_empty() && !self.recompose && !pointer_moved && !waiting {
+            return;
+        }
+        let mut guard = crate::compose::COMPOSER.lock();
+        let Some(composer) = guard.as_mut() else { return };
+        composer.begin();
+        let began = crate::anim::cycles();
+        self.recompose = false;
+        let dirty = core::mem::replace(&mut self.dirty, NO_RECT);
+        self.base_stale = self.base_stale.union(dirty);
+        let locked = self.login.is_some();
+
+        // หน้าต่างที่ใช้อยู่เปลี่ยน: แถบชื่อของทั้งสองบาน (และเคอร์เซอร์ข้างใน) เปลี่ยนสี
+        let active = if locked { None } else { self.active_window() };
+        let focus = active.and_then(|s| self.windows[s].as_ref()).map(|w| w.id);
+        let before = core::mem::replace(&mut self.drawn_focus, focus);
+        for win in self.windows.iter_mut().flatten() {
+            let mut unused = NO_RECT;
+            win.touch(dirty, true, &mut unused);
+            if win.drawn != (win.rect.w, win.rect.h) || (before != focus && (Some(win.id) == before || Some(win.id) == focus)) {
+                win.stale = Rect::new(0, 0, win.rect.w, win.rect.h);
+            }
+        }
+        if before != focus {
+            self.sheet_dirty = self.sheet_dirty.union(self.menu_bar()).union(self.dock_area());
+        }
+
+        let hidden = self.anim.as_ref().and_then(|a| a.slot); // กำลังเคลื่อนไหวอยู่: วางภาพนิ่งแทน
+        let shown: Vec<usize> = if locked { Vec::new() } else { self.order.iter().copied().filter(|&s| Some(s) != hidden && matches!(&self.windows[s], Some(w) if !w.minimized)).collect() };
+        // ส่วนนี้มีหน้าต่างบานเดียวบังมิดไหม (ตั้งแต่ลำดับ above ขึ้นไป): ยังไม่ต้องวาด รอจนโผล่
+        let covered = |windows: &[Option<Window>], r: Rect, above: usize| {
+            shown[above..].iter().filter_map(|&s| windows[s].as_ref()).any(|w| {
+                w.rect.intersect(r) == r && (w.placement != Placement::Normal || crate::gfx::corners(w.rect).iter().all(|q| q.intersect(r).is_empty()))
+            })
+        };
+        let base = self.base_stale;
+        if !base.is_empty() && !covered(&self.windows, base.intersect(screen.bounds()), 0) {
+            self.base_stale = NO_RECT;
+            let scene: &Desktop = self;
+            composer.paint_base(screen, base, &|c| scene.draw_base(c));
+        }
+
+        let mut items = Vec::new();
+        for (i, &slot) in shown.iter().enumerate() {
+            let Some(win) = &mut self.windows[slot] else { continue };
+            let (id, rect) = (win.id, win.rect);
+            if composer.window(id, rect.w, rect.h) {
+                win.stale = Rect::new(0, 0, rect.w, rect.h);
+            }
+            win.drawn = (rect.w, rect.h);
+            let part = Rect::new(rect.x + win.stale.x, rect.y + win.stale.y, win.stale.w, win.stale.h).intersect(rect);
+            let focused = active == Some(slot);
+            if !part.is_empty() && !covered(&self.windows, part.intersect(screen.bounds()), i + 1) {
+                let Some(win) = &self.windows[slot] else { continue };
+                composer.paint_window(id, rect, part, |c| draw_window(c, win, focused, self.hot, true));
+                if let Some(win) = &mut self.windows[slot] {
+                    win.stale = NO_RECT;
+                }
+            }
+            let Some(win) = &self.windows[slot] else { continue };
+            let radius = if win.placement == Placement::Normal { crate::gfx::ROUND } else { 0 };
+            if radius > 0 {
+                let (blur, down, alpha) = if focused { (34, 14, 0.46) } else { (20, 7, 0.32) };
+                items.push(Item::Shadow { rect, radius, blur, down, alpha });
+            }
+            items.push(Item::Window { id, rect, radius });
+            if let App::Video(v) = &win.app {
+                if let Some((film, serial, area)) = v.film() {
+                    let c = win.content();
+                    let at = |r: Rect| Rect::new(c.x + r.x, c.y + r.y, r.w, r.h);
+                    composer.set_video(id, serial, &film);
+                    items.push(Item::Video { id, rect: at(area), window: rect, radius });
+                    items.extend(v.over_picture().into_iter().map(|r| Item::Patch { id, window: rect, rect: at(r), radius: 12 }));
+                }
+            }
+        }
+        match &self.anim {
+            Some(a) => {
+                if !core::mem::replace(&mut self.shot_sent, true) {
+                    composer.set_shot(&a.picture, a.size);
+                }
+                let alpha = a.alpha as f32 / 256.0;
+                items.push(Item::Shadow { rect: a.rect, radius: crate::gfx::ROUND, blur: 34, down: 14, alpha: 0.46 * alpha });
+                items.push(Item::Shot { rect: a.rect, radius: crate::gfx::ROUND, alpha });
+            }
+            None => composer.drop_shot(),
+        }
+        if let Some(p) = self.snap {
+            let r = self.placement_rect(p, self.monitor_at(self.pointer_x));
+            items.push(Item::Flat { rect: Rect::new(r.x + 6, r.y + 6, r.w - 12, r.h - 12), radius: 12, color: Rgb(200, 220, 255), alpha: 0.36 });
+        }
+        let mut over = Vec::new();
+        if let Some(Drag::Band { rect, .. }) = self.drag {
+            over.push(Item::Flat { rect, radius: 2, color: ACCENT, alpha: 0.28 });
+        }
+
+        let sheet = core::mem::replace(&mut self.sheet_dirty, NO_RECT);
+        let (areas, glass) = if locked { (Vec::new(), Vec::new()) } else { (self.sheet_areas(), self.glass()) };
+        if !sheet.is_empty() {
+            let scene: &Desktop = self;
+            composer.paint_sheet(sheet, areas, &|c| scene.draw_sheet(c));
+        }
+        if let Some((_, cursor)) = pointer.filter(|p| self.drawn_pointer.map(|d| d.1) != Some(p.1)) {
+            composer.set_pointer(&pointer_picture(cursor));
+        }
+        self.drawn_pointer = pointer;
+        composer.keep_only(|id| self.windows.iter().flatten().any(|w| w.id == id));
+        composer.show(&items, &glass, &over, pointer.map(|(r, _)| (r.x, r.y)));
+
+        let used = crate::anim::cycles() - began;
+        crate::compose::CPU_TIME.fetch_add(used, core::sync::atomic::Ordering::Relaxed);
+        if self.pixel_format.is_none() {
+            self.pixel_format = Some(screen.format());
+            self.meter.start();
+        }
+        if self.anim.is_some() || self.dock_zoom > 0 {
+            let late = self.meter.frame(used);
+            let slow = match &mut self.anim {
+                Some(anim) => &mut anim.slow,
+                None => &mut self.dock_slow,
+            };
+            *slow += late as u32;
+            if late && *slow >= 2 {
+                self.meter.pause();
+            }
+        }
+    }
+
+    // ตรงไหนมีของลอยอยู่บนสุดบ้าง (ต้องครอบทุกอย่างที่ draw_sheet วาด)
+    fn sheet_areas(&self) -> Vec<Rect> {
+        let mut out = vec![self.menu_bar(), self.dock_paint()];
+        let panels = [
+            (self.start_open, self.start_rect()),
+            (self.net_menu_open, self.net_menu_rect()),
+            (self.sound_menu_open, self.sound_menu_rect()),
+            (self.toast.is_some(), self.toast_rect()),
+            (self.switcher.is_some(), self.switcher_rect()),
+            (self.menu.is_some(), self.menu_rect()),
+        ];
+        out.extend(panels.iter().filter(|p| p.0).map(|p| shadowed(p.1)));
+        match self.drag {
+            Some(Drag::Icon { ghost, .. }) => out.push(icon_paint_area(ghost)),
+            Some(Drag::Row { ghost, .. }) => out.push(ghost),
+            _ => {}
+        }
+        out.retain(|r| !r.is_empty());
+        out
+    }
+
+    // แผ่นที่เป็นกระจก: (กรอบ, รัศมีมุม)
+    fn glass(&self) -> Vec<(Rect, i32)> {
+        let mut out = vec![(self.menu_bar(), 0), (self.dock_rect(), 18)];
+        let panels = [
+            (self.start_open, self.start_rect()),
+            (self.net_menu_open, self.net_menu_rect()),
+            (self.sound_menu_open, self.sound_menu_rect()),
+            (self.toast.is_some(), self.toast_rect()),
+            (self.switcher.is_some(), self.switcher_rect()),
+            (self.menu.is_some(), self.menu_rect()),
+        ];
+        out.extend(panels.iter().filter(|p| p.0).map(|p| (p.1, 12)));
+        out
+    }
+
+    fn mark_window(&mut self, slot: usize) {
+        let mut changed = NO_RECT;
+        if let Some(Some(win)) = self.windows.get_mut(slot) {
+            win.touch(win.rect, self.layered, &mut changed);
+        }
+        self.mark(changed);
+    }
+
     // บอกการ์ดว่าลูกศรอยู่ไหน รูปอะไร (เฉพาะเมื่อเปลี่ยน)
     fn point_card(&mut self, cursor: Cursor) {
         let now = (cursor, self.pointer_x, self.pointer_y);
@@ -3212,19 +3522,8 @@ impl Desktop {
         if let Some(old) = old_output.filter(|&o| o != output) {
             virtio_gpu::hide_pointer(old);
         }
-        let (bitmap, _, _, hot_x, hot_y) = cursor_bitmap(cursor);
-        let mut picture = vec![0u32; virtio_gpu::POINTER_SIZE * virtio_gpu::POINTER_SIZE];
-        for (y, row) in bitmap.iter().enumerate() {
-            for (x, c) in row.bytes().enumerate() {
-                // ไบต์บนสุด = ความทึบ: ที่ว่างรอบลูกศรต้องใส
-                picture[y * virtio_gpu::POINTER_SIZE + x] = match c {
-                    b'#' => 0xFF00_0000,
-                    b'.' => 0xFFFF_FFFF,
-                    _ => 0,
-                };
-            }
-        }
-        virtio_gpu::set_pointer(&picture, (hot_x as u32, hot_y as u32), output, x, y);
+        let (_, _, _, hot_x, hot_y) = cursor_bitmap(cursor);
+        virtio_gpu::set_pointer(&pointer_picture(cursor), (hot_x as u32, hot_y as u32), output, x, y);
     }
 
     // รูปลูกศรตามสิ่งที่ชี้: ขอบหน้าต่าง = ลูกศรสองหัวบอกทิศที่ปรับได้
@@ -3264,11 +3563,19 @@ impl Desktop {
         }
     }
 
+    // ชั้นล่างสุด: พื้นหลังกับไอคอน (หรือหน้าล็อกอิน)
+    fn draw_base(&self, c: &mut Canvas) {
+        self.draw_wallpaper(c);
+        match &self.login {
+            Some(login) => login.draw(c, self.width, self.height),
+            None => self.draw_icons(c),
+        }
+    }
+
+    // ทั้งฉากในภาพเดียว (เครื่องที่การ์ดประกอบให้ไม่ได้)
     fn draw(&self, c: &mut Canvas) {
-        if let Some(login) = &self.login {
-            self.draw_wallpaper(c);
-            login.draw(c, self.width, self.height);
-            return;
+        if self.login.is_some() {
+            return self.draw_base(c);
         }
         // หน้าต่างบนสุดที่บังส่วนนี้มิด: เริ่มวาดจากบานนั้นเลย ของข้างใต้มองไม่เห็นอยู่แล้ว
         let area = c.clip();
@@ -3287,7 +3594,7 @@ impl Desktop {
         for &slot in self.order[first.unwrap_or(0)..].iter() {
             if let Some(win) = &self.windows[slot] {
                 if !win.minimized && Some(slot) != hidden {
-                    draw_window(c, win, focused == Some(slot), self.hot);
+                    draw_window(c, win, focused == Some(slot), self.hot, false);
                 }
             }
         }
@@ -3304,6 +3611,18 @@ impl Desktop {
             c.blend_rect(r, Rgb(200, 220, 255), 90);
             c.stroke_rect(r, Rgb(220, 232, 255));
         }
+        // กรอบเลือกไอคอน: ฟ้าโปร่ง + ขอบ
+        if let Some(Drag::Band { rect, .. }) = self.drag {
+            if !rect.is_empty() {
+                c.blend_rect(rect, ACCENT, 50);
+                c.stroke_rect(rect, Rgb(120, 180, 240));
+            }
+        }
+        self.draw_sheet(c);
+    }
+
+    // ชั้นบนสุด: แถบเมนู Dock เมนู แจ้งเตือน ของที่กำลังลาก
+    fn draw_sheet(&self, c: &mut Canvas) {
         self.draw_taskbar(c);
         if self.start_open {
             self.draw_start(c);
@@ -3328,13 +3647,6 @@ impl Desktop {
         if let Some(Drag::Icon { index, ghost, .. }) = self.drag {
             if let Some(icon) = self.icons.get(index).filter(|_| !ghost.is_empty()) {
                 draw_desktop_icon(c, ghost, icon, true, false, None);
-            }
-        }
-        // กรอบเลือกไอคอน: ฟ้าโปร่ง + ขอบ
-        if let Some(Drag::Band { rect, .. }) = self.drag {
-            if !rect.is_empty() {
-                c.blend_rect(rect, ACCENT, 50);
-                c.stroke_rect(rect, Rgb(120, 180, 240));
             }
         }
         // แถวจากแอป Files ที่กำลังลาก: ป้ายไอคอน + ชื่อ
@@ -3459,13 +3771,21 @@ impl Desktop {
         }
         if see_top {
             // กระจกบาง ๆ (ธีมสว่างทึบกว่า ตัวหนังสือเข้มจะได้อ่านออกบนภาพมืด)
-            c.blend_rect(top, TASKBAR.now(), if crate::theme::light() { 214 } else { 176 });
+            let alpha = match (self.layered, crate::theme::light()) {
+                (false, true) => 214,
+                (false, false) => 176,
+                (true, true) => 150, // หลังกระจกเบลอแล้ว ใสกว่าเดิมได้โดยยังอ่านออก
+                (true, false) => 104,
+            };
+            c.blend_rect(top, TASKBAR.now(), alpha);
         }
         if see_dock {
             // แผ่นกระจกลอย: เงา ขอบสว่าง แล้วเนื้อกระจก
-            c.blend_round(Rect::new(bar.x - 3, bar.y, bar.w + 6, bar.h + 5), 20, BLACK, 46);
+            if !self.layered {
+                c.blend_round(Rect::new(bar.x - 3, bar.y, bar.w + 6, bar.h + 5), 20, BLACK, 46);
+            }
             c.blend_round(bar, 18, WHITE, 60);
-            c.blend_round(Rect::new(bar.x + 1, bar.y + 1, bar.w - 2, bar.h - 2), 17, TASKBAR.now(), 150);
+            c.blend_round(Rect::new(bar.x + 1, bar.y + 1, bar.w - 2, bar.h - 2), 17, TASKBAR.now(), if self.layered { 92 } else { 150 });
         }
         for (r, target) in self.taskbar_targets() {
             if !(if r.y == 0 { see_top } else { see_dock }) {
@@ -3643,7 +3963,7 @@ impl Desktop {
         self.start_found = found;
         self.start_search = word;
         self.start_pick = 0;
-        self.mark(shadowed(self.start_rect()));
+        self.mark_sheet(shadowed(self.start_rect()));
         self.hot = None; // แถวใต้เมาส์เปลี่ยนไปแล้ว
     }
 
@@ -3679,7 +3999,7 @@ impl Desktop {
             }
             _ => return,
         }
-        self.mark(self.start_rect());
+        self.mark_sheet(self.start_rect());
     }
 
     fn draw_start(&self, c: &mut Canvas) {
@@ -3801,7 +4121,7 @@ impl Desktop {
     fn close_sound_menu(&mut self) {
         if self.sound_menu_open {
             self.sound_menu_open = false;
-            self.mark(shadowed(self.sound_menu_rect()).union(self.target_rect(Target::Sound)));
+            self.mark_sheet(shadowed(self.sound_menu_rect()).union(self.target_rect(Target::Sound)));
         }
     }
 
@@ -3826,9 +4146,9 @@ impl Desktop {
 
     fn sound_changed(&mut self) {
         self.sound = audio::info();
-        self.mark(self.target_rect(Target::Sound));
+        self.mark_sheet(self.target_rect(Target::Sound));
         if self.sound_menu_open {
-            self.mark(shadowed(self.sound_menu_rect()));
+            self.mark_sheet(shadowed(self.sound_menu_rect()));
         }
     }
 
@@ -4027,7 +4347,7 @@ impl Desktop {
             }
         }
         self.mark(self.work());
-        self.mark(self.dock_area()); // จำนวนไอคอนใน Dock อาจเปลี่ยน, ถังขยะใน Dock อาจเปลี่ยนรูป (ว่าง/มีของ)
+        self.mark_sheet(self.dock_area()); // จำนวนไอคอนใน Dock อาจเปลี่ยน, ถังขยะใน Dock อาจเปลี่ยนรูป (ว่าง/มีของ)
     }
 
     // เรียงชื่อตามตัวอักษร แล้ววางใหม่ตั้งแต่ช่องแรก
@@ -4467,15 +4787,15 @@ impl Desktop {
     fn open_menu(&mut self, x: i32, y: i32, items: Vec<MenuItem>) {
         self.close_menu();
         self.menu = Some(ContextMenu { x, y, items, pick: None });
-        self.mark(shadowed(self.menu_rect()));
+        self.mark_sheet(shadowed(self.menu_rect()));
     }
 
     fn close_menu(&mut self) {
         if self.menu.is_some() {
-            self.mark(shadowed(self.menu_rect()));
+            self.mark_sheet(shadowed(self.menu_rect()));
             self.menu = None;
             if self.bar_menu.take().is_some() {
-                self.mark(Rect::new(0, 0, self.width / 2, BAR_H));
+                self.mark_sheet(Rect::new(0, 0, self.width / 2, BAR_H));
             }
         }
     }
@@ -4586,8 +4906,7 @@ impl Desktop {
                         };
                         win.title = f.title();
                     }
-                    let content = win.content();
-                    self.mark(content);
+                    self.mark_window(slot);
                 }
                 self.files_action(action);
             }
@@ -4827,6 +5146,11 @@ fn shadowed(r: Rect) -> Rect {
 
 // แผงเข้มโปร่งแสงขอบบาง + เงา (เมนู Start, เมนูเน็ต, แจ้งเตือน, Alt+Tab)
 fn draw_panel(c: &mut Canvas, r: Rect) {
+    if GLASS.load(core::sync::atomic::Ordering::Relaxed) {
+        c.blend_round(r, 12, PANEL_EDGE.now(), 150);
+        c.blend_round(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), 11, PANEL.now(), if crate::theme::light() { 176 } else { 158 });
+        return;
+    }
     c.blend_round(Rect::new(r.x - 2, r.y + 2, r.w + 4, r.h + 3), 14, BLACK, 60);
     c.blend_round(r, 12, PANEL_EDGE.now(), 255);
     c.blend_round(Rect::new(r.x + 1, r.y + 1, r.w - 2, r.h - 2), 11, PANEL.now(), 255);
@@ -4886,12 +5210,13 @@ fn draw_shadow(c: &mut Canvas, r: Rect, strength: u32) {
     }
 }
 
-fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>) {
+// plain = ไม่มีเงาและมุมโค้ง (การ์ดทำให้)
+fn draw_window(c: &mut Canvas, win: &Window, focused: bool, hot: Option<Rect>, plain: bool) {
     let r = win.rect;
     if win.area().intersect(c.clip()).is_empty() {
         return; // หน้าต่างนี้ไม่อยู่ในส่วนที่ต้องวาด ข้ามทั้งบาน
     }
-    let rounded = win.placement == Placement::Normal;
+    let rounded = win.placement == Placement::Normal && !plain;
     let mut under = [0; core::mem::size_of::<crate::gfx::Corners>() / 4];
     if rounded {
         draw_shadow(c, r, 256);
@@ -5035,6 +5360,23 @@ const RESIZE_UP: [&str; 13] = [
     "#####.       ",
     "#######.     ",
 ];
+
+// ลูกศรเป็นภาพ 64 x 64 มีความทึบ (0xAARRGGBB) สำหรับการ์ดจอ
+fn pointer_picture(cursor: Cursor) -> Vec<u32> {
+    let side = virtio_gpu::POINTER_SIZE;
+    let mut picture = vec![0u32; side * side];
+    for (y, row) in cursor_bitmap(cursor).0.iter().enumerate() {
+        for (x, c) in row.bytes().enumerate() {
+            // ไบต์บนสุด = ความทึบ: ที่ว่างรอบลูกศรต้องใส
+            picture[y * side + x] = match c {
+                b'#' => 0xFF00_0000,
+                b'.' => 0xFFFF_FFFF,
+                _ => 0,
+            };
+        }
+    }
+    picture
+}
 
 fn cursor_bitmap(c: Cursor) -> (&'static [&'static str], i32, i32, i32, i32) {
     match c {

@@ -152,8 +152,8 @@ pub struct Canvas<'a> {
     // พื้นที่ที่อนุญาตให้วาด (clip): ตอนวาดเฉพาะส่วนที่เปลี่ยน ทุกอย่างนอกกรอบนี้ถูกข้ามทันที
     // เช่น ลากขอบหน้าต่างเล็ก ๆ ไม่ต้องเสียเวลาระบายพื้นหลังทั้งจอ = ลื่นขึ้นมาก
     clip: Rect,
-    // ผืนนี้อาจเป็นแค่ "แถบ" หนึ่งของจอ (แบ่งวาดหลายคอร์): pixels เริ่มที่แถว top และวาดออกนอก area ไม่ได้
-    top: usize,
+    // ผืนนี้อาจเป็นแค่ "แถบ" หนึ่งของจอ (แบ่งวาดหลายคอร์) หรือภาพของหน้าต่างบานเดียว (compose.rs):
+    // pixels เริ่มที่จุดซ้ายบนของ area และวาดออกนอก area ไม่ได้
     area: Rect,
     fast: bool,
 }
@@ -169,13 +169,17 @@ impl<'a> Canvas<'a> {
     // แถบแนวนอนของจอ แถว top ถึง top + rows พิกัดที่ใช้วาดยังเป็นพิกัดของทั้งจอเหมือนเดิม
     // แต่ละคอร์ได้ slice คนละช่วง Rust จึงรับรองได้ว่าไม่มีสองคอร์เขียนจุดเดียวกัน
     pub fn band(pixels: &'a mut [u32], width: usize, top: usize, rows: usize, stride: usize, format: PixelFormat) -> Canvas<'a> {
-        let area = Rect::new(0, top as i32, width as i32, rows as i32);
-        Canvas { pixels, stride, format, clip: area, top, area, fast: FAST.load(Ordering::Relaxed) }
+        Canvas::part(pixels, Rect::new(0, top as i32, width as i32, rows as i32), stride, format)
+    }
+
+    // ภาพของสี่เหลี่ยม area ในฉาก (อยู่นอกจอบางส่วนก็ได้) คนวาดยังใช้พิกัดของฉากเหมือนเดิม
+    pub fn part(pixels: &'a mut [u32], area: Rect, stride: usize, format: PixelFormat) -> Canvas<'a> {
+        Canvas { pixels, stride, format, clip: area, area, fast: FAST.load(Ordering::Relaxed) }
     }
 
     // ตำแหน่งในก้อนพิกเซลของจุด (x, y)
     fn at(&self, x: i32, y: i32) -> usize {
-        (y as usize - self.top) * self.stride + x as usize
+        (y - self.area.y) as usize * self.stride + (x - self.area.x) as usize
     }
 
     // สีเรียงแบบ 0x00RRGGBB เหมือนภาพของเรา (การ์ดจอส่วนใหญ่) ก๊อปค่าได้เลย ไม่ต้องแปลง

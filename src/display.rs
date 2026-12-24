@@ -90,7 +90,7 @@ fn write(register: u16, value: u16) {
 // เลือกจอที่ดีที่สุดที่เครื่องนี้มี (boot = จอที่ได้ตอนบูต ถ้ามี)
 pub fn start(boot: Option<Screen>) -> Option<Screen> {
     let size = boot.map_or(RECOMMENDED, |s| (s.width(), s.height()));
-    let on_card = if virtio_gpu::init() { Screen::on_card(size.0, size.1, &[Rect::new(0, 0, size.0 as i32, size.1 as i32)]) } else { None };
+    let on_card = if virtio_gpu::init() { on_card_screen(size.0, size.1, &[Rect::new(0, 0, size.0 as i32, size.1 as i32)]) } else { None };
     if on_card.is_none() {
         virtio_gpu::let_go();
         boot?;
@@ -212,6 +212,7 @@ pub fn watch() {
 pub fn update(screen: &Screen) -> Option<(Screen, Layout)> {
     if on_card() && !virtio_gpu::alive() {
         // การ์ดเลิกตอบกลางคัน
+        crate::compose::stop();
         ON_CARD.store(false, Ordering::Relaxed);
         let screen = Screen::from_boot()?;
         let layout = Layout { main: (screen.width(), screen.height()), second: None };
@@ -220,6 +221,16 @@ pub fn update(screen: &Screen) -> Option<(Screen, Layout)> {
         s.connected = None;
         s.mirrored = false;
         return Some((screen, layout));
+    }
+    if crate::compose::failed() {
+        // การ์ดเริ่มปฏิเสธคำสั่งวาด: กลับไปให้ CPU วาด แล้วใช้การ์ดแค่แสดงภาพ
+        serial_println!("compose: the card refused a command, the CPU draws from now on");
+        crate::compose::stop();
+        let (layout, mirrored) = {
+            let s = STATE.lock();
+            (s.layout, s.mirrored)
+        };
+        return change_card(layout, mirrored).map(|screen| (screen, layout));
     }
     if !WANTED.load(Ordering::Acquire) || !WANTED.swap(false, Ordering::AcqRel) {
         return None;
@@ -271,7 +282,18 @@ fn change_card(new: Layout, mirror: bool) -> Option<Screen> {
     } else if let Some((sw, sh)) = new.second {
         places.push(Rect::new(main.w, 0, sw as i32, sh as i32));
     }
-    Screen::on_card(w, h, &places)
+    on_card_screen(w, h, &places)
+}
+
+// ให้การ์ดประกอบฉากเองถ้าทำได้ ไม่งั้น CPU วาดแล้วการ์ดแค่แสดง
+fn on_card_screen(w: usize, h: usize, places: &[Rect]) -> Option<Screen> {
+    match crate::compose::start(w, h, places) {
+        Some(screen) => {
+            framebuffer::release();
+            Some(screen)
+        }
+        None => Screen::on_card(w, h, places),
+    }
 }
 
 fn change_vbe(screen: &Screen, (width, height): Size) -> Option<Screen> {

@@ -94,6 +94,11 @@ fn command(kind: u32, words: &[u32]) -> ([u8; REQUEST], usize) {
     (out, 24 + words.len() * 4)
 }
 
+// คำสั่งที่การ์ดต้องอ่าน RAM ของเราเพิ่ม (นอกจากตัวคำสั่งเอง)
+const TRANSFER_3D: u32 = 0x205;
+const SUBMIT_3D: u32 = 0x207;
+pub const CONTEXT: u32 = 1; // context 3D ของเคอร์เนล (มีอันเดียว)
+
 fn rect_words(r: Rect) -> [u32; 4] {
     [r.x as u32, r.y as u32, r.w as u32, r.h as u32]
 }
@@ -183,31 +188,41 @@ impl Gpu {
 
     // สั่งแล้วไม่รอ (ยังไม่กดกริ่งด้วย: รวมหลายคำสั่งแล้วกดทีเดียว)
     fn post(&mut self, kind: u32, words: &[u32]) -> Result<(), Silent> {
+        self.post_with(kind, words, None)
+    }
+
+    // payload = ข้อมูลก้อนใหญ่ที่ตามหลังคำสั่ง: คนเรียกห้ามแก้หรือคืนจนกว่า settle จะบอกว่าเสร็จ
+    fn post_with(&mut self, kind: u32, words: &[u32], payload: Option<(u64, u32)>) -> Result<(), Silent> {
         if self.free == 0 || self.control.size() < SLOTS * 2 {
             self.control.ring();
             self.wait(|g| g.free != 0)?;
         }
         let i = self.free.trailing_zeros() as usize;
-        let (request, length) = command(kind, words);
+        let (mut request, length) = command(kind, words);
+        if kind >= 0x200 {
+            request[16..20].copy_from_slice(&CONTEXT.to_le_bytes());
+        }
         let slot = &mut self.slots[i];
         slot.request = request;
         slot.reply = [0; 64];
-        let pieces = [
-            Piece { address: slot.request.as_ptr() as u64, length: length as u32, reply: false },
-            Piece { address: slot.reply.as_ptr() as u64, length: 24, reply: true },
-        ];
-        let mut head = self.control.put(&pieces);
+        let first = Piece { address: slot.request.as_ptr() as u64, length: length as u32, reply: false };
+        let last = Piece { address: slot.reply.as_ptr() as u64, length: 24, reply: true };
+        let (address, size) = payload.unwrap_or((0, 0));
+        let three = [first, Piece { address, length: size, reply: false }, last];
+        let two = [first, last];
+        let pieces: &[Piece] = if payload.is_some() { &three } else { &two };
+        let mut head = self.control.put(pieces);
         if head.is_none() {
             // คิวของการ์ดเล็กกว่าจำนวนช่องของเรา: รอให้มีที่
             self.control.ring();
             self.wait(|g| {
-                head = g.control.put(&pieces);
+                head = g.control.put(pieces);
                 head.is_some()
             })?;
         }
         self.owner[head.unwrap() as usize] = i as u8;
         self.free &= !(1 << i);
-        if kind == TRANSFER_2D {
+        if matches!(kind, TRANSFER_2D | TRANSFER_3D | SUBMIT_3D) {
             self.moving |= 1 << i;
         }
         COMMANDS.fetch_add(1, Ordering::Relaxed);
@@ -293,6 +308,17 @@ impl Gpu {
         self.places = places.to_vec();
         self.changed = NOTHING;
         Ok(true)
+    }
+
+    // ฉากที่การ์ดวาดเอง (compose.rs) ขึ้นจอแทนฉากเดิมตั้งแต่ flush ครั้งหน้า ภาพเก่าถูกทิ้งให้หลังสลับแล้ว
+    fn set_picture(&mut self, id: u32, places: &[Rect]) {
+        if self.old.is_none() {
+            self.old = Some(self.shown);
+        } else if self.shown != 0 {
+            let _ = self.post(UNREF, &[self.shown, 0]); // ตัวกลางไม่เคยขึ้นจอ
+        }
+        self.shown = id;
+        self.places = places.to_vec();
     }
 
     // บอกการ์ดให้ดึงส่วน r ของฉาก จากต้นฉบับที่เริ่มตรงไบต์ offset
@@ -393,6 +419,46 @@ pub fn transfer(r: Rect, offset: usize) {
 
 pub fn flush() {
     with(|g| g.flush());
+}
+
+// ---------- สำหรับฉากที่การ์ดประกอบเอง (compose.rs) ----------
+
+pub fn set_picture(id: u32, places: &[Rect]) {
+    with(|g| {
+        g.set_picture(id, places);
+        Ok(())
+    });
+}
+
+// ทั้งภาพเปลี่ยน ขึ้นจอได้
+pub fn show_all(width: i32, height: i32) {
+    with(|g| {
+        g.changed = Rect::new(0, 0, width, height);
+        g.flush()
+    });
+}
+
+pub fn post(kind: u32, words: &[u32], payload: Option<(u64, u32)>) {
+    with(|g| g.post_with(kind, words, payload));
+}
+
+pub fn errors() -> u32 {
+    ERRORS.load(Ordering::Relaxed)
+}
+
+// รอจนเฟรมก่อนขึ้นจอแล้ว (มีเฟรมค้างในคิวได้ทีละเฟรมเดียว: ภาพที่เห็นจึงสดเสมอ ไม่ใช่ของเก่าที่ต่อคิวอยู่)
+pub fn begin_frame() {
+    let start = crate::anim::cycles();
+    with(|g| {
+        if g.free == (1 << SLOTS) - 1 {
+            return Ok(());
+        }
+        g.control.ring();
+        g.wait(|g| g.free == (1 << SLOTS) - 1)
+    });
+    let time = crate::anim::cycles() - start;
+    WAITED.fetch_add(time, Ordering::Relaxed);
+    WORST.fetch_max(time, Ordering::Relaxed);
 }
 
 // รอให้การ์ดอ่านต้นฉบับเสร็จ เรียกก่อนแก้ back buffer ทุกครั้ง
@@ -506,6 +572,12 @@ pub fn details() -> Vec<(&'static str, alloc::string::String)> {
     for (x, y) in crate::virtio_input::places() {
         out.push(("Pointer", format!("drawn by the card, at {}% x {}%", x, y)));
     }
+    let made = crate::compose::FRAMES.load(Ordering::Relaxed);
+    out.push(("Desktop", if crate::compose::active() {
+        format!("put together by the card, {} us of CPU per frame", micros(crate::compose::CPU_TIME.load(Ordering::Relaxed)) / made.max(1))
+    } else {
+        format!("drawn by the CPU, shown by the card")
+    }));
     out.push(("Waiting", format!("{} us per frame, longest {} us", micros(WAITED.load(Ordering::Relaxed)) / frames.max(1), micros(WORST.load(Ordering::Relaxed)))));
     out
 }

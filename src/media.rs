@@ -95,7 +95,8 @@ impl Clock {
 }
 
 pub struct Shown {
-    pub pixels: Vec<u32>,
+    pub pixels: Vec<u32>, // ว่างเมื่อมี film
+    pub film: Option<Arc<Picture>>, // ภาพดิบ ให้การ์ดจอแปลงสีและย่อขยายเอง
     pub w: usize,
     pub h: usize,
     pub serial: u32,
@@ -140,6 +141,7 @@ pub struct Media {
     stream: AtomicU32,
     volume: AtomicU32,
     size: AtomicU64, // ขนาดที่ต้องการวาด กว้าง << 32 | สูง
+    raw: AtomicBool, // คนแสดงขอภาพดิบ
     shown: SpinLock<Option<Arc<Shown>>>,
     pub serial: AtomicU32, // เปลี่ยนเมื่อมีภาพใหม่
     pub ended: AtomicBool,
@@ -178,6 +180,7 @@ impl Media {
             stream: AtomicU32::new(0),
             volume: AtomicU32::new(100),
             size: AtomicU64::new(0),
+            raw: AtomicBool::new(false),
             shown: SpinLock::new(None),
             serial: AtomicU32::new(0),
             ended: AtomicBool::new(false),
@@ -607,6 +610,10 @@ impl Media {
     pub fn set_box(&self, w: usize, h: usize) {
         self.size.store((w.min(4096) as u64) << 32 | h.min(4096) as u64, Release);
     }
+    // คนแสดงแปลงสีเองได้ (compose.rs): ส่งภาพดิบไปเลย
+    pub fn set_raw(&self, on: bool) {
+        self.raw.store(on, Release);
+    }
     pub fn shown(&self) -> Option<Arc<Shown>> {
         self.shown.lock().clone()
     }
@@ -975,16 +982,21 @@ impl Media {
                 }
             }
             let size = self.size.load(Acquire);
+            let raw = self.raw.load(Acquire);
+            let way = size | (raw as u64) << 63; // เปลี่ยนขนาดหรือเปลี่ยนวิธี = ทำใหม่
             if let Some(p) = &shown {
-                if (!painted.1 || painted.0 != size) && size != 0 {
+                if (!painted.1 || painted.0 != way) && size != 0 {
                     let (w, h) = fit(p.size(), ((size >> 32) as usize, size as u32 as usize));
                     let mut pixels = Vec::new();
-                    paint(p, w, h, &mut pixels);
+                    if !raw {
+                        paint(p, w, h, &mut pixels);
+                    }
+                    let film = raw.then(|| p.clone());
                     let serial = self.serial.load(Acquire).wrapping_add(1);
-                    *self.shown.lock() = Some(Arc::new(Shown { pixels, w, h, serial }));
+                    *self.shown.lock() = Some(Arc::new(Shown { pixels, film, w, h, serial }));
                     self.serial.store(serial, Release);
                     self.drawn.fetch_add(1, Relaxed);
-                    painted = (size, true);
+                    painted = (way, true);
                 }
             }
             // จบ

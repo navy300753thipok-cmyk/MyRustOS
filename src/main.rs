@@ -115,6 +115,7 @@ mod bt_hid;
 mod bt_host;
 mod bt_audio;
 mod sbc;
+mod compose;
 mod virgl;
 mod virtio;
 mod virtio_gpu;
@@ -410,6 +411,7 @@ fn run_desktop(mut screen: Screen) -> ! {
             last_clock_check = now;
             desktop.tick();
             display::watch();
+            compose::watch();
         }
 
         // ให้แอปที่เคลื่อนไหวเอง (นาฬิกา กราฟ) ขยับตามเวลา
