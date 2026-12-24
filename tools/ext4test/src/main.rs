@@ -101,6 +101,7 @@ enum Node {
     File(Rc<Vec<u8>>, u32), // contents, a number that is the same for two names of one file
     Dir,
     Link(String),
+    Special(u16), // a named pipe or a socket: only a name and an inode without blocks
 }
 type Tree = BTreeMap<String, Node>;
 
@@ -117,7 +118,8 @@ fn snapshot(v: &mut Volume<Mem>) -> Result<Tree, Error> {
                     Node::Dir
                 }
                 LINK => Node::Link(String::from_utf8(v.read_file(ino)?).unwrap()),
-                _ => Node::File(Rc::new(v.read_file(ino)?), ino),
+                FILE => Node::File(Rc::new(v.read_file(ino)?), ino),
+                kind => Node::Special(kind),
             };
             assert!(out.insert(full, node).is_none(), "the same name twice");
         }
@@ -246,6 +248,10 @@ fn step(v: &mut Volume<Mem>, tree: &mut Tree, ids: &mut BTreeMap<String, u32>, r
                 }
             }
         }
+        11 if tree.values().any(|n| matches!(n, Node::Special(_))) => {
+            let all: Vec<String> = tree.iter().filter(|(_, n)| matches!(n, Node::Special(_))).map(|(p, _)| p.clone()).collect();
+            unlink(v, tree, ids, &all[rng.below(all.len())])?
+        }
         11..=12 if !files.is_empty() => unlink(v, tree, ids, &files[rng.below(files.len())].clone())?,
         13..=14 if !tree.contains_key(&path) => {
             let a = attr(DIR | 0o755, 2, t);
@@ -277,6 +283,15 @@ fn step(v: &mut Volume<Mem>, tree: &mut Tree, ids: &mut BTreeMap<String, u32>, r
             a.links += 1;
             v.set_attr(ino, &a)?;
             tree.insert(path.clone(), tree[&p].clone());
+            ids.insert(path, ino);
+        }
+        17 if !tree.contains_key(&path) && rng.below(3) == 0 => {
+            let kind = [0x1000, 0xC000][rng.below(2)];
+            let a = attr(kind | 0o644, 1, t);
+            let ino = v.new_inode(dino, &a)?;
+            v.add_entry(dino, &name, ino, a.mode)?;
+            assert!(v.extents(ino)?.is_empty());
+            tree.insert(path.clone(), Node::Special(kind));
             ids.insert(path, ino);
         }
         17 if !tree.contains_key(&path) => {
@@ -541,6 +556,7 @@ fn main() {
                     Node::File(d, _) => println!("{path}  {} bytes, sum {}", d.len(), d.iter().fold(0u32, |a, &b| a.wrapping_mul(31).wrapping_add(b as u32))),
                     Node::Dir => println!("{path}/"),
                     Node::Link(t) => println!("{path} -> {t}"),
+                    Node::Special(kind) => println!("{path} (kind {kind:#x})"),
                 }
             }
         }

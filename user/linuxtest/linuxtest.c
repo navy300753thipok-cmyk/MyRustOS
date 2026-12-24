@@ -343,6 +343,57 @@ static void fd_tests(void) {
     int steps = 0;
     for (int i = 0; i < 2000; i++) { S2(228, 1, t2); if (t2[0] < t1[0] || (t2[0] == t1[0] && t2[1] < t1[1])) { steps = -1; break; } if (t2[1] != t1[1]) steps++; memcpy(t1, t2, 16); }
     check("the clock is finer than a microsecond and never goes back", steps > 1500, steps);
+    /* /proc and the terminal that is no window */
+    long self = S3(2, "/proc/self/stat", 0, 0), got_stat = S3(0, self, text, 399);
+    S1(3, self);
+    long link = S3(89, "/proc/self", text + 300, 20), up = 0;
+    for (int i = 0; i < link; i++) up = up * 10 + text[300 + i] - '0';
+    check("/proc/self is us", got_stat > 60 && link > 0 && up == S0(39) && text[0] == text[300], up);
+    long file = S3(2, "lt.p", 0x242, 0600);
+    S3(1, file, "seen through /proc", 18);
+    char name2[40] = "/proc/self/fd/";
+    name2[14] = '0' + file; name2[15] = 0;
+    long again2 = S3(2, name2, 0, 0), n2 = S3(89, name2, text, 200);
+    check("/proc/self/fd opens the same file again", file < 10 && again2 > 0 && n2 > 5 && same((text[n2] = 0, text + n2 - 5), "/lt.p") && S3(0, again2, text, 99) == 18 && text[5] == 't', again2);
+    S1(3, file); S1(3, again2); S1(87, "lt.p");
+    long master = S3(2, "/dev/ptmx", 0x902, 0);
+    u32 number2 = 99, zero2 = 0;
+    char pts[20] = "/dev/pts/";
+    int opened = S3(2, "/dev/pts/77", 2, 0) == -2 && S3(16, master, 0x80045430, &number2) == 0 && number2 < 10;
+    pts[9] = '0' + number2; pts[10] = 0;
+    opened = opened && S3(2, pts, 0x902, 0) == -5 && S3(16, master, 0x40045431, &zero2) == 0; /* locked until the owner opens it */
+    long slave = S3(2, pts, 0x902, 0);
+    check("a pseudo-terminal", master > 0 && opened && slave > 0, slave);
+    S3(1, master, "ab\177c\r", 5);
+    S1(35, nap);
+    long line = S3(0, slave, text, 99);
+    check("typing on it: Backspace works and Enter ends the line", line == 3 && text[0] == 'a' && text[1] == 'c' && text[2] == '\n', line);
+    S3(0, master, text, 399);
+    S3(1, slave, "x\n", 2);
+    check("printing on it: a line feed goes to the left edge", S3(0, master, text, 99) == 3 && text[1] == '\r', text[1]);
+    pid = S0(57);
+    if (pid == 0) { S0(112); S1(3, slave); slave = S3(2, pts, 2, 0); S3(0, slave, text, 9); S1(231, 1); }
+    S1(35, nap);
+    S3(1, master, "\003", 1);
+    check("Ctrl+C there stops the program that uses it", status_of(pid) == 2, 0);
+    S1(3, slave); S3(0, master, text, 399);
+    check("nobody uses it any more", S3(0, master, text, 9) == -5, 0);
+    S1(3, master);
+    if (S0(102) != 0) {
+        u32 mine2 = S0(102), who2[3];
+        check("a user cannot become root", S1(105, 0) == -1 && S3(117, 0, 0, 0) == -1 && S1(161, "/") == -1 && S2(116, 0, 0) == -1 && S3(117, -1, mine2, mine2) == 0 && S3(118, &who2[0], &who2[1], &who2[2]) == 0 && who2[1] == mine2, 0);
+    } else {
+        pid = S0(57);
+        if (pid == 0) {
+            /* root puts itself in a folder and becomes somebody else: no way back */
+            S2(83, "ltroot", 0755); S2(83, "ltroot/in", 0755); S2(88, "/in", "ltroot/away");
+            int ok = S1(161, "ltroot") == 0 && S1(80, "/") == 0 && S2(4, "/in", text) == 0 && S2(4, "/../../in", text) == 0 && S2(4, "/away", text) == 0 && S2(4, "/etc/passwd", text) == -2;
+            ok = ok && S2(116, 0, 0) == 0 && S3(119, 1234, 1234, 1234) == 0 && S3(117, 1234, 1234, 1234) == 0 && S0(107) == 1234 && S1(105, 0) == -1 && S2(83, "/no", 0755) == -13;
+            S1(231, ok ? 0 : 1);
+        }
+        check("chroot and setresuid", status_of(pid) == 0, 0);
+        S1(84, "ltroot/in"); S1(87, "ltroot/away"); S1(84, "ltroot");
+    }
     u64 used[18];
     for (volatile int i = 0; i < 30000000; i++) ;
     check("getrusage", S2(98, 0, used) == 0 && used[0] * 1000000 + used[1] > 5000, used[1]);

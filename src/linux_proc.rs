@@ -132,11 +132,15 @@ fn process_files(path: &str) -> Option<Node> {
             list.extend(tasks::list().iter().filter(|t| t.id != 0).map(|t| (format!("{}", t.id), FOLDER)));
             return Some(Node::Folder(list));
         }
-        "self" if rest.is_empty() => return Some(link(&format!("/proc/{}", me))),
+        // ทางลัดในนี้เป็นแบบสัมพัทธ์ (เหมือน Linux): readlink /proc/self ได้แค่หมายเลข
+        "self" if rest.is_empty() => return Some(Node::Link(format!("{}", me), Some(format!("proc/{}", me)))),
         "self" => return of_process(me, rest),
-        "thread-self" if rest.is_empty() => return Some(link(&format!("/proc/{}/task/{}", me, tasks::current_id()))),
+        "thread-self" if rest.is_empty() => {
+            let to = format!("{}/task/{}", me, tasks::current_id());
+            return Some(Node::Link(to.clone(), Some(format!("proc/{}", to))));
+        }
         "thread-self" => return of_process(me, rest),
-        "mounts" => return Some(link("/proc/self/mounts")),
+        "mounts" => return Some(Node::Link(String::from("self/mounts"), Some(String::from("proc/self/mounts")))),
         "sys" => return system(rest),
         _ => {}
     }

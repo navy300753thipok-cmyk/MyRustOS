@@ -581,8 +581,10 @@ impl<D: Device> Volume<D> {
                 put16(&mut raw, 0x80, 32); // extra_isize
                 put32(&mut raw, 0x90, a.ctime); // เวลาเกิด
             }
-            put32(&mut raw, 0x20, FLAG_EXTENTS);
-            Self::empty_tree(&mut raw[0x28..0x64]);
+            if matches!(a.mode & KIND, FILE | DIR | LINK) {
+                put32(&mut raw, 0x20, FLAG_EXTENTS);
+                Self::empty_tree(&mut raw[0x28..0x64]);
+            }
             self.put_inode(ino, &raw)?;
             return Ok(ino);
         }
@@ -593,7 +595,7 @@ impl<D: Device> Volume<D> {
     pub fn free_inode(&mut self, ino: u32, now: u32) -> Result<()> {
         let mut raw = self.inode(ino)?;
         let is_dir = le16(&raw, 0) & KIND == DIR;
-        if !Self::is_short_link(&raw) {
+        if !Self::has_no_blocks(&raw) {
             let (extents, tree) = self.tree(&raw)?;
             extents.iter().for_each(|e| self.give_back(e.start, e.len));
             tree.into_iter().for_each(|b| self.drop_meta(b));
@@ -658,7 +660,10 @@ impl<D: Device> Volume<D> {
 
     // สิ่งที่รู้จาก inode อย่างเดียวโดยไม่ต้องอ่านดิสก์เพิ่ม: ปลายทางของลิงก์สั้น หรือที่อยู่ข้อมูลถ้าต้นไม้มีชั้นเดียว
     fn body_of(raw: &[u8]) -> Body {
-        if Self::is_short_link(raw) {
+        if le16(raw, 0) & KIND != LINK && Self::has_no_blocks(raw) {
+            return Body::Elsewhere;
+        }
+        if Self::has_no_blocks(raw) {
             return Body::Link(String::from_utf8_lossy(&raw[0x28..0x28 + le32(raw, 4) as usize]).into_owned());
         }
         let node = &raw[0x28..0x64];
@@ -685,9 +690,14 @@ impl<D: Device> Volume<D> {
         put16(area, 4, 4); // ใส่ได้ 4 รายการใน inode
     }
 
-    // symlink สั้น (< 60 ไบต์) เก็บปลายทางใน inode เลย
-    fn is_short_link(raw: &[u8]) -> bool {
-        le16(raw, 0) & KIND == LINK && le32(raw, 0x20) & FLAG_EXTENTS == 0 && le32(raw, 4) < 60
+    // inode ที่ช่อง "ข้อมูลอยู่ไหน" ไม่ใช่ที่อยู่ของ block: symlink สั้น (< 60 ไบต์) เก็บปลายทางไว้ตรงนั้นเลย
+    // ไฟล์อุปกรณ์เก็บหมายเลขอุปกรณ์ ท่อมีชื่อกับ socket ว่าง
+    fn has_no_blocks(raw: &[u8]) -> bool {
+        match le16(raw, 0) & KIND {
+            LINK => le32(raw, 0x20) & FLAG_EXTENTS == 0 && le32(raw, 4) < 60,
+            FILE | DIR => false,
+            _ => true,
+        }
     }
 
     // คืน (extent เรียงตามตำแหน่งในไฟล์, block ที่ใช้เก็บต้นไม้)
@@ -775,7 +785,7 @@ impl<D: Device> Volume<D> {
 
     pub fn extents(&mut self, ino: u32) -> Result<Vec<Extent>> {
         let raw = self.inode(ino)?;
-        if Self::is_short_link(&raw) {
+        if Self::has_no_blocks(&raw) {
             return Ok(Vec::new());
         }
         Ok(self.tree(&raw)?.0)
@@ -784,7 +794,7 @@ impl<D: Device> Volume<D> {
     // บันทึกที่อยู่ข้อมูลชุดใหม่ลง inode พร้อม attr (block ข้อมูลเก่าที่เลิกใช้ คนเรียกคืนเอง)
     pub fn set_extents(&mut self, ino: u32, a: &Attr, extents: &[Extent]) -> Result<()> {
         let mut raw = self.inode(ino)?;
-        let mut old = if Self::is_short_link(&raw) { Vec::new() } else { self.tree(&raw)?.1 };
+        let mut old = if Self::has_no_blocks(&raw) { Vec::new() } else { self.tree(&raw)?.1 };
         let mut merged: Vec<Extent> = Vec::with_capacity(extents.len());
         for e in extents {
             // extent หนึ่งยาวได้ไม่เกิน 32768 block (แบบ blank 32767)
@@ -896,7 +906,8 @@ impl<D: Device> Volume<D> {
     pub fn read_file(&mut self, ino: u32) -> Result<Vec<u8>> {
         let raw = self.inode(ino)?;
         let size = Self::attr_of(&raw).size as usize;
-        if Self::is_short_link(&raw) {
+        if Self::has_no_blocks(&raw) {
+            let size = if le16(&raw, 0) & KIND == LINK { size } else { 0 };
             return Ok(raw[0x28..0x28 + size].to_vec());
         }
         let extents = self.tree(&raw)?.0;
@@ -1836,7 +1847,7 @@ impl<D: Device> Volume<D> {
         let mut trees = BTreeSet::new();
         for ino in inos {
             let raw = self.inode(ino).unwrap();
-            if le16(&raw, 0) != 0 && !Self::is_short_link(&raw) {
+            if le16(&raw, 0) != 0 && !Self::has_no_blocks(&raw) {
                 self.tree(&raw).unwrap().1.into_iter().for_each(|b| assert!(trees.insert(b)));
             }
         }
