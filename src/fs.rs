@@ -614,7 +614,7 @@ impl RamFs {
                             Body::Dir(BTreeMap::new())
                         }
                         (ext4::LINK, Seen::Link(target)) => Body::Link(target),
-                        (ext4::LINK, _) => Body::Link(String::from_utf8_lossy(&v.read_file(ino)?).into_owned()),
+                        (ext4::LINK, _) => Body::Link(String::from_utf8_lossy(&v.read_file_limited(ino, 4096)?).into_owned()),
                         (ext4::FILE, seen) => {
                             let extents = match seen {
                                 Seen::Extents(list) => list,

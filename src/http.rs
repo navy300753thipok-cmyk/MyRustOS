@@ -56,8 +56,11 @@ impl Url {
             Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("bad port in {}", text))?),
             None => (authority, if https { 443 } else { 80 }),
         };
-        if host.is_empty() || host.contains(|c: char| c.is_whitespace()) {
+        if host.is_empty() || host.contains(|c: char| c.is_whitespace()) || host.bytes().any(|b| b < 0x20 || b == 0x7F) {
             return Err(format!("bad address: {}", text));
+        }
+        if path.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err(format!("bad control character in address: {}", text));
         }
         let path = if path.is_empty() {
             String::from("/")
@@ -248,15 +251,38 @@ pub fn get(address: &str) -> Result<Response, String> {
     get_big(address, MAX_BODY)
 }
 
+// ตรวจและอัปเดต redirect: ห้ามลดระดับ https → http และลบหัวที่เกี่ยวกับสิทธิ์เมื่อข้าม origin
+fn follow_redirect(prev: &Url, location: &str, headers: &mut String) -> Result<Url, String> {
+    if location.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(String::from("redirect contains invalid control characters"));
+    }
+    let next = prev.join(location).ok_or_else(|| format!("redirect to an unsupported address: {}", location))?;
+    let next_url = Url::parse(&next)?;
+    if prev.https && !next_url.https {
+        return Err(String::from("refusing HTTPS-to-HTTP redirect"));
+    }
+    if (prev.https, prev.host.as_str(), prev.port) != (next_url.https, next_url.host.as_str(), next_url.port) && !headers.is_empty() {
+        let filtered: Vec<&str> = headers
+            .lines()
+            .filter(|line| {
+                let name = line.split(':').next().unwrap_or("").trim();
+                !["authorization", "proxy-authorization", "cookie"].iter().any(|h| name.eq_ignore_ascii_case(h))
+            })
+            .collect();
+        *headers = filtered.join("\r\n");
+    }
+    Ok(next_url)
+}
+
 // ไฟล์ใหญ่กว่าหน้าเว็บ (แพ็กเกจของ App Store)
 pub fn get_big(address: &str, limit: usize) -> Result<Response, String> {
     let mut url = Url::parse(address)?;
+    let mut empty_headers = String::new();
     for _ in 0..=MAX_REDIRECTS {
         let response = send(&url, "GET", "", None, limit)?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(location) = response.header("location") {
-                let next = url.join(location).ok_or_else(|| format!("redirect to an unsupported address: {}", location))?;
-                url = Url::parse(&next)?;
+                url = follow_redirect(&url, location, &mut empty_headers)?;
                 continue;
             }
         }
@@ -276,13 +302,13 @@ fn program_limit() -> usize {
 pub fn request(method: &str, address: &str, headers: &str, body: Option<&[u8]>, follow: bool) -> Result<Response, String> {
     let mut url = Url::parse(address)?;
     let mut method = String::from(method);
+    let mut headers = String::from(headers);
     let mut body = body;
     for _ in 0..=MAX_REDIRECTS {
-        let response = send(&url, &method, headers, body, program_limit())?;
+        let response = send(&url, &method, &headers, body, program_limit())?;
         if follow && matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(location) = response.header("location") {
-                let next = url.join(location).ok_or_else(|| format!("redirect to an unsupported address: {}", location))?;
-                url = Url::parse(&next)?;
+                url = follow_redirect(&url, location, &mut headers)?;
                 if response.status == 303 || (method == "POST" && response.status <= 302) {
                     method = String::from("GET"); // แบบเดียวกับเบราว์เซอร์ทั่วไป: POST แล้วถูกส่งต่อ = GET หน้าใหม่
                     body = None;
@@ -334,6 +360,12 @@ impl From<&str> for Failure {
 
 // ส่งคำขอแล้วอ่านหัวของคำตอบ คืน (คำตอบที่ยังไม่มีเนื้อหา, เนื้อหาที่บังเอิญอ่านเกินมาแล้ว, เป็น HTTP/1.1 ไหม)
 fn begin(connection: &mut Connection, url: &Url, method: &str, extra_headers: &str, body: Option<&[u8]>) -> Result<(Response, Vec<u8>, bool), Failure> {
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) {
+        return Err(Failure::from("bad HTTP method"));
+    }
+    if url.path.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(Failure::from("bad HTTP path"));
+    }
     let host = if url.default_port() { url.host.clone() } else { format!("{}:{}", url.host, url.port) };
     // หัวที่โปรแกรมส่งมาเองแทนค่ามาตรฐานได้ (User-Agent, Accept)
     let has = |name: &str| extra_headers.lines().any(|l| l.len() > name.len() && l[..name.len()].eq_ignore_ascii_case(name) && l.as_bytes()[name.len()] == b':');
@@ -345,6 +377,9 @@ fn begin(connection: &mut Connection, url: &Url, method: &str, extra_headers: &s
         request.push_str("Accept: text/html,text/plain;q=0.9,*/*;q=0.5\r\n");
     }
     for line in extra_headers.lines().map(str::trim).filter(|l| l.contains(':')) {
+        if line.bytes().any(|b| b < 0x20 && b != b'\t' || b == 0x7F) {
+            continue;
+        }
         // ห้ามโปรแกรมแทรกหัวที่ทำให้การอ่านคำตอบพัง (เราอ่านแบบไม่บีบอัด และปิดการเชื่อมต่อทุกครั้ง)
         let name = line.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
         if !matches!(name.as_str(), "host" | "connection" | "accept-encoding" | "content-length" | "transfer-encoding") {
@@ -391,6 +426,7 @@ fn begin(connection: &mut Connection, url: &Url, method: &str, extra_headers: &s
     let status: u16 = parts.next().and_then(|s| s.parse().ok()).ok_or(Failure::from("bad HTTP status line"))?;
     let reason = String::from(parts.next().unwrap_or(""));
     let headers: Vec<(String, String)> = lines
+        .filter(|line| !line.contains('\r') && !line.contains('\n'))
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (String::from(name.trim()), String::from(value.trim())))
         .collect();
@@ -467,16 +503,16 @@ fn exchange(mut connection: Connection, key: &str, url: &Url, method: &str, extr
 // สายขาดก่อนครบ = Err (คนเรียกขอส่วนที่เหลือต่อเองได้ด้วยหัว Range)
 pub fn stream(address: &str, headers: &str, take: &mut dyn FnMut(&Response, &[u8]) -> Result<(), String>) -> Result<Response, String> {
     let mut url = Url::parse(address)?;
+    let mut headers = String::from(headers);
     for _ in 0..=MAX_REDIRECTS {
         let mut connection = Connection::open(&url)?;
-        let (response, mut piece, _) = begin(&mut connection, &url, "GET", headers, None).map_err(|f| match f {
+        let (response, mut piece, _) = begin(&mut connection, &url, "GET", &headers, None).map_err(|f| match f {
             Failure::Stale => String::from("the server closed the connection without an answer"),
             Failure::Error(e) => e,
         })?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             if let Some(location) = response.header("location") {
-                let next = url.join(location).ok_or_else(|| format!("redirect to an unsupported address: {}", location))?;
-                url = Url::parse(&next)?;
+                url = follow_redirect(&url, location, &mut headers)?;
                 continue;
             }
         }

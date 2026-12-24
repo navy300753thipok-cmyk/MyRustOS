@@ -65,7 +65,7 @@ fn load(elf: &[u8]) -> Result<(u64, Arc<Space>, u64), &'static str> {
         if mem_size == 0 {
             continue;
         }
-        if !in_user(vaddr, mem_size as u64) || file_size > mem_size || offset + file_size > elf.len() {
+        if !in_user(vaddr, mem_size as u64) || file_size > mem_size || offset.checked_add(file_size).is_none_or(|e| e > elf.len()) {
             return Err("program wants memory outside the user area");
         }
         let flags = u32_at(elf, ph + 4);
@@ -74,7 +74,7 @@ fn load(elf: &[u8]) -> Result<(u64, Arc<Space>, u64), &'static str> {
             // สองส่วนอาจอยู่ในหน้าเดียวกัน (ลิงก์แบบแน่น): หน้านั้นได้สิทธิ์ของทั้งคู่
             for page in (vaddr & !0xFFF..vaddr + mem_size as u64).step_by(4096) {
                 match m.region_at(page).map(|(_, r)| r.allowed) {
-                    Some(before) => { m.protect(page, page + 4096, before | allowed); }
+                    Some(before) => { let _ = m.protect(page, page + 4096, before | allowed); }
                     None => m.insert(page, Region::memory(page + 4096, allowed)),
                 }
             }

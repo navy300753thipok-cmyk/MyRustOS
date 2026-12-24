@@ -753,7 +753,8 @@ impl Host {
         // เราแสดงเลข เขาพิมพ์: ต้องมีแป้น (2 = มีแต่แป้น, 4 = แป้นและจอ)
         let typed = (request[3] | response[3]) & 4 != 0 && matches!(response[1], 2 | 4);
         if keyboard && !typed {
-            serial_println!("bluetooth: this keyboard cannot type a code, pairing without one");
+            let _ = self.smp_send(handle, 5, &[0x03]); // Authentication Requirements
+            return Err(String::from("This keyboard cannot verify a pairing code: refusing unauthenticated pairing"));
         }
         let random = || {
             let mut r = [0u8; 16];

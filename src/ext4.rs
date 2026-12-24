@@ -903,17 +903,25 @@ impl<D: Device> Volume<D> {
         Ok(())
     }
 
-    pub fn read_file(&mut self, ino: u32) -> Result<Vec<u8>> {
+    pub fn read_file_limited(&mut self, ino: u32, limit: usize) -> Result<Vec<u8>> {
         let raw = self.inode(ino)?;
-        let size = Self::attr_of(&raw).size as usize;
+        let size = usize::try_from(Self::attr_of(&raw).size).map_err(|_| Error::Unsupported("file too big"))?;
+        if size > limit {
+            return Err(Error::Unsupported("file too big"));
+        }
         if Self::has_no_blocks(&raw) {
-            let size = if le16(&raw, 0) & KIND == LINK { size } else { 0 };
+            let size = if le16(&raw, 0) & KIND == LINK { size.min(60) } else { 0 };
             return Ok(raw[0x28..0x28 + size].to_vec());
         }
         let extents = self.tree(&raw)?.0;
         let mut out = vec![0u8; size];
         Self::read_extents(&self.dev, self.bs, &extents, 0, &mut out)?;
         Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn read_file(&mut self, ino: u32) -> Result<Vec<u8>> {
+        self.read_file_limited(ino, usize::MAX)
     }
 
     // เตรียมเขียนข้อมูลใหม่แบบ copy-on-write
@@ -1211,7 +1219,7 @@ impl<D: Device> Volume<D> {
         let length = be32(&head, 0x10).min(blocks.len() as u32);
         let first = be32(&head, 0x14);
         let start = be32(&head, 0x1C);
-        if first == 0 || first >= length {
+        if first == 0 || first >= length || (start != 0 && (start < first || start >= length)) {
             return Err(Error::Damaged("journal"));
         }
         let blocks = blocks[..length as usize].to_vec();
@@ -1242,10 +1250,11 @@ impl<D: Device> Volume<D> {
     // ทำซ้ำทุกชุดที่มี commit ครบ คืนจำนวนชุด
     fn replay(&mut self, j: &mut Journal, start: u32) -> Result<u32> {
         let len = j.blocks.len() as u32;
-        let next = |at: u32, n: u32| {
-            let at = at + n;
-            if at >= len { at - len + j.first } else { at }
-        };
+        if j.first == 0 || j.first >= len || start < j.first || start >= len {
+            return Err(Error::Damaged("journal"));
+        }
+        let ring = len - j.first;
+        let next = |at: u32, n: u32| j.first + ((at - j.first).wrapping_add(n) % ring);
         let mut sets: Vec<Vec<(u64, u32, bool)>> = Vec::new(); // แต่ละชุด: (block ปลายทาง, อยู่ช่องไหนของ journal, ต้องคืนเลขนำ)
         let mut revoked: BTreeMap<u64, u32> = BTreeMap::new(); // block นี้ห้ามทำซ้ำจากชุดที่เท่านี้ลงไป
         let mut at = start;
@@ -1253,7 +1262,8 @@ impl<D: Device> Volume<D> {
         let mut holds: Vec<u64> = Vec::new();
         let mut walked = 0;
         while walked < len {
-            let block = self.read_block(j.blocks[at as usize])?;
+            let &blk = j.blocks.get(at as usize).ok_or(Error::Damaged("journal"))?;
+            let block = self.read_block(blk)?;
             let sequence = j.sequence.wrapping_add(sets.len() as u32);
             if be32(&block, 0) != JOURNAL_MAGIC || be32(&block, 8) != sequence {
                 break;
@@ -1293,7 +1303,8 @@ impl<D: Device> Volume<D> {
                 if revoked.get(&target).is_some_and(|&r| n as u32 <= r) {
                     continue;
                 }
-                let mut data = self.read_block(j.blocks[place as usize])?;
+                let &pblk = j.blocks.get(place as usize).ok_or(Error::Damaged("journal"))?;
+                let mut data = self.read_block(pblk)?;
                 if escaped {
                     put32be(&mut data, 0, JOURNAL_MAGIC);
                 }

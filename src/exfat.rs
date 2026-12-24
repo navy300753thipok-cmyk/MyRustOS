@@ -43,7 +43,8 @@ pub fn open(disk: Arc<Disk>, start: u32, sectors: u32, place: String, no_write: 
     let (heap, clusters, root) = (u32_at(b, 88), u32_at(b, 92), u32_at(b, 96));
     let (sector_shift, cluster_shift, fats) = (b[108], b[109], b[110]);
     let sane = sector_shift == 9 && cluster_shift <= 16 && (1..=2).contains(&fats) && clusters > 0 && fat_start >= 24 && b[11..64].iter().all(|&x| x == 0);
-    if !sane || volume > sectors as u64 || heap as u64 + ((clusters as u64) << cluster_shift) > volume || (root < 2 || root - 2 >= clusters) || (fat_sectors as u64) * 128 < clusters as u64 + 2 {
+    let fat_end = (fat_start as u64).checked_add((fat_sectors as u64).checked_mul(fats as u64)?)?;
+    if !sane || volume > sectors as u64 || fat_end > heap as u64 || heap as u64 + ((clusters as u64) << cluster_shift) > volume || (root < 2 || root - 2 >= clusters) || (fat_sectors as u64) * 128 < clusters as u64 + 2 {
         return None;
     }
     let mut v = Volume {
@@ -57,6 +58,7 @@ pub fn open(disk: Arc<Disk>, start: u32, sectors: u32, place: String, no_write: 
         gone: false,
         disk,
         start,
+        sectors,
         cluster_sectors: 1 << cluster_shift,
         fat_start: fat_start + if u16_at(b, 106) & 1 != 0 && fats == 2 { fat_sectors } else { 0 },
         fat_sectors,
@@ -87,8 +89,18 @@ pub fn open(disk: Arc<Disk>, start: u32, sectors: u32, place: String, no_write: 
                     if (u64_at(e, 24) as usize) < need || need > MAX_BITMAP {
                         return None;
                     }
+                    let cb = v.cluster_bytes();
+                    let need_clusters = need.div_ceil(cb);
                     ex.bitmap_clusters = v.chain(u32_at(e, 20)).ok()?;
-                    ex.bitmap = vec![0; ex.bitmap_clusters.len() * v.cluster_bytes()];
+                    if ex.bitmap_clusters.len() < need_clusters {
+                        return None;
+                    }
+                    ex.bitmap_clusters.truncate(need_clusters);
+                    let alloc_bytes = ex.bitmap_clusters.len().checked_mul(cb)?;
+                    if alloc_bytes < need || alloc_bytes > MAX_BITMAP.saturating_add(cb) {
+                        return None;
+                    }
+                    ex.bitmap = vec![0; alloc_bytes];
                     v.read_clusters(&ex.bitmap_clusters, &mut ex.bitmap).ok()?;
                     if ex.bitmap.len() < need {
                         return None;
@@ -107,8 +119,15 @@ pub fn open(disk: Arc<Disk>, start: u32, sectors: u32, place: String, no_write: 
     if ex.bitmap.is_empty() || size > 128 << 10 {
         return None;
     }
-    let chain = v.chain(first).ok()?;
-    let mut raw = vec![0u8; chain.len() * v.cluster_bytes()];
+    let cb = v.cluster_bytes();
+    let need_clusters = size.div_ceil(cb).max(1);
+    let mut chain = v.chain(first).ok()?;
+    chain.truncate(need_clusters);
+    let alloc_bytes = chain.len().checked_mul(cb)?;
+    if alloc_bytes < size || alloc_bytes > (128usize << 10).saturating_add(cb) {
+        return None;
+    }
+    let mut raw = vec![0u8; alloc_bytes];
     v.read_clusters(&chain, &mut raw).ok()?;
     let raw = raw.get(..size)?;
     if raw.iter().fold(0u32, |s, &x| s.rotate_right(1).wrapping_add(x as u32)) != sum {

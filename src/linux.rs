@@ -1048,6 +1048,12 @@ fn fork(context: &Context, flags: u64, stack: u64, ids: (u64, u64), tls: Option<
     if flags & NAMESPACES != 0 {
         return -EPERM;
     }
+    if tls.is_some_and(|addr| addr != 0 && !in_user(addr, 8)) {
+        return -EINVAL;
+    }
+    if flags & 0x100_0000 != 0 && (ids.1 % 4 != 0 || !in_user(ids.1, 4)) {
+        return -EFAULT;
+    }
     tasks::reap(); // คืนหน่วยความจำของลูกที่จบไปแล้วก่อน
     sweep();
     let Some(space) = tasks::current_space() else { return -ENOMEM };
@@ -1064,11 +1070,13 @@ fn fork(context: &Context, flags: u64, stack: u64, ids: (u64, u64), tls: Option<
     let mask = thread(|t| t.blocked);
     let mut new = state(|s| s.clone());
     let pid = tasks::reserve_id();
-    // libc จำหมายเลขของตัวเองไว้ในหน่วยความจำ: ต้องเปลี่ยนในสำเนาของลูกก่อนที่มันจะเริ่มทำ
-    if flags & 0x100_0000 != 0 && in_user(ids.1, 4) {
-        let _ = copy.write(ids.1, &pid.to_le_bytes(), 0);
+    // libc จำหมายเลขของตัวเองไว้ในหน่วยความจำ: ต้องเปลี่ยนในสำเนาของลูกตามสิทธิ์หน่วยความจำจริง (ไม่ใช้ force)
+    if flags & 0x100_0000 != 0 && copy.write_user(ids.1, &pid.to_le_bytes()).is_err() {
+        close_all(core::mem::take(&mut new.fds));
+        return -EFAULT;
     }
     if flags & 0x10_0000 != 0 && put(ids.0, &pid.to_le_bytes()) < 0 {
+        close_all(core::mem::take(&mut new.fds));
         return -EFAULT;
     }
     // ถือตาราง STATES ไว้จนลงทะเบียนลูกเสร็จ: ลูกอาจเริ่มทำงานบนคอร์อื่นทันที แล้วต้องหาข้อมูลตัวเองเจอ
@@ -1117,6 +1125,9 @@ fn new_thread(context: &Context, flags: u64, stack: u64, parent_id: u64, child_i
     let ids = [write(0x10_0000, parent_id), write(0x100_0000, child_id)]; // SETTID ของแม่ / ของลูก
     let clear = write(0x20_0000, child_id);
     if stack == 0 || ids.into_iter().chain([clear]).any(|a| a != 0 && (a % 4 != 0 || user_room(a, 4).is_none())) {
+        return -EINVAL;
+    }
+    if flags & 0x80000 != 0 && tls != 0 && !in_user(tls, 8) {
         return -EINVAL;
     }
     vm::room_for_task(tasks::USER_STACK);
@@ -1447,7 +1458,7 @@ fn place(space: &Space, file: &Arc<fs::Handle>, name: &str, base: u64) -> Result
                 let (start, from_file, end) = (at & !(PAGE - 1), page_up(at + in_file), page_up(at + in_memory));
                 space.with(|m| {
                     if in_file > 0 {
-                        m.insert(start, Region { end: from_file, allowed, kind: Kind::File { handle: file.clone(), offset: offset & !(PAGE - 1), name: name.clone() }, shared: false, stack: false });
+                        m.insert(start, Region { end: from_file, allowed, max_allowed: READ | WRITE | EXEC, kind: Kind::File { handle: file.clone(), offset: offset & !(PAGE - 1), name: name.clone(), seals: None }, shared: false, stack: false });
                     }
                     let rest = if in_file > 0 { from_file } else { start };
                     if end > rest {
@@ -2508,15 +2519,21 @@ fn control(fd: u64, request: u64, argument: u64) -> i64 {
         // FIONBIO: ไม่ต้องรอเวลาอ่าน/เขียน
         (Some(_), 0x5421) => match user_slice(argument, 4).and_then(|b| u32_at(&b, 0)) {
             Some(on) => {
-                state(|s| s.fds[fd as usize].as_ref().map(|f| if on != 0 { f.flags.fetch_or(0x800, Ordering::Relaxed) } else { f.flags.fetch_and(!0x800, Ordering::Relaxed) }));
-                0
+                if state(|s| {
+                    let f = s.fds.get(fd as usize).and_then(|f| f.as_ref())?;
+                    if on != 0 { f.flags.fetch_or(0x800, Ordering::Relaxed); } else { f.flags.fetch_and(!0x800, Ordering::Relaxed); }
+                    Some(())
+                }).is_some() { 0 } else { -EBADF }
             }
             None => -EFAULT,
         },
         // FIOCLEX / FIONCLEX
         (Some(_), 0x5451 | 0x5450) => {
-            state(|s| s.fds[fd as usize].as_mut().map(|f| f.cloexec = request == 0x5451));
-            0
+            if state(|s| {
+                let f = s.fds.get_mut(fd as usize).and_then(|f| f.as_mut())?;
+                f.cloexec = request == 0x5451;
+                Some(())
+            }).is_some() { 0 } else { -EBADF }
         }
         // SIOCGIFINDEX / SIOCGIFNAME: ชื่อการ์ดแลน ↔ หมายเลข (lo = 1, eth0 = 2)
         (Some(Object::Socket(_) | Object::Unix(_)), 0x8933 | 0x8910) => {
@@ -2597,8 +2614,11 @@ fn file_control(fd: u64, command: u64, argument: u64) -> i64 {
         }
         1 => entry.cloexec as i64,
         2 => {
-            state(|s| s.fds[fd as usize].as_mut().map(|f| f.cloexec = argument & 1 != 0));
-            0
+            if state(|s| {
+                let f = s.fds.get_mut(fd as usize).and_then(|f| f.as_mut())?;
+                f.cloexec = argument & 1 != 0;
+                Some(())
+            }).is_some() { 0 } else { -EBADF }
         }
         3 => (entry.flags.load(Ordering::Relaxed) & (3 | 0x400 | 0x800 | 0x20_0000)) as i64,
         4 => {
@@ -2684,12 +2704,12 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
     let (fixed, anonymous, shared) = (flags & 0x10_0010 != 0, flags & 0x20 != 0, matches!(flags & 0x0F, 1 | 3));
     let allowed = rights(protection);
     let empty = || if shared { Kind::Shared { object: SharedMemory::new(), offset: 0 } } else { Kind::Memory };
-    let kind = if anonymous {
+    let (kind, max_allowed) = if anonymous {
         // ให้ RAM ตอนแตะ จึงจองเกินที่มีได้ (โปรแกรมส่วนใหญ่จองเผื่อ) แต่ก้อนเดียวใหญ่กว่า RAM + swap คือใช้จริงไม่ได้แน่
         if allowed & WRITE != 0 && flags & 0x4000 == 0 && length > (crate::heap::size() + crate::swap::usage().1 * 4096) as u64 {
             return -ENOMEM;
         }
-        empty()
+        (empty(), READ | WRITE | EXEC)
     } else {
         match object(fd) {
             Some(Object::File(file)) => {
@@ -2703,9 +2723,11 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
                 if shared && allowed & WRITE != 0 && !f.handle.can_share() {
                     return -ENODEV; // ไฟล์บนดิสก์ FAT: เขียนผ่านหน่วยความจำไม่ได้
                 }
-                Kind::File { handle: f.handle.clone(), offset, name: Arc::from(f.path.as_str()) }
+                let may_write = !shared || (f.writable && f.handle.can_share() && !f.sealed().is_some_and(|s| s & (more::SEAL_WRITE | more::SEAL_FUTURE) != 0));
+                let max_allowed = READ | EXEC | if may_write { WRITE } else { 0 };
+                (Kind::File { handle: f.handle.clone(), offset, name: Arc::from(f.path.as_str()), seals: f.seals.clone() }, max_allowed)
             }
-            Some(Object::Zero) => empty(),
+            Some(Object::Zero) => (empty(), READ | WRITE | EXEC),
             Some(_) => return -ENODEV,
             None => return -EBADF,
         }
@@ -2727,7 +2749,7 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
         } else {
             m.find_gap(length).ok_or(-ENOMEM)?
         };
-        m.insert(start, Region { end: start + length, allowed, kind, shared, stack: false });
+        m.insert(start, Region { end: start + length, allowed, max_allowed, kind, shared, stack: false });
         Ok(start)
     });
     match place {
@@ -2759,7 +2781,11 @@ fn unmap(start: u64, length: u64) -> i64 {
 
 fn protect(start: u64, length: u64, protection: u64) -> i64 {
     match (pages(start, length), tasks::current_space()) {
-        (Some((a, b)), Some(space)) => if space.with(|m| m.protect(a, b, rights(protection))) { 0 } else { -ENOMEM },
+        (Some((a, b)), Some(space)) => match space.with(|m| m.protect(a, b, rights(protection))) {
+            Ok(()) => 0,
+            Err(true) => -EACCES,
+            Err(false) => -ENOMEM,
+        },
         _ => -EINVAL,
     }
 }

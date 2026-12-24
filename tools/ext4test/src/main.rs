@@ -546,6 +546,21 @@ fn main() {
             check(&mut v);
             println!("the disk is good: {} files and folders, {} MB free", snapshot(&mut v).unwrap().len(), v.free_bytes() >> 20);
         }
+        Some("journal-bounds") => {
+            let size = 8 << 20;
+            let (disk, _) = work(size, 1, 20);
+            let sectors = size as u64 / 512;
+            let mut v = Volume::mount(disk.clone(), sectors).unwrap();
+            let j = v.extents(8).unwrap();
+            let at = j[0].start as usize * v.block_size();
+            drop(v);
+            let mut data = disk.0.borrow().data.clone();
+            let length = u32::from_be_bytes(data[at + 0x10..at + 0x14].try_into().unwrap());
+            // Out-of-bounds journal start (>= length) must return Err(Damaged), never panic
+            data[at + 0x1C..at + 0x20].copy_from_slice(&length.to_be_bytes());
+            assert!(matches!(Volume::mount(Mem::new(data), sectors), Err(Error::Damaged("journal"))));
+            println!("journal-bounds ok (rejected OOB start={})", length);
+        }
         Some("show") => {
             let data = std::fs::read(&args[1]).unwrap();
             let n = data.len() as u64 / 512;

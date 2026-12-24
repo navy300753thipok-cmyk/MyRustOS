@@ -22,7 +22,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub const PAGE: u64 = 4096;
 pub const USER_BASE: u64 = 0x4000_0000_0000; // ช่องที่ 128 ของ P4 ขึ้นไปเป็นของโปรแกรม (ต่ำกว่านี้ของเคอร์เนลและอุปกรณ์)
@@ -95,16 +95,17 @@ fn sink_page() -> u64 {
 #[derive(Clone)]
 pub struct Region {
     pub end: u64,
-    pub allowed: u8, // READ | WRITE | EXEC
+    pub allowed: u8,     // READ | WRITE | EXEC
+    pub max_allowed: u8, // สิทธิ์สูงสุดที่ mprotect ขอเพิ่มได้ (เทียบ VM_MAYREAD/VM_MAYWRITE/VM_MAYEXEC)
     pub kind: Kind,
-    pub shared: bool, // MAP_SHARED: เขียนแล้วคนอื่นเห็น
-    pub stack: bool,  // โตลงล่างเองได้
+    pub shared: bool,    // MAP_SHARED: เขียนแล้วคนอื่นเห็น
+    pub stack: bool,     // โตลงล่างเองได้
 }
 
 #[derive(Clone)]
 pub enum Kind {
     Memory, // หน่วยความจำเปล่า เริ่มเป็นศูนย์
-    File { handle: Arc<Handle>, offset: u64, name: Arc<str> },
+    File { handle: Arc<Handle>, offset: u64, name: Arc<str>, seals: Option<Arc<AtomicU32>> },
     Shared { object: Arc<SharedMemory>, offset: u64 }, // MAP_SHARED ที่ไม่มีไฟล์: แม่กับลูกใช้ร่วมกัน
 }
 
@@ -297,7 +298,7 @@ fn twin_of(slot: u64) -> Option<u64> {
 
 impl Region {
     pub fn memory(end: u64, allowed: u8) -> Region {
-        Region { end, allowed, kind: Kind::Memory, shared: false, stack: false }
+        Region { end, allowed, max_allowed: READ | WRITE | EXEC, kind: Kind::Memory, shared: false, stack: false }
     }
 
     // ส่วนที่เริ่มถัดจากต้นไป by ไบต์
@@ -367,6 +368,30 @@ impl Space {
         self.pages.store(m.resident, Ordering::Relaxed);
         self.swapped.store(m.swapped, Ordering::Relaxed);
         result
+    }
+
+    // เขียนลงหน่วยความจำของโปรแกรมตามสิทธิ์จริง (force = false) สำหรับพอยน์เตอร์ที่ผู้ใช้ส่งมา เช่น CLONE_CHILD_SETTID
+    pub fn write_user(&self, mut address: u64, mut data: &[u8]) -> Result<(), Fault> {
+        while !data.is_empty() {
+            self.resolve(address, true, false, false)?;
+            let room = (PAGE - address % PAGE) as usize;
+            let n = self.with(|m| {
+                let value = m.entry(address).map_or(0, |e| unsafe { e.read_volatile() });
+                if value & (PRESENT | WRITABLE | USER) != PRESENT | WRITABLE | USER {
+                    return 0;
+                }
+                let at = ((value & ADDRESS) + address % PAGE) as *mut u8;
+                let n = data.len().min(room);
+                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), at, n) };
+                n
+            });
+            if n == 0 {
+                return Err(Fault::Segment);
+            }
+            data = &data[n..];
+            address += n as u64;
+        }
+        Ok(())
     }
 
     // เขียนลงหน่วยความจำของโปรแกรมนี้ (ใช้ตอนเตรียมโปรแกรม: ยังไม่ใช่โปรแกรมที่กำลังรัน) data แล้วตามด้วยศูนย์
@@ -638,7 +663,7 @@ impl AddressSpace {
         // ต่อท้ายช่วงเดิมที่เหมือนกัน (malloc ขอทีละนิดติด ๆ กัน) จะได้ไม่มีช่วงเป็นหมื่น
         if let Kind::Memory = region.kind {
             if let Some((_, before)) = self.regions.range_mut(..start).next_back() {
-                if before.end == start && matches!(before.kind, Kind::Memory) && !before.stack && !region.stack && before.allowed == region.allowed {
+                if before.end == start && matches!(before.kind, Kind::Memory) && !before.stack && !region.stack && before.allowed == region.allowed && before.max_allowed == region.max_allowed {
                     before.end = region.end;
                     return;
                 }
@@ -687,13 +712,20 @@ impl AddressSpace {
         values.into_iter().for_each(|v| self.release(v));
     }
 
-    // เปลี่ยนสิทธิ์ (mprotect) คืน false = มีส่วนที่ไม่ได้ขอไว้
-    pub fn protect(&mut self, start: u64, end: u64, allowed: u8) -> bool {
+    // เปลี่ยนสิทธิ์ (mprotect) คืน Err(true) = สิทธิ์เกินกว่าไฟล์/seal อนุญาต (-EACCES), Err(false) = มีส่วนที่ไม่ได้ขอไว้ (-ENOMEM)
+    pub fn protect(&mut self, start: u64, end: u64, allowed: u8) -> Result<(), bool> {
         let mut at = start;
         while at < end {
-            let Some((_, r)) = self.region_at(at) else { return false };
-            if allowed & WRITE != 0 && r.shared && matches!(&r.kind, Kind::File { handle, .. } if !handle.can_share()) {
-                return false;
+            let Some((_, r)) = self.region_at(at) else { return Err(false) };
+            if allowed & !r.max_allowed != 0 {
+                return Err(true);
+            }
+            if allowed & WRITE != 0 && r.shared {
+                if let Kind::File { handle, seals, .. } = &r.kind {
+                    if !handle.can_share() || seals.as_ref().is_some_and(|s| s.load(Ordering::SeqCst) & (8 | 16) != 0) {
+                        return Err(true);
+                    }
+                }
             }
             at = r.end;
         }
@@ -726,7 +758,7 @@ impl AddressSpace {
         if !list.is_empty() {
             tasks::flush_everywhere(self.cr3());
         }
-        true
+        Ok(())
     }
 
     // ย้ายช่วง [from, from+length) ไปที่ to (ว่างอยู่) โดยไม่ก๊อปเนื้อ: ย้ายแค่ช่องในตาราง (mremap)

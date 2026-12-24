@@ -63,6 +63,7 @@ pub struct Volume {
     gone: bool, // ไดรฟ์ถูกถอดไปแล้ว (เก็บช่องไว้: ที่อื่นอ้างถึง volume ด้วยลำดับ ลบออกแล้วลำดับจะเลื่อนไปโดนอันอื่น)
     disk: Arc<Disk>,
     start: u32, // sector แรกของพาร์ทิชันบนดิสก์
+    sectors: u32, // จำนวน sector ทั้งหมดของพาร์ทิชัน
     cluster_sectors: u32,
     fat_start: u32, // นับจากต้นพาร์ทิชัน
     fat_sectors: u32,
@@ -239,12 +240,14 @@ impl Volume {
             return None;
         }
         let total = total.min(sectors);
-        let root_sectors = (root_entries * 32 + 511) / 512;
-        let data_start = reserved + fats * fat_sectors + root_sectors;
-        if data_start >= total {
+        let root_sectors = ((root_entries as u64).checked_mul(32)?.checked_add(511)?) / 512;
+        let fat_total = (fats as u64).checked_mul(fat_sectors as u64)?;
+        let root_start = (reserved as u64).checked_add(fat_total)?;
+        let data_start = root_start.checked_add(root_sectors)?;
+        if data_start >= total as u64 {
             return None;
         }
-        let clusters = (total - data_start) / cluster_sectors;
+        let clusters = ((total as u64 - data_start) / cluster_sectors as u64) as u32;
         let kind = if clusters < 4085 {
             Kind::Fat12
         } else if clusters < 65525 {
@@ -252,15 +255,16 @@ impl Volume {
         } else {
             Kind::Fat32
         };
-        // ตาราง FAT ต้องใหญ่พอสำหรับทุก cluster
+        // ตาราง FAT ต้องใหญ่พอสำหรับทุก cluster (คำนวณด้วย u64 กันเลขล้น)
         let need = match kind {
-            Kind::Fat12 => (clusters + 2) * 3 / 2,
-            Kind::Fat16 => (clusters + 2) * 2,
-            Kind::Fat32 | Kind::ExFat => (clusters + 2) * 4,
+            Kind::Fat12 => (clusters as u64 + 2) * 3 / 2,
+            Kind::Fat16 => (clusters as u64 + 2) * 2,
+            Kind::Fat32 | Kind::ExFat => (clusters as u64 + 2) * 4,
         };
-        if fat_sectors * 512 < need {
+        if (fat_sectors as u64).checked_mul(512)? < need {
             return None;
         }
+        let (root_start, root_sectors, data_start) = (root_start as u32, root_sectors as u32, data_start as u32);
         let (label_at, root_cluster, fsinfo) = match kind {
             Kind::Fat32 => (71, u32_at(&b, 44), u16_at(&b, 48)),
             _ => (43, 0, 0),
@@ -276,11 +280,12 @@ impl Volume {
             gone: false,
             disk,
             start,
+            sectors,
             cluster_sectors,
             fat_start: reserved,
             fat_sectors,
             fats,
-            root_start: reserved + fats * fat_sectors,
+            root_start,
             root_sectors,
             root_cluster,
             data_start,
@@ -311,15 +316,25 @@ impl Volume {
         self.cluster_sectors as usize * 512
     }
 
+    fn check_range(&self, lba: u32, len: usize) -> Result<u32, FsError> {
+        let count = len.div_ceil(SECTOR_SIZE) as u64;
+        if (lba as u64).checked_add(count).is_none_or(|end| end > self.sectors as u64) {
+            return Err(FsError::Damaged);
+        }
+        self.start.checked_add(lba).ok_or(FsError::Damaged)
+    }
+
     fn read(&self, lba: u32, buffer: &mut [u8]) -> Result<(), FsError> {
-        io(self.disk.read_sectors(self.start + lba, buffer))
+        let at = self.check_range(lba, buffer.len())?;
+        io(self.disk.read_sectors(at, buffer))
     }
 
     fn write(&self, lba: u32, buffer: &[u8]) -> Result<(), FsError> {
         if !self.writable || self.no_write.is_some() {
             return Err(FsError::ReadOnly); // กันสุดท้าย: ห้ามเขียนจริง ๆ
         }
-        io(self.disk.write_sectors(self.start + lba, buffer))
+        let at = self.check_range(lba, buffer.len())?;
+        io(self.disk.write_sectors(at, buffer))
     }
 
     fn cluster_lba(&self, cluster: u32) -> u32 {
