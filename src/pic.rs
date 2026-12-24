@@ -23,6 +23,11 @@ const PIT_FREQUENCY: u64 = 1_193_182;
 
 // AtomicU64 = ตัวเลขที่อ่าน/เขียนจากหลายที่พร้อมกันได้อย่างปลอดภัย (ที่นี่: interrupt เขียน, main loop อ่าน)
 static TICKS: AtomicU64 = AtomicU64::new(0);
+// นาฬิกาละเอียด: ระหว่าง tick (10 ms) ดูตัวนับรอบของ CPU (TSC) ว่าเดินมาแล้วเท่าไร
+static TICK_AT: AtomicU64 = AtomicU64::new(0); // TSC ตอน tick ล่าสุด
+static PER_TICK: AtomicU64 = AtomicU64::new(0); // หนึ่ง tick เดินไปกี่รอบ (เฉลี่ย)
+static MARK: AtomicU64 = AtomicU64::new(0);
+static LATEST: AtomicU64 = AtomicU64::new(0);
 
 pub fn init() {
     // ส่ง "ICW" (Initialization Command Word) 4 ตัวตามลำดับที่ชิปกำหนด
@@ -74,7 +79,16 @@ pub fn handle_irq(irq: u8) {
 
     match irq {
         0 => {
-            TICKS.fetch_add(1, Ordering::Relaxed);
+            let clock = unsafe { core::arch::x86_64::_rdtsc() };
+            if TICKS.load(Ordering::Relaxed) % 64 == 0 {
+                let before = MARK.swap(clock, Ordering::Relaxed);
+                if before != 0 {
+                    let (new, old) = (clock.wrapping_sub(before) / 64, PER_TICK.load(Ordering::Relaxed));
+                    PER_TICK.store(if old == 0 { new } else { (old * 7 + new.min(old * 4)) / 8 }, Ordering::Relaxed);
+                }
+            }
+            TICK_AT.store(clock, Ordering::Release); // ก่อนนับ tick: คนที่อ่านตรงกลางได้เวลาช้าไปนิดเดียว ไม่ล้ำหน้า
+            TICKS.fetch_add(1, Ordering::Release);
         }
         1 | 12 => crate::ps2::handle_irq(),
         _ => {}
@@ -90,6 +104,32 @@ pub fn handle_irq(irq: u8) {
 fn in_service(command_port: u16, bit: u8) -> bool {
     outb(command_port, 0x0B);
     inb(command_port) & (1 << bit) != 0
+}
+
+// เวลาตั้งแต่เปิดเครื่องเป็นนาโนวินาที ไม่ถอยหลังแม้ถามคนละคอร์
+pub fn nanoseconds() -> u64 {
+    const TICK: u64 = 1_000_000_000 / TIMER_HZ;
+    let (tick, at) = loop {
+        let tick = TICKS.load(Ordering::Acquire);
+        let at = TICK_AT.load(Ordering::Acquire);
+        if TICKS.load(Ordering::Acquire) == tick {
+            break (tick, at);
+        }
+    };
+    let part = match PER_TICK.load(Ordering::Relaxed) {
+        0 => 0,
+        per => (unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(at).min(per) * TICK / per).min(TICK - 1),
+    };
+    let now = tick * TICK + part;
+    LATEST.fetch_max(now, Ordering::Relaxed).max(now)
+}
+
+// จำนวนรอบ CPU → นาโนวินาที
+pub fn cycles_to_nanoseconds(cycles: u64) -> u64 {
+    match PER_TICK.load(Ordering::Relaxed) {
+        0 => 0,
+        per => (cycles as u128 * (1_000_000_000 / TIMER_HZ) as u128 / per as u128) as u64,
+    }
 }
 
 pub fn ticks() -> u64 {

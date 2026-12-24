@@ -216,12 +216,16 @@ pub struct Entry {
     pub links: u32, // มีกี่ชื่อชี้มา
     pub room: u64,  // กินที่บนดิสก์กี่ไบต์
     pub link: Option<String>, // เป็นทางลัดไปที่ไหน (is_dir และ size เป็นของปลายทาง)
+    pub special: u16, // ท่อมีชื่อ, socket, device: ชนิดแบบ Unix (0 = ไฟล์/โฟลเดอร์/ทางลัดธรรมดา)
 }
+
+pub const FIFO_FILE: u16 = 0x1000;
+pub const SOCKET_FILE: u16 = 0xC000;
 
 impl Entry {
     // ของบนดิสก์ FAT: ระบบไฟล์นี้ไม่มีที่เก็บเจ้าของ แสดงเป็นของ root ที่ทุกคนอ่านได้
     pub fn on_fat(name: String, is_dir: bool, size: usize) -> Entry {
-        Entry { name, is_dir, size, meta: if is_dir { Meta::DIR } else { Meta::FILE }, atime: 0, mtime: 0, ctime: 0, id: 0, links: 1, room: size as u64, link: None }
+        Entry { name, is_dir, size, meta: if is_dir { Meta::DIR } else { Meta::FILE }, atime: 0, mtime: 0, ctime: 0, id: 0, links: 1, room: size as u64, link: None, special: 0 }
     }
 }
 
@@ -1297,7 +1301,7 @@ impl RamFs {
 
     fn entry(&self, path: &str, id: Id) -> Option<Entry> {
         let n = self.nodes.get(&id)?;
-        let mut e = Entry { name: String::from(base_name(path)), is_dir: false, size: 0, meta: n.meta, atime: n.atime, mtime: n.mtime, ctime: n.ctime, id, links: n.names, room: Self::cost(n), link: None };
+        let mut e = Entry { name: String::from(base_name(path)), is_dir: false, size: 0, meta: n.meta, atime: n.atime, mtime: n.mtime, ctime: n.ctime, id, links: n.names, room: Self::cost(n), link: None, special: 0 };
         match &n.body {
             Body::File(c) => e.size = c.size,
             Body::Dir(list) => {
@@ -1315,7 +1319,7 @@ impl RamFs {
                 e.size = self.find(&there).and_then(|id| self.file(id).ok()).map_or(0, |c| c.size);
                 e.link = Some(target.clone());
             }
-            Body::Other(_) => {}
+            Body::Other(kind) => e.special = *kind,
         }
         Some(e)
     }
@@ -1776,6 +1780,23 @@ impl RamFs {
         let id = self.add_node(Meta::new(&cred(), 0o777), Body::Link(String::from(target)));
         self.put_name(new, id);
         Ok(())
+    }
+
+    // ท่อมีชื่อ (FIFO) หรือ socket: บนดิสก์เป็นแค่ชื่อกับสิทธิ์ ของจริงอยู่ใน linux.rs คืนเลขประจำตัว
+    pub fn make_special(&mut self, new: &str, kind: u16, mode: u16) -> Result<u64, FsError> {
+        let new = &*self.real(new, false);
+        if mounted(new).is_some() {
+            return Err(FsError::Denied);
+        }
+        if self.exists(new) {
+            return Err(FsError::Exists);
+        }
+        self.check_path(new)?;
+        self.check_parent(new)?;
+        self.check_quota(cred().uid, 0, 1)?;
+        let id = self.add_node(Meta::new(&cred(), mode & 0o777), Body::Other(kind));
+        self.put_name(new, id);
+        Ok(id)
     }
 
     // ย้ายไปถังขยะ (bin = users::trash_dir ของคนที่ลบ) คืนชื่อในถัง

@@ -21,13 +21,14 @@
 //
 // ยังไม่มี: หน่วยความจำร่วมข้ามโปรแกรม, หยุดงานชั่วคราว (Ctrl+Z)
 
-use crate::fs::{self, FsError, FS};
+use crate::fs::{self, FsError, FIFO_FILE, FS, SOCKET_FILE};
 use crate::pic::{ticks, TIMER_HZ};
 use crate::process::{self, errno};
 use crate::vm::{self, in_user, AddressSpace, Kind, Region, SharedMemory, Space, EXEC, READ, USER_BASE, USER_END, WRITE};
 use crate::spin::SpinLock;
 use crate::tasks::{self, Context, Exit};
 use alloc::format;
+use core::sync::atomic::{AtomicU32, Ordering};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -58,8 +59,15 @@ const ERANGE: i64 = 34;
 const ENOSYS: i64 = 38;
 const ETIMEDOUT: i64 = 110;
 
+const ENXIO: i64 = 6;
+const ENOTSUP: i64 = 95;
+
 #[path = "linux_socket.rs"]
 mod socket;
+#[path = "linux_unix.rs"]
+mod unix;
+#[path = "linux_more.rs"]
+mod more;
 
 const PAGE: u64 = 4096;
 const MOST_STACK: u64 = 8 << 20; // stack โตเองได้ถึงเท่านี้ (เท่า Linux)
@@ -108,10 +116,18 @@ struct File {
     readable: bool,
     writable: bool,
     append: bool,
+    seals: Option<u32>, // memfd: สัญญาอะไรไว้แล้วบ้าง (more.rs) None = ไฟล์ทั่วไป ผนึกไม่ได้
 }
 
+// ท่อ: ปลายเขียนกับปลายอ่านถูกนับแยกกัน ปลายไหนเหลือ 0 fd = ฝั่งนั้นปิดแล้ว
+#[derive(Default)]
 struct Pipe {
-    data: alloc::collections::VecDeque<u8>,
+    data: SpinLock<alloc::collections::VecDeque<u8>>,
+    readers: AtomicU32,
+    writers: AtomicU32,
+    opened: [AtomicU32; 2], // ท่อมีชื่อ (FIFO): เคยมีคนเปิดฝั่งอ่าน/ฝั่งเขียนกี่ครั้ง
+    arrived: AtomicU32,     // มีของเข้ามากี่ครั้ง / เขียนแล้วเต็มกี่ครั้ง (epoll แบบ edge)
+    full: AtomicU32,
 }
 
 #[derive(Clone)]
@@ -122,11 +138,16 @@ enum Object {
     Null,
     Zero,
     Random,
-    PipeRead(Arc<SpinLock<Pipe>>),
-    PipeWrite(Arc<SpinLock<Pipe>>),
-    Pair { input: Arc<SpinLock<Pipe>>, output: Arc<SpinLock<Pipe>> }, // socketpair: ท่อสองทาง
+    Full, // /dev/full: เขียนแล้ว "ดิสก์เต็ม" เสมอ
+    PipeRead(Arc<Pipe>),
+    PipeWrite(Arc<Pipe>),
+    PipeBoth(Arc<Pipe>), // ท่อมีชื่อที่เปิดทั้งอ่านและเขียน
+    Unix(Arc<unix::Local>),
     Socket(Arc<socket::Socket>),
-    Event(Arc<SpinLock<(u64, bool)>>),
+    Event(Arc<SpinLock<(u64, bool, u32)>>), // eventfd: ค่า, ลดทีละหนึ่ง, เคยถูกเพิ่มกี่ครั้ง
+    Timer(Arc<SpinLock<more::Timer>>),
+    Signals(Arc<core::sync::atomic::AtomicU64>), // signalfd: ชุด signal ที่รับ
+    Process(u32),                                // pidfd
     Epoll(Arc<SpinLock<Vec<socket::Watch>>>),
 }
 
@@ -138,11 +159,81 @@ struct Action {
     mask: u64,
 }
 
+// ของที่ fd ถืออยู่ สร้าง/ก๊อป = นับเพิ่ม หมดอายุ (Drop) = นับลด จึงนับถูกเองไม่ว่า fd จะอยู่ในตารางของโปรแกรม
+// ถูก fork ก๊อปไป หรือกำลังเดินทางไปหาอีกโปรแกรมในกล่องของ unix socket
+struct Held(Object);
+
+impl Object {
+    fn count(&self, change: i32) {
+        let add = |n: &AtomicU32| {
+            n.fetch_add(change as u32, Ordering::SeqCst); // + (-1 แบบไม่มีเครื่องหมาย) = ลบหนึ่ง
+        };
+        match self {
+            Object::PipeRead(p) => add(&p.readers),
+            Object::PipeWrite(p) => add(&p.writers),
+            Object::PipeBoth(p) => {
+                add(&p.readers);
+                add(&p.writers);
+            }
+            Object::Unix(s) => add(&s.opens),
+            Object::Socket(s) => add(&s.opens),
+            _ => {}
+        }
+    }
+}
+
+impl Held {
+    fn new(object: Object) -> Held {
+        object.count(1);
+        Held(object)
+    }
+}
+
+impl Clone for Held {
+    fn clone(&self) -> Held {
+        Held::new(self.0.clone())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.count(-1);
+    }
+}
+
 #[derive(Clone)]
 struct Fd {
-    object: Object,
+    object: Held,
     cloexec: bool,
-    flags: u64,
+    flags: Arc<AtomicU32>, // ของการเปิดครั้งนั้น: dup, fork และคนที่ได้รับ fd ไป ใช้ร่วมกัน (O_NONBLOCK, O_APPEND)
+}
+
+impl Fd {
+    fn new(object: Object, flags: u64) -> Fd {
+        Fd { object: Held::new(object), cloexec: flags & 0x80000 != 0, flags: Arc::new(AtomicU32::new(flags as u32 & !0x80000)) }
+    }
+}
+
+// ใครส่ง signal มา และเพราะอะไร (siginfo ของ Linux)
+#[derive(Clone, Copy, Default)]
+struct Sender {
+    code: i32, // 0 = kill, -6 = tkill, 0x80 = เคอร์เนล, 1/2 = ลูกจบเอง/ถูก signal
+    pid: u32,
+    uid: u32,
+    status: i32,
+}
+
+impl Sender {
+    const KERNEL: Sender = Sender { code: 0x80, pid: 0, uid: 0, status: 0 };
+
+    // siginfo_t 128 ไบต์
+    fn info(&self, signal: u32) -> [u8; 128] {
+        let mut b = [0u8; 128];
+        for (at, v) in [(0, signal), (8, self.code as u32), (16, self.pid), (20, self.uid), (24, self.status as u32)] {
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
 }
 
 #[derive(Clone)]
@@ -175,6 +266,12 @@ struct State {
     pending: u64,         // signal ที่มาถึงโปรแกรมแล้วยังไม่ได้ส่ง (thread ไหนรับก็ได้)
     killed: Option<u32>,  // ถูก signal ไหนสั่งจบจากข้างนอก
     alarm: (u64, u64),    // SIGALRM ครั้งต่อไปเมื่อไร (0 = ไม่ได้ตั้ง), ซ้ำทุกกี่ tick
+    senders: Vec<Sender>, // ช่อง 1-64: signal นั้นครั้งล่าสุดมาจากใคร
+    limits: [(u64, u64); 16], // เพดานของโปรแกรม (ปัจจุบัน, สูงสุดที่ตั้งได้)
+    borrowed: bool,       // vfork: กำลังใช้หน่วยความจำของแม่อยู่ แม่รอจนเรา exec หรือจบ
+    children_time: u64,   // เวลา CPU ของลูกที่จบและถูก wait แล้ว (นาโนวินาที)
+    time: u64,            // เวลา CPU ของเราเอง จดตอนจบ
+    death_signal: u32,    // แม่จบแล้วส่ง signal นี้ให้เรา (prctl PR_SET_PDEATHSIG)
     ended: Option<u32>,   // จบแล้ว: สถานะแบบที่ wait4 คืน (ตัวเองเป็น "zombie" รอแม่มาอ่าน)
 }
 
@@ -261,13 +358,18 @@ fn wait(seen: u64, until: u64) -> Result<(), i64> {
 }
 
 fn object(fd: u64) -> Option<Object> {
-    state(|s| s.fds.get(fd as usize).and_then(|f| f.as_ref()).map(|f| f.object.clone()))
+    state(|s| s.fds.get(fd as usize).and_then(|f| f.as_ref()).map(|f| f.object.0.clone()))
 }
 
 fn add_fd(object: Object, flags: u64, lowest: usize) -> i64 {
-    let fd = Fd { object, cloexec: flags & 0x80000 != 0, flags };
+    install(Fd::new(object, flags), lowest)
+}
+
+// ใส่ fd ลงช่องว่างช่องแรก คืนเลขช่อง
+fn install(fd: Fd, lowest: usize) -> i64 {
     state(|s| {
-        for i in lowest..MAX_FDS {
+        let most = (s.limits[7].0 as usize).min(MAX_FDS);
+        for i in lowest..most {
             if i >= s.fds.len() {
                 s.fds.resize_with(i + 1, || None);
             }
@@ -446,25 +548,32 @@ fn flush(file: &SpinLock<File>) -> i64 {
 }
 
 // ปิด fd: คนสุดท้ายที่ใช้ไฟล์เป็นคนเขียนกลับ
-fn close_object(object: Object) -> i64 {
+fn close_fd(fd: Fd) -> i64 {
+    let object = fd.object.0.clone();
+    drop(fd); // นับออกก่อน แล้วค่อยดูว่ายังมีใครถืออยู่ไหม
     match object {
         // เขียนกลับทุกครั้งที่มีใครปิด: โปรแกรมอื่นอาจกำลังจะอ่านไฟล์นี้ต่อ (echo a > f; cat f)
-        Object::File(file) => flush(&file),
-        Object::Socket(s) => {
-            // ไม่มี fd ไหนถือแล้ว = วางสาย/เลิกฟังเดี๋ยวนี้ ไม่รอ Arc (thread ที่ถูกหยุดกลางคันอาจยังถือค้างอยู่)
-            let used = STATES.lock().iter().flat_map(|p| p.fds.iter().flatten()).any(|f| matches!(&f.object, Object::Socket(o) if Arc::ptr_eq(o, &s)));
-            if !used {
+        Object::File(file) => return flush(&file),
+        // ไม่มี fd ไหนถือแล้ว = วางสาย/เลิกฟังเดี๋ยวนี้ ไม่รอ Arc (thread ที่ถูกหยุดกลางคันอาจยังถือค้างอยู่)
+        Object::Socket(s) if s.opens.load(Ordering::SeqCst) == 0 => s.close(),
+        Object::Unix(s) => {
+            if s.opens.load(Ordering::SeqCst) == 0 {
                 s.close();
             }
-            0
+            drop(s);
+            unix::collect();
         }
-        _ => 0,
+        _ => {}
     }
+    0
 }
 
 fn close_all(fds: Vec<Option<Fd>>) {
+    if fds.is_empty() {
+        return;
+    }
     for fd in fds.into_iter().flatten() {
-        close_object(fd.object);
+        close_fd(fd);
     }
     tasks::notify_event(); // ท่อที่ปิดไป: คนที่รออีกฝั่งต้องรู้
 }
@@ -472,21 +581,33 @@ fn close_all(fds: Vec<Option<Fd>>) {
 // โปรแกรม pid จบแล้วด้วยสถานะนี้: บอกแม่ และจัดการลูกที่เหลือ
 fn finish(pid: u32, status: u32) {
     unlock(|l| l.owner == Owner::Program(pid));
+    let mut orphans = Vec::new();
     {
         let mut all = STATES.lock();
         let Some(i) = all.iter().position(|s| s.pid == pid) else { return };
         all[i].ended = Some(status);
+        all[i].borrowed = false;
+        all[i].time = tasks::cpu_time(pid);
         let parent = all[i].parent;
+        let news = Sender { code: if status & 0x7F == 0 { 1 } else { 2 }, pid, uid: tasks::owner(pid).unwrap_or(0), status: if status & 0x7F == 0 { (status >> 8 & 0xFF) as i32 } else { (status & 0x7F) as i32 } };
         let keep = match all.iter_mut().find(|s| s.pid == parent && s.ended.is_none()) {
             Some(p) => {
-                post(p, SIGCHLD);
+                post(p, SIGCHLD, news);
                 p.actions[SIGCHLD as usize].handler != 1 // แม่บอกว่าไม่สนใจลูก: ไม่ต้องเก็บสถานะไว้
             }
             None => false,
         };
         // ลูกของเรา: ที่จบแล้วไม่มีใครมาอ่านสถานะอีก ที่ยังทำอยู่กลายเป็นไม่มีแม่
         all.retain(|s| !(s.parent == pid && s.ended.is_some()) && (keep || s.pid != pid));
-        all.iter_mut().filter(|s| s.parent == pid).for_each(|s| s.parent = 0);
+        for s in all.iter_mut().filter(|s| s.parent == pid) {
+            s.parent = 0;
+            if s.death_signal != 0 && post(s, s.death_signal, Sender::KERNEL) {
+                orphans.push(s.pid);
+            }
+        }
+    }
+    for pid in orphans {
+        let _ = tasks::stop(pid);
     }
     tasks::notify_event();
 }
@@ -543,17 +664,23 @@ fn bit(signal: u32) -> u64 {
     1 << (signal - 1)
 }
 
+// ไม่ทำอะไรโดยปกติ: ลูกจบ, เปลี่ยนขนาดจอ, ข้อมูลด่วน และกลุ่มหยุด/เดินต่อซึ่งเรายังไม่มี
+fn harmless(signal: u32) -> bool {
+    matches!(signal, 17..=23 | 28)
+}
+
 // จดว่ามี signal มาถึง (ยังไม่ส่ง) คืน true = ต้องสั่งหยุดจากข้างนอก เพราะมันอาจคำนวณอยู่ ไม่เรียก system call
-fn post(s: &mut State, signal: u32) -> bool {
+fn post(s: &mut State, signal: u32, from: Sender) -> bool {
     let handler = s.actions[signal as usize].handler;
-    // ไม่ทำอะไรโดยปกติ: ลูกจบ, เปลี่ยนขนาดจอ, ข้อมูลด่วน และกลุ่มหยุด/เดินต่อซึ่งเรายังไม่มี
-    let harmless = matches!(signal, 17..=23 | 28);
-    if signal != SIGKILL && (handler == 1 || handler == 0 && harmless) {
+    // ที่ขอพักไว้ต้องจดเสมอ แม้ปกติไม่มีผล: โปรแกรมอาจรออ่านเอง (signalfd, sigwait) หรือตั้งฟังก์ชันรับทีหลัง
+    let blocked = !s.threads.iter().any(|t| t.blocked & bit(signal) == 0);
+    if signal != SIGKILL && !blocked && (handler == 1 || handler == 0 && harmless(signal)) {
         return false;
     }
     s.pending |= bit(signal);
+    s.senders[signal as usize] = from;
     tasks::signal_arrived(s.pid);
-    let fatal = signal == SIGKILL || handler == 0 && s.threads.iter().any(|t| t.blocked & bit(signal) == 0);
+    let fatal = signal == SIGKILL || handler == 0 && !blocked;
     if fatal {
         s.killed.get_or_insert(signal);
     }
@@ -579,7 +706,7 @@ fn kill(target: i32, signal: u32) -> i64 {
         };
         if hit && (uid == 0 || tasks::owner(s.pid) == Some(uid)) {
             found = true;
-            if signal > 0 && post(s, signal) && s.pid != me {
+            if signal > 0 && post(s, signal, Sender { code: 0, pid: me, uid, status: 0 }) && s.pid != me {
                 stop.push(s.pid);
             }
         }
@@ -619,7 +746,7 @@ pub fn ring_alarms() {
     for s in STATES.lock().iter_mut().filter(|s| s.ended.is_none() && s.alarm.0 != 0) {
         if s.alarm.0 <= now {
             s.alarm.0 = if s.alarm.1 == 0 { 0 } else { now + s.alarm.1 };
-            if post(s, 14) {
+            if post(s, 14, Sender::KERNEL) {
                 stop.push(s.pid);
             }
         }
@@ -637,7 +764,7 @@ pub fn ring_alarms() {
 pub fn window_resized(pid: u32) {
     let Some(foreground) = TERMINALS.lock().iter().find(|t| t.id == pid).map(|t| t.foreground) else { return };
     for s in STATES.lock().iter_mut().filter(|s| s.terminal == pid && s.group == foreground && s.ended.is_none()) {
-        post(s, 28); // SIGWINCH
+        post(s, 28, Sender::KERNEL); // SIGWINCH
     }
     tasks::notify_event();
 }
@@ -659,7 +786,7 @@ fn kill_thread(target: u32, signal: u32) -> i64 {
             return 0;
         }
         let before = s.pending;
-        if post(s, signal) && s.pid != me {
+        if post(s, signal, Sender { code: -6, pid: me, uid, status: 0 }) && s.pid != me {
             stop = Some(s.pid);
         }
         // post จดไว้ให้ทั้งโปรแกรม: ย้ายมาเป็นของ thread นั้นตัวเดียว
@@ -688,7 +815,7 @@ pub fn interrupt(pid: u32) -> bool {
     let mut found = false;
     for s in STATES.lock().iter_mut().filter(|s| s.terminal == pid && s.group == foreground && s.ended.is_none()) {
         found = true;
-        if post(s, SIGINT) {
+        if post(s, SIGINT, Sender::KERNEL) {
             stop.push(s.pid);
         }
     }
@@ -704,7 +831,7 @@ const FRAME: u64 = 8 + 40 + 256 + 128 + 128 + crate::avx::AREA as u64; // ที
 
 // ก่อนกลับไปหาโปรแกรม: มี signal รออยู่ไหม
 fn deliver(context: &mut Context, number: u64) {
-    let (signal, action, mask) = {
+    let (signal, action, mask, sender) = {
         thread(|_| ()); // ให้แน่ใจว่ามีชื่ออยู่ในรายการ
         let id = tasks::current_id();
         let next = state(|s| {
@@ -726,7 +853,7 @@ fn deliver(context: &mut Context, number: u64) {
                     s.actions[signal as usize].handler = 0; // ใช้ครั้งเดียว
                 }
             }
-            Some((signal, action, mask))
+            Some((signal, action, mask, s.senders[signal as usize]))
         });
         match next {
             Some(n) => n,
@@ -734,7 +861,7 @@ fn deliver(context: &mut Context, number: u64) {
         }
     };
     if action.handler <= 1 {
-        if action.handler == 0 || signal == SIGKILL {
+        if action.handler == 0 && !harmless(signal) || signal == SIGKILL {
             leave(signal);
         }
         return;
@@ -757,7 +884,7 @@ fn deliver(context: &mut Context, number: u64) {
     b[..8].copy_from_slice(&action.restorer.to_le_bytes());
     b[48..48 + 144].copy_from_slice(&words(&registers));
     b[304..312].copy_from_slice(&mask.to_le_bytes());
-    b[432..436].copy_from_slice(&signal.to_le_bytes()); // siginfo.si_signo
+    b[432..560].copy_from_slice(&sender.info(signal));
     if matches!(signal, SIGSEGV | SIGBUS) {
         b[440..444].copy_from_slice(&1u32.to_le_bytes()); // si_code
         b[448..456].copy_from_slice(&fault.to_le_bytes()); // si_addr
@@ -881,12 +1008,23 @@ fn signal_mask(how: u64, new: u64, old: u64) -> i64 {
 
 // ---------- fork, exec, wait ----------
 
-fn fork(context: &Context, stack: u64, tls: Option<u64>) -> i64 {
+// ธงของ clone
+const SHARE_MEMORY: u64 = 0x100; // CLONE_VM
+const WAIT_FOR_EXEC: u64 = 0x4000; // CLONE_VFORK
+const NAMESPACES: u64 = 0x7E02_0000; // ห้องแยก: ไม่มี ต้องตอบว่าทำไม่ได้ ห้ามแกล้งว่าแยกแล้ว
+
+// ids = ที่อยู่ที่ให้เขียนหมายเลขลูก: (ในแม่ CLONE_PARENT_SETTID / pidfd, ในลูก CLONE_CHILD_SETTID)
+fn fork(context: &Context, flags: u64, stack: u64, ids: (u64, u64), tls: Option<u64>) -> i64 {
+    if flags & NAMESPACES != 0 {
+        return -EPERM;
+    }
     tasks::reap(); // คืนหน่วยความจำของลูกที่จบไปแล้วก่อน
     sweep();
     let Some(space) = tasks::current_space() else { return -ENOMEM };
-    // ลูกใช้หน้า RAM เดียวกับเราทั้งหมดไปก่อน ใครเขียนหน้าไหนค่อยได้สำเนาของหน้านั้น (copy-on-write)
-    let copy = Space::new(space.with(|m| m.duplicate()), true);
+    // vfork: ลูกยืมหน่วยความจำของแม่ทั้งก้อนแล้วรีบ exec แม่หลับรอ จึงไม่ต้องก๊อปแม้แต่ตารางหน้า (system(), posix_spawn ใช้ทางนี้)
+    let share = flags & SHARE_MEMORY != 0;
+    // fork: ลูกใช้หน้า RAM เดียวกับเราทั้งหมดไปก่อน ใครเขียนหน้าไหนค่อยได้สำเนาของหน้านั้น (copy-on-write)
+    let copy = if share { space.clone() } else { Space::new(space.with(|m| m.duplicate()), true) };
     vm::room_for_task(tasks::USER_STACK);
     let mut child = *context;
     child.frame.rax = 0; // ลูกได้ 0 แม่ได้ pid ของลูก: วิธีที่โค้ดเดียวกันรู้ว่าตัวเองเป็นใคร
@@ -895,10 +1033,18 @@ fn fork(context: &Context, stack: u64, tls: Option<u64>) -> i64 {
     }
     let mask = thread(|t| t.blocked);
     let mut new = state(|s| s.clone());
+    let pid = tasks::reserve_id();
+    // libc จำหมายเลขของตัวเองไว้ในหน่วยความจำ: ต้องเปลี่ยนในสำเนาของลูกก่อนที่มันจะเริ่มทำ
+    if flags & 0x100_0000 != 0 && in_user(ids.1, 4) {
+        let _ = copy.write(ids.1, &pid.to_le_bytes(), 0);
+    }
+    if flags & 0x10_0000 != 0 && put(ids.0, &pid.to_le_bytes()) < 0 {
+        return -EFAULT;
+    }
     // ถือตาราง STATES ไว้จนลงทะเบียนลูกเสร็จ: ลูกอาจเริ่มทำงานบนคอร์อื่นทันที แล้วต้องหาข้อมูลตัวเองเจอ
     let mut all = STATES.lock();
-    match tasks::spawn_process(child, copy, tls.unwrap_or_else(tasks::fs_base)) {
-        Ok(pid) => {
+    match tasks::spawn_process(pid, child, copy, tls.unwrap_or_else(tasks::fs_base)) {
+        Ok(()) => {
             new.parent = new.pid;
             new.pid = pid;
             new.pending = 0;
@@ -906,12 +1052,33 @@ fn fork(context: &Context, stack: u64, tls: Option<u64>) -> i64 {
             new.threads = alloc::vec![Thread { id: pid, blocked: mask, pending: 0, before_suspend: None, alt: (0, 0), fault: 0 }];
             new.killed = None;
             new.alarm = (0, 0);
+            (new.children_time, new.time, new.death_signal) = (0, 0, 0);
+            new.borrowed = flags & WAIT_FOR_EXEC != 0;
             all.push(new);
-            pid as i64
         }
-        Err(tasks::ThreadError::Full) => -EAGAIN,
-        Err(tasks::ThreadError::NoMemory) => -ENOMEM,
+        Err(why) => {
+            drop(all);
+            close_all(core::mem::take(&mut new.fds));
+            return match why {
+                tasks::ThreadError::Full => -EAGAIN,
+                tasks::ThreadError::NoMemory => -ENOMEM,
+            };
+        }
     }
+    drop(all);
+    if flags & 0x1000 != 0 {
+        let fd = more::open_process(pid, 0); // CLONE_PIDFD
+        put(ids.0, &(fd as u32).to_le_bytes());
+    }
+    while flags & WAIT_FOR_EXEC != 0 && !tasks::should_stop() {
+        let seen = tasks::event_count();
+        sweep();
+        if !STATES.lock().iter().any(|s| s.pid == pid && s.borrowed) {
+            break;
+        }
+        tasks::wait_event(seen, u64::MAX);
+    }
+    pid as i64
 }
 
 // clone แบบ CLONE_THREAD: thread ใหม่ในโปรแกรมเดิม เริ่มที่คำสั่งถัดไปเหมือนกัน แต่ใช้ stack ที่ให้มา
@@ -966,22 +1133,33 @@ fn leave_thread(status: u32) -> ! {
     leave(status)
 }
 
-fn wait4(target: i32, status: u64, options: u64, usage: u64) -> i64 {
+enum Which {
+    Any,
+    Program(u32),
+    Group(u32),
+}
+
+struct Finished {
+    pid: u32,
+    status: u32,
+    time: u64, // เวลา CPU ที่ใช้ไปทั้งหมด (นาโนวินาที)
+}
+
+// รอลูกตัวไหนก็ได้ในกลุ่มที่บอกให้จบ no_wait = ยังไม่มีใครจบก็กลับเลย (None), keep = แค่ดู ยังไม่เก็บศพ
+fn wait_child(which: Which, no_wait: bool, keep: bool) -> Result<Option<Finished>, i64> {
     let me = tasks::current_process();
-    let group = state(|s| s.group);
     loop {
         let seen = tasks::event_count();
         sweep();
         let mut any = false;
-        let mut done = None;
         {
             let mut all = STATES.lock();
+            let mut done = None;
             for (i, s) in all.iter().enumerate().filter(|(_, s)| s.parent == me) {
-                let hit = match target {
-                    1.. => s.pid == target as u32,
-                    -1 => true,
-                    0 => s.group == group,
-                    _ => s.group == target.unsigned_abs(),
+                let hit = match which {
+                    Which::Any => true,
+                    Which::Program(pid) => s.pid == pid,
+                    Which::Group(group) => s.group == group,
                 };
                 any |= hit;
                 if hit && s.ended.is_some() {
@@ -990,24 +1168,44 @@ fn wait4(target: i32, status: u64, options: u64, usage: u64) -> i64 {
                 }
             }
             if let Some(i) = done {
-                let s = all.swap_remove(i);
-                drop(all);
-                tasks::clear_away(s.pid);
-                if status != 0 && put(status, &s.ended.unwrap_or(0).to_le_bytes()) < 0 || usage != 0 && put(usage, &[0; 144]) < 0 {
-                    return -EFAULT;
+                let found = Finished { pid: all[i].pid, status: all[i].ended.unwrap_or(0), time: all[i].time + all[i].children_time };
+                if keep {
+                    return Ok(Some(found));
                 }
-                return s.pid as i64;
+                let gone = all.swap_remove(i);
+                drop(all);
+                drop(gone);
+                state(|s| s.children_time += found.time);
+                tasks::clear_away(found.pid);
+                return Ok(Some(found));
             }
         }
         if !any {
-            return -ECHILD;
+            return Err(-ECHILD);
         }
-        if options & 1 != 0 {
-            return 0; // WNOHANG
+        if no_wait {
+            return Ok(None);
         }
-        if let Err(e) = wait(seen, u64::MAX) {
-            return e;
+        wait(seen, u64::MAX)?;
+    }
+}
+
+fn wait4(target: i32, status: u64, options: u64, usage: u64) -> i64 {
+    let which = match target {
+        1.. => Which::Program(target as u32),
+        -1 => Which::Any,
+        0 => Which::Group(state(|s| s.group)),
+        _ => Which::Group(target.unsigned_abs()),
+    };
+    match wait_child(which, options & 1 != 0, false) {
+        Ok(Some(d)) => {
+            if status != 0 && put(status, &d.status.to_le_bytes()) < 0 || usage != 0 && put(usage, &more::usage_bytes(d.time)) < 0 {
+                return -EFAULT;
+            }
+            d.pid as i64
         }
+        Ok(None) => 0, // WNOHANG
+        Err(e) => e,
     }
 }
 
@@ -1104,11 +1302,14 @@ fn exec(path: u64, argv: u64, envp: u64) -> Result<(u64, u64, u64), i64> {
         s.actions.iter_mut().filter(|a| a.handler > 1).for_each(|a| *a = Action::default());
         s.fds.iter_mut().filter(|f| f.as_ref().is_some_and(|f| f.cloexec)).map(|f| f.take()).collect::<Vec<_>>()
     });
-    closed.iter().flatten().for_each(|f| unlock_closed(&f.object));
+    closed.iter().flatten().for_each(|f| unlock_closed(&f.object.0));
     close_all(closed);
     tasks::rename(fs::base_name(&argv[0]));
     let cr3 = space.cr3;
     drop(tasks::swap_space(space));
+    if state(|s| core::mem::replace(&mut s.borrowed, false)) {
+        tasks::notify_event(); // แม่ที่ให้ยืมหน่วยความจำทำต่อได้แล้ว
+    }
     Ok((cr3, image.start, image.stack))
 }
 
@@ -1122,10 +1323,11 @@ pub fn system_call(context: &mut Context) {
             deliver(context, u64::MAX);
             return;
         }
-        57 | 58 => fork(context, 0, None),
-        // clone: CLONE_THREAD = ขอ thread ที่เหลือทำเป็น fork (ลูกที่ขอใช้หน่วยความจำร่วมชั่วคราวได้สำเนาแทน)
+        57 => fork(context, 0, 0, (0, 0), None),
+        58 => fork(context, SHARE_MEMORY | WAIT_FOR_EXEC, 0, (0, 0), None),
+        // clone: CLONE_THREAD = ขอ thread ที่เหลือคือโปรแกรมใหม่
         56 if a & 0x10000 != 0 => new_thread(context, a, b, c, d, e),
-        56 => fork(context, b, (a & 0x80000 != 0).then_some(e)),
+        56 => fork(context, a, b, (c, d), (a & 0x80000 != 0).then_some(e)),
         59 => match exec(a, b, c) {
             Ok((cr3, start, stack)) => process::jump(cr3, start, stack),
             Err(e) => e,
@@ -1384,7 +1586,7 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
     // เปิดจากไฟล์ = ใช้ RAM ร่วมกับ page cache โปรแกรมที่ฝังมากับ OS ไม่มีไฟล์ ใช้เนื้อที่ให้มา
     let file = Arc::new(fs::open_handle(&exe).ok().filter(|h| h.len() == elf.len()).unwrap_or_else(|| fs::Handle::text(elf.to_vec())));
     let program = build(&file, &exe, &words, &environment)?;
-    let terminal = || Some(Fd { object: Object::Terminal, cloexec: false, flags: 2 });
+    let terminal = || Some(Fd::new(Object::Terminal, 2));
     let pid = tasks::current_id();
     process::set_vt(pid);
     TERMINALS.lock().push(Terminal { id: pid, foreground: pid, settings: default_settings() });
@@ -1404,6 +1606,12 @@ pub fn prepare(elf: &[u8], path: &str, cwd: &str, line: &str) -> Result<(Arc<Spa
         pending: 0,
         killed: None,
         alarm: (0, 0),
+        senders: alloc::vec![Sender::default(); 65],
+        limits: more::default_limits(),
+        borrowed: false,
+        children_time: 0,
+        time: 0,
+        death_signal: 0,
         ended: None,
     });
     Ok((program.space, program.start, program.stack))
@@ -1448,18 +1656,21 @@ const AT_FDCWD: i32 = -100;
 
 // path ตามกติกา ...at(): เริ่มที่ / = จากราก ไม่งั้นนับจากโฟลเดอร์ของ fd หรือโฟลเดอร์ปัจจุบัน
 fn path_at(folder: u64, address: u64) -> Result<String, i64> {
-    let name = text_at(address)?;
+    path_of(folder, &text_at(address)?)
+}
+
+fn path_of(folder: u64, name: &str) -> Result<String, i64> {
     if name.is_empty() {
         return Err(-ENOENT);
     }
     if !name.starts_with('/') && folder as i32 != AT_FDCWD {
         return match object(folder as u32 as u64) {
-            Some(Object::Folder { path, .. }) => Ok(fs::resolve(&path, &name)),
+            Some(Object::Folder { path, .. }) => Ok(fs::resolve(&path, name)),
             Some(_) => Err(-ENOTDIR),
             None => Err(-EBADF),
         };
     }
-    let path = fs::resolve(&state(|s| s.cwd.clone()), &name);
+    let path = fs::resolve(&state(|s| s.cwd.clone()), name);
     // /dev/shm (หน่วยความจำร่วมแบบ POSIX: shm_open, sem_open) = โฟลเดอร์ธรรมดาที่ทุกคนใช้ได้ แล้ว mmap แบบ MAP_SHARED
     match path.strip_prefix("dev/shm") {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
@@ -1489,6 +1700,7 @@ fn special(path: &str) -> Option<Object> {
     Some(match path {
         "dev/null" => Object::Null,
         "dev/zero" => Object::Zero,
+        "dev/full" => Object::Full,
         "dev/random" | "dev/urandom" => Object::Random,
         "dev/tty" | "dev/stdin" | "dev/stdout" | "dev/stderr" => Object::Terminal,
         _ => return None,
@@ -1498,7 +1710,7 @@ fn special(path: &str) -> Option<Object> {
 // โฟลเดอร์ที่ไม่มีอยู่จริงบนดิสก์: ชื่อของข้างใน
 fn special_folder(path: &str) -> Option<&'static [&'static str]> {
     match path {
-        "dev" => Some(&["null", "random", "tty", "urandom", "zero"]),
+        "dev" => Some(&["full", "null", "random", "tty", "urandom", "zero"]),
         "proc" => Some(&["cpuinfo", "loadavg", "meminfo", "mounts", "swaps", "uptime", "version"]),
         _ => None,
     }
@@ -1586,6 +1798,17 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
     if flags & 0x10000 != 0 {
         return if exists { -ENOTDIR } else { -ENOENT }; // O_DIRECTORY
     }
+    // ท่อมีชื่อ / socket / device บนดิสก์
+    let special = if exists { FS.lock().stat(&path).ok().filter(|e| e.special != 0) } else { None };
+    if let Some(e) = special {
+        let want = if readable { fs::R } else { 0 } | if writable { fs::W } else { 0 };
+        let allowed = FS.lock().check(&path, want);
+        return match (allowed, e.special) {
+            (Err(e), _) => errno(e),
+            (_, FIFO_FILE) => more::open_fifo(e.id, flags),
+            _ => -ENXIO,
+        };
+    }
     let mut text = None;
     if let Some(t) = proc_file(&path) {
         text = Some(t);
@@ -1625,12 +1848,16 @@ fn open(folder: u64, name: u64, flags: u64, mode: u64) -> i64 {
             Err(e) => return errno(e),
         },
     };
-    let file = File { path, handle: Arc::new(handle), pos: 0, readable, writable, append: flags & 0x400 != 0 };
+    let file = File { path, handle: Arc::new(handle), pos: 0, readable, writable, append: flags & 0x400 != 0, seals: None };
     add_fd(Object::File(Arc::new(SpinLock::new(file))), flags, 0)
 }
 
 fn stopped() -> ! {
     tasks::end(Exit::Stopped, Some(String::from("stopped")))
+}
+
+fn is_nonblocking(fd: u64) -> bool {
+    state(|s| s.fds.get(fd as usize).and_then(|f| f.as_ref()).is_some_and(|f| f.flags.load(Ordering::Relaxed) & 0x800 != 0))
 }
 
 // at = None: อ่านต่อจากตำแหน่งปัจจุบัน, Some = อ่านที่ตำแหน่งนั้นโดยไม่ขยับ (pread)
@@ -1641,7 +1868,18 @@ fn read(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
     if out.is_empty() {
         return 0;
     }
-    let nonblocking = state(|s| s.fds.get(fd as usize).and_then(|f| f.as_ref()).is_some_and(|f| f.flags & 0x800 != 0));
+    read_bytes(fd, object, &mut out, at)
+}
+
+fn read_bytes(fd: u64, object: Object, out: &mut [u8], at: Option<u64>) -> i64 {
+    let number = |out: &mut [u8], value: Result<u64, i64>| match value {
+        _ if out.len() < 8 => -EINVAL,
+        Ok(v) => {
+            out[..8].copy_from_slice(&v.to_le_bytes());
+            8
+        }
+        Err(e) => e,
+    };
     match object {
         Object::Socket(s) => match socket::receive_bytes(fd, &s, out.len(), 0) {
             Ok((data, n, _)) => {
@@ -1650,21 +1888,26 @@ fn read(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
             }
             Err(e) => e,
         },
-        Object::Event(e) => match socket::event_read(fd, &e) {
-            _ if out.len() < 8 => -EINVAL,
-            Ok(v) => {
-                out[..8].copy_from_slice(&v.to_le_bytes());
-                8
+        Object::Unix(s) => match s.receive(fd, out.len(), 0) {
+            Ok(got) => {
+                out[..got.data.len()].copy_from_slice(&got.data);
+                close_all(got.fds.into_iter().map(Some).collect()); // read ธรรมดารับ fd ไม่ได้: ที่แนบมาหาย
+                got.data.len() as i64
             }
             Err(e) => e,
         },
-        Object::Epoll(_) => -EINVAL,
+        Object::Event(_) | Object::Timer(_) if out.len() < 8 => -EINVAL,
+        Object::Event(e) => number(out, socket::event_read(fd, &e)),
+        Object::Timer(t) => number(out, more::read_timer(fd, &t, is_nonblocking(fd))),
+        Object::Signals(set) => more::read_signals(set.load(Ordering::SeqCst), out, is_nonblocking(fd)),
+        Object::Epoll(_) | Object::Process(_) => -EINVAL,
         Object::Terminal => {
             let id = state(|s| s.terminal);
+            let nonblocking = is_nonblocking(fd);
             loop {
                 let seen = tasks::event_count();
                 let flags = line_flags();
-                let got = if flags & 2 != 0 { process::try_line(id, &mut out, flags & 8 != 0) } else { process::try_keys(id, &mut out) };
+                let got = if flags & 2 != 0 { process::try_line(id, out, flags & 8 != 0) } else { process::try_keys(id, out) };
                 if let Some(n) = got {
                     return n;
                 }
@@ -1685,9 +1928,9 @@ fn read(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
                 // pread: ไม่ใช้ตำแหน่งร่วม หลาย thread อ่านพร้อมกันได้
                 let handle = f.handle.clone();
                 drop(f);
-                return handle.read(at as usize, &mut out).map_or_else(errno, |n| n as i64);
+                return handle.read(at as usize, out).map_or_else(errno, |n| n as i64);
             }
-            match f.handle.read(f.pos, &mut out) {
+            match f.handle.read(f.pos, out) {
                 Ok(n) => {
                     f.pos += n;
                     n as i64
@@ -1697,58 +1940,64 @@ fn read(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
         }
         Object::Folder { .. } => -EISDIR,
         Object::Null => 0,
-        Object::Zero => {
+        Object::Zero | Object::Full => {
             out.fill(0);
             out.len() as i64
         }
         Object::Random => {
-            crate::random::fill(&mut out);
+            crate::random::fill(out);
             out.len() as i64
         }
-        Object::PipeRead(pipe) | Object::Pair { input: pipe, .. } => loop {
-            let seen = tasks::event_count();
-            {
-                let mut p = pipe.lock();
-                if !p.data.is_empty() {
-                    let n = p.data.len().min(out.len());
-                    for (o, b) in out.iter_mut().zip(p.data.drain(..n)) {
-                        *o = b;
+        Object::PipeRead(pipe) | Object::PipeBoth(pipe) => {
+            let nonblocking = is_nonblocking(fd);
+            loop {
+                let seen = tasks::event_count();
+                {
+                    let mut data = pipe.data.lock();
+                    if !data.is_empty() {
+                        let n = data.len().min(out.len());
+                        // ของในวงกลมอาจพับเป็นสองท่อน
+                        let (one, two) = data.as_slices();
+                        let k = one.len().min(n);
+                        out[..k].copy_from_slice(&one[..k]);
+                        out[k..n].copy_from_slice(&two[..n - k]);
+                        data.drain(..n);
+                        drop(data);
+                        tasks::notify_event(); // มีที่ว่างให้คนเขียนแล้ว
+                        return n as i64;
                     }
-                    drop(p);
-                    tasks::notify_event(); // มีที่ว่างให้คนเขียนแล้ว
-                    return n as i64;
+                }
+                sweep();
+                if pipe.writers.load(Ordering::SeqCst) == 0 {
+                    if !pipe.data.lock().is_empty() {
+                        continue; // เขียนแล้วปิดทันทีระหว่างที่เราดูอยู่
+                    }
+                    return 0; // ไม่มีใครเขียนแล้ว = จบ
+                }
+                if nonblocking {
+                    return -EAGAIN; // O_NONBLOCK
+                }
+                if let Err(e) = wait(seen, u64::MAX) {
+                    return e;
                 }
             }
-            sweep();
-            if !writer_open(&pipe) {
-                return 0; // ไม่มีใครเขียนแล้ว = จบ
-            }
-            if nonblocking {
-                return -EAGAIN; // O_NONBLOCK
-            }
-            if let Err(e) = wait(seen, u64::MAX) {
-                return e;
-            }
-        },
+        }
         Object::PipeWrite(..) => -EBADF,
     }
 }
 
-// ยังมี fd ฝั่งเขียน/อ่านของท่อนี้เปิดอยู่ไหม (ทุกโปรแกรม)
-fn writer_open(pipe: &Arc<SpinLock<Pipe>>) -> bool {
-    STATES.lock().iter().flat_map(|s| s.fds.iter().flatten()).any(|f| matches!(&f.object, Object::PipeWrite(p) | Object::Pair { output: p, .. } if Arc::ptr_eq(p, pipe)))
-}
-
-fn reader_open(pipe: &Arc<SpinLock<Pipe>>) -> bool {
-    STATES.lock().iter().flat_map(|s| s.fds.iter().flatten()).any(|f| matches!(&f.object, Object::PipeRead(p) | Object::Pair { input: p, .. } if Arc::ptr_eq(p, pipe)))
-}
+const PIPE_ROOM: usize = 65536;
 
 fn write(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
     let Some(object) = object(fd) else { return -EBADF };
     let Some(bytes) = user_slice(address, length.min(16 << 20)) else { return -EFAULT };
+    write_bytes(fd, &object, &bytes, at)
+}
+
+fn write_bytes(fd: u64, object: &Object, bytes: &[u8], at: Option<u64>) -> i64 {
     match object {
         Object::Terminal => {
-            print(&bytes);
+            print(bytes);
             bytes.len() as i64
         }
         Object::File(file) => {
@@ -1757,12 +2006,18 @@ fn write(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
                 return -EBADF;
             }
             let from = if f.append { None } else { Some(at.map_or(f.pos, |a| a as usize)) };
+            if let Some(seals) = f.seals.filter(|&s| s != 0) {
+                let end = from.unwrap_or(f.handle.len()) + bytes.len();
+                if seals & (more::SEAL_WRITE | more::SEAL_FUTURE) != 0 || seals & more::SEAL_GROW != 0 && end > f.handle.len() {
+                    return -EPERM;
+                }
+            }
             if at.is_some() {
                 let handle = f.handle.clone();
                 drop(f);
-                return handle.write(from, &bytes).map_or_else(errno, |(n, _)| n as i64);
+                return handle.write(from, bytes).map_or_else(errno, |(n, _)| n as i64);
             }
-            match f.handle.write(from, &bytes) {
+            match f.handle.write(from, bytes) {
                 Ok((n, end)) => {
                     f.pos = end;
                     n as i64
@@ -1771,40 +2026,51 @@ fn write(fd: u64, address: u64, length: u64, at: Option<u64>) -> i64 {
             }
         }
         Object::Null | Object::Zero | Object::Random => bytes.len() as i64,
+        Object::Full => -28, // ENOSPC
         Object::Socket(s) => {
             let data = bytes[..bytes.len().min(1 << 20)].to_vec();
-            socket::send_bytes(fd, &s, &data, 0, None)
+            socket::send_bytes(fd, s, &data, 0, None)
         }
+        Object::Unix(s) => s.send(fd, bytes, Vec::new(), 0, None, unix::Who::me()),
         Object::Event(e) => {
-            let Some(v) = u64_at(&bytes, 0) else { return -EINVAL };
+            let Some(v) = u64_at(bytes, 0) else { return -EINVAL };
             {
                 let mut e = e.lock();
                 e.0 = e.0.saturating_add(v).min(u64::MAX - 1);
+                e.2 = e.2.wrapping_add(1);
             }
             tasks::notify_event();
             8
         }
-        Object::Epoll(_) => -EINVAL,
-        Object::PipeWrite(pipe) | Object::Pair { output: pipe, .. } => {
-            let nonblocking = state(|s| s.fds.get(fd as usize).and_then(|f| f.as_ref()).is_some_and(|f| f.flags & 0x800 != 0));
+        Object::Epoll(_) | Object::Timer(_) | Object::Signals(_) | Object::Process(_) => -EINVAL,
+        Object::PipeWrite(pipe) | Object::PipeBoth(pipe) => {
+            let nonblocking = is_nonblocking(fd);
+            // ก้อนไม่เกิน 4096 ไบต์ต้องลงทีเดียวทั้งก้อน (สัญญาของ Unix): หลายโปรแกรมเขียนท่อเดียวกันแล้วบรรทัดไม่ปนกัน
+            let least = if bytes.len() <= 4096 { bytes.len() } else { 1 };
             let mut sent = 0;
             loop {
                 let seen = tasks::event_count();
                 sweep();
-                if !reader_open(&pipe) {
+                if pipe.readers.load(Ordering::SeqCst) == 0 {
                     kill(tasks::current_process() as i32, 13); // SIGPIPE: ไม่มีใครฟังแล้ว ("yes | head" จบได้เพราะตัวนี้)
                     return -EPIPE;
                 }
-                {
-                    let mut p = pipe.lock();
-                    let n = 65536usize.saturating_sub(p.data.len()).min(bytes.len() - sent);
-                    p.data.extend(&bytes[sent..sent + n]);
-                    sent += n;
+                let n = {
+                    let mut data = pipe.data.lock();
+                    let room = PIPE_ROOM.saturating_sub(data.len());
+                    let n = if room < least { 0 } else { room.min(bytes.len() - sent) };
+                    data.extend(&bytes[sent..sent + n]);
+                    n
+                };
+                sent += n;
+                if n > 0 {
+                    pipe.arrived.fetch_add(1, Ordering::Relaxed);
+                    tasks::notify_event();
                 }
-                tasks::notify_event();
                 if sent == bytes.len() || nonblocking && sent > 0 {
                     return sent as i64;
                 }
+                pipe.full.fetch_add(1, Ordering::Relaxed);
                 if nonblocking {
                     return -EAGAIN;
                 }
@@ -1822,19 +2088,34 @@ fn print(bytes: &[u8]) {
 }
 
 // readv/writev: ตารางของ (ที่อยู่, ความยาว) หลายก้อนในคำสั่งเดียว
-fn vector(fd: u64, table: u64, count: u64, at: Option<u64>, one: fn(u64, u64, u64, Option<u64>) -> i64) -> i64 {
+fn vector(fd: u64, table: u64, count: u64, at: Option<u64>, writing: bool) -> i64 {
     if count > 1024 {
         return -EINVAL;
     }
     let Some(raw) = user_slice(table, count * 16) else { return -EFAULT };
     let raw = raw.to_vec();
+    // ที่ไม่ใช่ไฟล์: ทั้งตารางเป็นการอ่าน/เขียนครั้งเดียว (ก้อน UDP ต้องไม่ถูกแบ่ง และต้องไม่ไปรอก้อนที่สองเมื่อได้ของแล้ว)
+    let Some(object) = object(fd) else { return -EBADF };
+    if !matches!(object, Object::File(_) | Object::Terminal) {
+        let parts: Vec<(u64, u64)> = raw.chunks_exact(16).map(|p| (u64_at(p, 0).unwrap_or(0), u64_at(p, 8).unwrap_or(0))).collect();
+        return if writing { gather(&parts).map_or_else(|e| e, |data| write_bytes(fd, &object, &data, at)) } else {
+            let room = parts.iter().fold(0u64, |t, p| t.saturating_add(p.1)).min(1 << 20) as usize;
+            if room == 0 {
+                return 0;
+            }
+            let mut data = alloc::vec![0u8; room];
+            let n = read_bytes(fd, object, &mut data, at);
+            if n > 0 && !scatter(&parts, &data[..n as usize]) { -EFAULT } else { n }
+        };
+    }
     let mut total = 0;
     for part in raw.chunks_exact(16) {
         let (address, length) = (u64_at(part, 0).unwrap_or(0), u64_at(part, 8).unwrap_or(0));
         if length == 0 {
             continue;
         }
-        let n = one(fd, address, length, at.map(|at| at + total as u64));
+        let at = at.map(|at| at + total as u64);
+        let n = if writing { write(fd, address, length, at) } else { read(fd, address, length, at) };
         if n < 0 {
             return if total > 0 { total } else { n };
         }
@@ -1844,6 +2125,27 @@ fn vector(fd: u64, table: u64, count: u64, at: Option<u64>, one: fn(u64, u64, u6
         }
     }
     total
+}
+
+// รวมหลายก้อนของโปรแกรมเป็นก้อนเดียว (ไม่เกิน 1 MB) / แจกก้อนเดียวลงหลายที่
+fn gather(parts: &[(u64, u64)]) -> Result<Vec<u8>, i64> {
+    let mut data = Vec::new();
+    for &(at, n) in parts {
+        let n = n.min((1 << 20) - data.len() as u64);
+        data.extend_from_slice(&user_slice(at, n).ok_or(-EFAULT)?);
+    }
+    Ok(data)
+}
+
+fn scatter(parts: &[(u64, u64)], mut data: &[u8]) -> bool {
+    for &(at, room) in parts {
+        let k = data.len().min(room as usize);
+        if k > 0 && put(at, &data[..k]) < 0 {
+            return false;
+        }
+        data = &data[k..];
+    }
+    true
 }
 
 fn seek(fd: u64, offset: i64, whence: u64) -> i64 {
@@ -1868,7 +2170,7 @@ fn seek(fd: u64, offset: i64, whence: u64) -> i64 {
             at.lock().at = offset.max(0) as usize;
             offset.max(0)
         }
-        Some(Object::Null | Object::Zero) => 0,
+        Some(Object::Null | Object::Zero | Object::Full) => 0,
         Some(_) => -ESPIPE,
         None => -EBADF,
     }
@@ -1916,6 +2218,7 @@ fn stat_of(path: &str, e: &fs::Entry) -> Stat {
     let (kind, size) = match &e.link {
         Some(target) => (0o120000, target.len() as u64),
         None if e.is_dir => (0o040000, 4096),
+        None if e.special != 0 => (e.special as u32, 0),
         None => (0o100000, e.size as u64),
     };
     let inode = if e.id == 0 { inode(path) } else { e.id };
@@ -1940,10 +2243,12 @@ fn stat_fd(fd: u64) -> Result<Stat, i64> {
         }
         Object::Folder { path, .. } => stat_path(&path, true)?,
         Object::Terminal => own(0o020620, 0, "dev/tty"),
-        Object::Null | Object::Zero | Object::Random => own(0o020666, 0, "dev/null"),
-        Object::PipeRead(..) | Object::PipeWrite(..) => own(0o010600, 0, "pipe"),
-        Object::Socket(_) | Object::Pair { .. } => own(0o140777, 0, "socket"),
-        Object::Event(_) | Object::Epoll(_) => own(0o600, 0, "anon"),
+        Object::Null | Object::Zero | Object::Random | Object::Full => own(0o020666, 0, "dev/null"),
+        // เลขประจำตัวต่างกันทุกท่อ/socket: โปรแกรมใช้ดูว่า fd สองตัวเป็นของชิ้นเดียวกันไหม
+        Object::PipeRead(p) | Object::PipeWrite(p) | Object::PipeBoth(p) => Stat { inode: Arc::as_ptr(&p) as u64 >> 4, ..own(0o010600, 0, "") },
+        Object::Socket(s) => Stat { inode: Arc::as_ptr(&s) as u64 >> 4, ..own(0o140777, 0, "") },
+        Object::Unix(s) => Stat { inode: Arc::as_ptr(&s) as u64 >> 4, ..own(0o140777, 0, "") },
+        Object::Event(_) | Object::Epoll(_) | Object::Timer(_) | Object::Signals(_) | Object::Process(_) => own(0o600, 0, "anon"),
     })
 }
 
@@ -2059,13 +2364,18 @@ fn control(fd: u64, request: u64, argument: u64) -> i64 {
         // FIONBIO: ไม่ต้องรอเวลาอ่าน/เขียน
         (Some(_), 0x5421) => match user_slice(argument, 4).and_then(|b| u32_at(&b, 0)) {
             Some(on) => {
-                state(|s| s.fds[fd as usize].as_mut().map(|f| f.flags = f.flags & !0x800 | if on != 0 { 0x800 } else { 0 }));
+                state(|s| s.fds[fd as usize].as_ref().map(|f| if on != 0 { f.flags.fetch_or(0x800, Ordering::Relaxed) } else { f.flags.fetch_and(!0x800, Ordering::Relaxed) }));
                 0
             }
             None => -EFAULT,
         },
+        // FIOCLEX / FIONCLEX
+        (Some(_), 0x5451 | 0x5450) => {
+            state(|s| s.fds[fd as usize].as_mut().map(|f| f.cloexec = request == 0x5451));
+            0
+        }
         // SIOCGIFINDEX / SIOCGIFNAME: ชื่อการ์ดแลน ↔ หมายเลข (lo = 1, eth0 = 2)
-        (Some(Object::Socket(_)), 0x8933 | 0x8910) => {
+        (Some(Object::Socket(_) | Object::Unix(_)), 0x8933 | 0x8910) => {
             let Some(b) = user_slice(argument, 20) else { return -EFAULT };
             let name = b[..16].split(|c| *c == 0).next().unwrap_or(&[]);
             let index = u32_at(&b, 16).unwrap_or(0);
@@ -2079,15 +2389,26 @@ fn control(fd: u64, request: u64, argument: u64) -> i64 {
         }
         // FIONREAD: มีรออ่านกี่ไบต์
         (Some(Object::Socket(s)), 0x541B) => put(argument, &(s.waiting_bytes() as u32).to_le_bytes()),
-        (Some(Object::PipeRead(p) | Object::Pair { input: p, .. }), 0x541B) => {
-            let n = p.lock().data.len() as u32;
+        (Some(Object::Unix(s)), 0x541B) => put(argument, &(s.waiting_bytes() as u32).to_le_bytes()),
+        (Some(Object::PipeRead(p) | Object::PipeBoth(p)), 0x541B) => {
+            let n = p.data.lock().len() as u32;
             put(argument, &n.to_le_bytes())
+        }
+        (Some(Object::File(f)), 0x541B) => {
+            let left = { let f = f.lock(); f.handle.len().saturating_sub(f.pos) };
+            put(argument, &(left as u32).to_le_bytes())
         }
         // TCGETS: ถามว่าเป็น terminal ไหม (isatty) และตั้งค่าไว้อย่างไร
         (Some(Object::Terminal), 0x5401) => {
             let t = terminal(|t| t.settings);
             put(argument, &t)
         }
+        // TCGETS2 / TCSETS2: เหมือนกันแต่มีความเร็วสาย (ขาเข้า, ขาออก) ต่อท้าย
+        (Some(Object::Terminal), 0x802C_542A) => {
+            let t = terminal(|t| t.settings);
+            put(argument, &[&t[..], &38400u32.to_le_bytes(), &38400u32.to_le_bytes()].concat())
+        }
+        (Some(Object::Terminal), 0x402C_542B..=0x402C_542D) => control(fd, 0x5402, argument),
         // TCSETS: shell และ editor ปิด "รับทีละบรรทัด" เพื่อรับทุกแป้นเอง
         (Some(Object::Terminal), 0x5402..=0x5404) => match user_slice(argument, 36) {
             Some(b) => {
@@ -2126,20 +2447,34 @@ fn file_control(fd: u64, command: u64, argument: u64) -> i64 {
             if argument as usize >= MAX_FDS {
                 return -EINVAL;
             }
-            add_fd(entry.object, entry.flags & !0x80000 | if command == 1030 { 0x80000 } else { 0 }, argument as usize)
+            install(Fd { cloexec: command == 1030, ..entry }, argument as usize)
         }
         1 => entry.cloexec as i64,
         2 => {
             state(|s| s.fds[fd as usize].as_mut().map(|f| f.cloexec = argument & 1 != 0));
             0
         }
-        3 => (entry.flags & 0o4003 | entry.flags & 0x400) as i64,
+        3 => (entry.flags.load(Ordering::Relaxed) & (3 | 0x400 | 0x800 | 0x20_0000)) as i64,
         4 => {
-            state(|s| s.fds[fd as usize].as_mut().map(|f| f.flags = f.flags & 3 | argument & !3));
+            let changing = 0x400 | 0x800; // O_APPEND, O_NONBLOCK (ที่เหลือเปลี่ยนทีหลังไม่ได้)
+            let old = entry.flags.load(Ordering::Relaxed);
+            entry.flags.store(old & !changing | argument as u32 & changing, Ordering::Relaxed);
+            if let Object::File(file) = &entry.object.0 {
+                file.lock().append = argument & 0x400 != 0;
+            }
             0
         }
-        5 | 6 | 7 | 36 | 37 | 38 => match &entry.object {
+        5 | 6 | 7 | 36 | 37 | 38 => match &entry.object.0 {
             Object::File(file) => record_lock(file, command, argument),
+            _ => -EINVAL,
+        },
+        8..=11 => 0, // ใครรับ SIGIO: เราไม่ส่ง
+        1031 | 1032 => match &entry.object.0 {
+            Object::PipeRead(_) | Object::PipeWrite(_) | Object::PipeBoth(_) => PIPE_ROOM as i64,
+            _ => -EBADF,
+        },
+        1033 | 1034 => match &entry.object.0 {
+            Object::File(file) => more::seals(file, (command == 1033).then_some(argument)),
             _ => -EINVAL,
         },
         _ => -EINVAL,
@@ -2150,11 +2485,11 @@ fn duplicate(old: u64, new: u64, flags: u64) -> i64 {
     if new as usize >= MAX_FDS {
         return -EBADF;
     }
-    let Some(object) = object(old) else { return -EBADF };
+    let Some(entry) = state(|s| s.fds.get(old as usize).cloned().flatten()) else { return -EBADF };
     if old == new {
         return new as i64;
     }
-    let entry = Fd { object, cloexec: flags & 0x80000 != 0, flags: 2 };
+    let entry = Fd { cloexec: flags & 0x80000 != 0, ..entry };
     let before = state(|s| {
         if s.fds.len() <= new as usize {
             s.fds.resize_with(new as usize + 1, || None);
@@ -2162,17 +2497,23 @@ fn duplicate(old: u64, new: u64, flags: u64) -> i64 {
         s.fds[new as usize].replace(entry)
     });
     if let Some(f) = before {
-        unlock_closed(&f.object);
-        close_object(f.object);
+        socket::forget_fd(new);
+        unlock_closed(&f.object.0);
+        close_fd(f);
+        tasks::notify_event();
     }
     new as i64
 }
 
 fn make_pipe(address: u64, flags: u64) -> i64 {
-    let pipe = Arc::new(SpinLock::new(Pipe { data: Default::default() }));
-    let r = add_fd(Object::PipeRead(pipe.clone()), flags & 0x80800, 0);
-    let w = add_fd(Object::PipeWrite(pipe), flags & 0x80800 | 1, 0);
-    if r < 0 || w < 0 {
+    let pipe = Arc::new(Pipe::default());
+    // สองปลายต้องเกิดก่อนใส่ลงตาราง: ไม่มีจังหวะที่ใครเห็นว่าอีกฝั่งเป็น 0
+    let ends = [Fd::new(Object::PipeRead(pipe.clone()), flags & 0x80800), Fd::new(Object::PipeWrite(pipe), flags & 0x80800 | 1)];
+    let [r, w] = ends.map(|fd| install(fd, 0));
+    if w < 0 {
+        if let Some(fd) = state(|s| s.fds.get_mut(r.max(0) as usize).filter(|_| r >= 0).and_then(|f| f.take())) {
+            close_fd(fd);
+        }
         return -EMFILE;
     }
     put(address, &[(r as u32).to_le_bytes(), (w as u32).to_le_bytes()].concat())
@@ -2210,6 +2551,9 @@ fn map(hint: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64
                 let f = file.lock();
                 if !f.readable || shared && allowed & WRITE != 0 && !f.writable {
                     return -EACCES;
+                }
+                if shared && allowed & WRITE != 0 && f.seals.is_some_and(|s| s & (more::SEAL_WRITE | more::SEAL_FUTURE) != 0) {
+                    return -EPERM;
                 }
                 if shared && allowed & WRITE != 0 && !f.handle.can_share() {
                     return -ENODEV; // ไฟล์บนดิสก์ FAT: เขียนผ่านหน่วยความจำไม่ได้
@@ -2348,19 +2692,22 @@ fn brk(address: u64) -> i64 {
 // ---------- เวลา ----------
 
 fn clock(id: u64) -> Option<(u64, u64)> {
-    let t = ticks();
-    let part = t % TIMER_HZ * (1_000_000_000 / TIMER_HZ);
+    const SECOND: u64 = 1_000_000_000;
+    let now = crate::pic::nanoseconds();
+    let split = |ns: u64| Some((ns / SECOND, ns % SECOND));
     match id {
         0 | 5 | 11 => {
             // เวลาจริง = เวลาตอนเปิดเครื่อง + uptime (คำนวณครั้งเดียว ไม่งั้นเวลากระโดดตอนนาฬิกาสองตัวไม่ตรงจังหวะ)
             static BOOT: SpinLock<u64> = SpinLock::new(0);
             let mut boot = BOOT.lock();
             if *boot == 0 {
-                *boot = (crate::tls::unix_now() as u64).saturating_sub(t / TIMER_HZ);
+                *boot = (crate::tls::unix_now() as u64).saturating_sub(now / SECOND);
             }
-            Some((*boot + t / TIMER_HZ, part))
+            split(*boot * SECOND + now)
         }
-        1..=4 | 6 | 7 => Some((t / TIMER_HZ, part)),
+        1 | 4 | 6 | 7 => split(now),
+        2 => split(tasks::cpu_time(tasks::current_process())), // เวลา CPU ของโปรแกรมนี้ / ของ thread นี้
+        3 => split(tasks::thread_time()),
         _ => None,
     }
 }
@@ -2435,7 +2782,7 @@ fn futex(address: u64, operation: u64, value: u64, timeout: u64, third: u64) -> 
 
 pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
     let path = |folder, name, work: &dyn Fn(&str) -> i64| path_at(folder, name).map_or_else(|e| e, |p| work(&p));
-    if let Some(result) = socket::handle(number, a, b, c, d, e, f) {
+    if let Some(result) = socket::handle(number, a, b, c, d, e, f).or_else(|| more::handle(number, a, b, c, d, e, f)) {
         return result;
     }
     match number {
@@ -2447,8 +2794,8 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         3 => match state(|s| s.fds.get_mut(a as usize).and_then(|f| f.take())) {
             Some(fd) => {
                 socket::forget_fd(a);
-                unlock_closed(&fd.object);
-                let result = close_object(fd.object); // socket: คนสุดท้ายที่ถืออยู่ = วางสาย
+                unlock_closed(&fd.object.0);
+                let result = close_fd(fd); // socket: คนสุดท้ายที่ถืออยู่ = วางสาย
                 crate::net::poll();
                 tasks::notify_event();
                 result
@@ -2493,15 +2840,15 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         16 => control(a, b as u32 as u64, c),
         17 => read(a, b, c, Some(d)),
         18 => write(a, b, c, Some(d)),
-        19 => vector(a, b, c, None, read),
-        20 => vector(a, b, c, None, write),
+        19 => vector(a, b, c, None, false),
+        20 => vector(a, b, c, None, true),
         // p...v มีตำแหน่ง, p...v2 มีธงด้วย (0x20 = ไม่ต่อท้าย ซึ่งเราทำอยู่แล้ว) ตำแหน่ง -1 = ต่อจากเดิม
         295 | 296 if d > i64::MAX as u64 => -EINVAL,
-        295 => vector(a, b, c, Some(d), read),
-        296 => vector(a, b, c, Some(d), write),
+        295 => vector(a, b, c, Some(d), false),
+        296 => vector(a, b, c, Some(d), true),
         327 | 328 if f & !0x20 != 0 => -95, // EOPNOTSUPP
-        327 => vector(a, b, c, Some(d).filter(|&d| d != u64::MAX), read),
-        328 => vector(a, b, c, Some(d).filter(|&d| d != u64::MAX), write),
+        327 => vector(a, b, c, Some(d).filter(|&d| d != u64::MAX), false),
+        328 => vector(a, b, c, Some(d).filter(|&d| d != u64::MAX), true),
         21 => access(HERE, a, b),
         269 | 439 => access(a, b, c),
         22 => make_pipe(a, 0),
@@ -2524,7 +2871,8 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
         319 => match fs::open_nameless() {
             // memfd_create: ไฟล์ที่ไม่มีชื่อ ใช้เป็นหน่วยความจำร่วม
             Ok(h) => {
-                let file = File { path: String::from("memfd"), handle: Arc::new(h), pos: 0, readable: true, writable: true, append: false };
+                let seals = Some(if b & 2 != 0 { 0 } else { more::SEAL_SEAL }); // MFD_ALLOW_SEALING
+                let file = File { path: String::from("memfd"), handle: Arc::new(h), pos: 0, readable: true, writable: true, append: false, seals };
                 add_fd(Object::File(Arc::new(SpinLock::new(file))), if b & 1 != 0 { 0x80002 } else { 2 }, 0)
             }
             Err(e) => errno(e),
@@ -2554,7 +2902,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             path(HERE, a, &|p| simple(FS.lock().set_times(p, Some(atime), Some(mtime), true)))
         }
         32 => match state(|s| s.fds.get(a as usize).cloned().flatten()) {
-            Some(fd) => add_fd(fd.object, fd.flags & !0x80000, 0),
+            Some(fd) => install(Fd { cloexec: false, ..fd }, 0),
             None => -EBADF,
         },
         33 => duplicate(a, b, 0),
@@ -2627,8 +2975,11 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
                     if !f.writable {
                         return -EINVAL;
                     }
-                    let handle = f.handle.clone();
+                    let (handle, seals) = (f.handle.clone(), f.seals.unwrap_or(0));
                     drop(f);
+                    if seals & more::SEAL_GROW != 0 && b as usize > handle.len() || seals & more::SEAL_SHRINK != 0 && (b as usize) < handle.len() {
+                        return -EPERM;
+                    }
                     simple(handle.set_len(b as usize))
                 }
                 Some(_) => -EINVAL,
@@ -2690,14 +3041,7 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             if a != 0 && put(a, &s.to_le_bytes()) < 0 { -EFAULT } else { s as i64 }
         }
         228 => clock(a).map_or(-EINVAL, |(s, n)| put(b, &words(&[s, n]))),
-        229 => if b == 0 { 0 } else { put(b, &words(&[0, 1_000_000_000 / TIMER_HZ])) },
-        97 => put(b, &limit(a)),
-        302 => {
-            // prlimit64(pid, อะไร, ค่าใหม่, ค่าเก่า): บอกค่าได้ แต่ไม่ให้เปลี่ยนจริง
-            if d == 0 { 0 } else { put(d, &limit(b)) }
-        }
-        160 => 0,
-        98 => put(b, &[0; 144]),
+        229 => if b == 0 { 0 } else { put(b, &words(&[0, if matches!(a, 5 | 6) { 1_000_000_000 / TIMER_HZ } else { 1 }])) },
         99 => {
             let mut out = [0u8; 112];
             let memory = crate::heap::stats();
@@ -2707,9 +3051,6 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             out[80..82].copy_from_slice(&1u16.to_le_bytes());
             out[104..108].copy_from_slice(&1u32.to_le_bytes()); // หน่วยของตัวเลขข้างบน = 1 ไบต์
             put(a, &out)
-        }
-        100 => {
-            if a != 0 && put(a, &[0; 32]) < 0 { -EFAULT } else { ticks() as i64 }
         }
         102 | 107 => tasks::cred().uid as i64,
         104 | 108 => tasks::cred().gid as i64,
@@ -2745,7 +3086,6 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             let free = crate::storage::free().unwrap_or(capacity.saturating_sub(used)) / PAGE;
             put(b, &words(&[0xEF53, PAGE, capacity / PAGE, free, free, 65536, 60000, 0, 255, PAGE, 0, 0, 0, 0, 0]))
         }
-        157 => 0,
         158 => match a {
             // arch_prctl: 0x1002 = ตั้ง fs (TLS ของ libc), 0x1003 = อ่าน
             0x1002 if in_user(b, 8) => {
@@ -2801,7 +3141,6 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i6
             }
             None => -EFAULT,
         },
-        334 | 40 | 326 | 435 => -ENOSYS, // rseq, sendfile, copy_file_range: โปรแกรมรู้ว่าอาจไม่มี และทำเองแทน
         _ => {
             serial_println!("linux: system call {} is not supported yet", number);
             -ENOSYS
@@ -2858,7 +3197,7 @@ fn remove(path: &str, folder: bool) -> i64 {
 
 // ไฟล์ที่โปรแกรมไหนเปิดค้างอยู่ต้องตามชื่อใหม่ไปด้วย (to ว่าง = ถูกลบ) ไม่งั้นตอนปิดจะเขียนกลับไปที่ชื่อเก่า
 fn renamed(from: &str, to: &str) {
-    let open: Vec<Arc<SpinLock<File>>> = STATES.lock().iter().flat_map(|s| s.fds.iter().flatten()).filter_map(|f| if let Object::File(file) = &f.object { Some(file.clone()) } else { None }).collect();
+    let open: Vec<Arc<SpinLock<File>>> = STATES.lock().iter().flat_map(|s| s.fds.iter().flatten()).filter_map(|f| if let Object::File(file) = &f.object.0 { Some(file.clone()) } else { None }).collect();
     for file in open {
         let mut f = file.lock();
         if f.path == from {
@@ -2970,13 +3309,4 @@ fn change_owner(path: &str, uid: u64, gid: u64) -> i64 {
     let mut fs = FS.lock();
     let keep = |new: u64, old: u32| if new as u32 == u32::MAX { old } else { new as u32 };
     simple(fs.stat(path).and_then(|e| fs.chown(path, keep(uid, e.meta.uid), keep(gid, e.meta.gid))))
-}
-
-fn limit(what: u64) -> Vec<u8> {
-    let value = match what {
-        3 => MOST_STACK,
-        7 => MAX_FDS as u64,
-        _ => u64::MAX,
-    };
-    words(&[value, value])
 }

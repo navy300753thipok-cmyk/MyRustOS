@@ -9,10 +9,13 @@
 //
 // - socket แบบ IPv6 (AF_INET6) ที่ผูกกับ :: รับทั้ง IPv6 และ IPv4 (เห็นเป็น ::ffff:1.2.3.4) เว้นแต่ตั้ง IPV6_V6ONLY
 //
-// ยังไม่มี: เข้ากลุ่ม multicast, unix socket แบบมีชื่อ, raw socket, การส่ง fd ข้ามโปรแกรม
+// - unix socket (คุยกันในเครื่อง ส่ง fd ข้ามโปรแกรมได้) อยู่ใน linux_unix.rs ไฟล์นี้แค่ส่งต่อให้
+//
+// ยังไม่มี: เข้ากลุ่ม multicast, raw socket
 
 use super::*;
-use core::sync::atomic::{AtomicBool, Ordering};
+use super::unix::{self, Local};
+use core::sync::atomic::AtomicBool;
 use crate::net::{self, Audience, Ip, Listener, TcpStream, UdpSocket};
 
 const EACCES: i64 = 13;
@@ -31,6 +34,8 @@ const ECONNREFUSED: i64 = 111;
 const EALREADY: i64 = 114;
 const EINPROGRESS: i64 = 115;
 const ENOTSOCK: i64 = 88;
+const ENOPROTOOPT: i64 = 92;
+const ESOCKTNOSUPPORT: i64 = 94;
 
 enum Link {
     New,
@@ -47,6 +52,8 @@ pub struct Socket {
     local: SpinLock<Option<(Ip, u16)>>, // จาก bind
     peer: SpinLock<Option<(Ip, u16)>>,  // UDP ที่ connect ไว้
     timeouts: SpinLock<[u64; 2]>,       // รับ, ส่ง (tick) 0 = รอไม่จำกัด
+    pub opens: AtomicU32,               // มีกี่ fd ถืออยู่ (ดู Held)
+    full: AtomicU32,                    // เขียนแล้วเต็มกี่ครั้ง (epoll แบบ edge)
 }
 
 fn error_number(text: &str) -> i64 {
@@ -73,12 +80,27 @@ fn socket_of(fd: u64) -> Result<Arc<Socket>, i64> {
     }
 }
 
-fn nonblocking(fd: u64) -> bool {
-    state(|s| s.fds.get(fd as usize).and_then(|f| f.as_ref()).is_some_and(|f| f.flags & 0x800 != 0))
+// socket ของ fd นี้: ของเน็ต หรือของในเครื่อง
+enum Any {
+    Net(Arc<Socket>),
+    Unix(Arc<Local>),
+}
+
+fn any_of(fd: u64) -> Result<Any, i64> {
+    match object(fd) {
+        Some(Object::Socket(s)) => Ok(Any::Net(s)),
+        Some(Object::Unix(s)) => Ok(Any::Unix(s)),
+        Some(_) => Err(-ENOTSOCK),
+        None => Err(-EBADF),
+    }
+}
+
+pub fn nonblocking(fd: u64) -> bool {
+    is_nonblocking(fd)
 }
 
 // ลองทำซ้ำจนได้คำตอบ ระหว่างนั้นหลับรอเหตุการณ์จากเน็ต
-fn until_ready(wait_ok: bool, limit: u64, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
+pub fn until_ready(wait_ok: bool, limit: u64, mut attempt: impl FnMut() -> Option<i64>) -> i64 {
     let end = if limit == 0 { u64::MAX } else { ticks().saturating_add(limit) };
     loop {
         let seen = tasks::event_count();
@@ -134,13 +156,16 @@ fn address_bytes(six: bool, (ip, port): (Ip, u16)) -> Vec<u8> {
 }
 
 // ตัดตามที่โปรแกรมเตรียมไว้ แล้วบอกความยาวจริงกลับไป
-fn write_address(six: bool, address: u64, length_at: u64, name: (Ip, u16)) -> i64 {
+fn write_bytes_out(address: u64, length_at: u64, b: &[u8]) -> i64 {
     if address == 0 {
         return 0;
     }
     let Some(room) = user_slice(length_at, 4).and_then(|b| u32_at(&b, 0)) else { return -EFAULT };
-    let b = address_bytes(six, name);
     if put(address, &b[..(room as usize).min(b.len())]) < 0 { -EFAULT } else { put(length_at, &(b.len() as u32).to_le_bytes()) }
+}
+
+fn write_address(six: bool, address: u64, length_at: u64, name: (Ip, u16)) -> i64 {
+    write_bytes_out(address, length_at, &address_bytes(six, name))
 }
 
 // 0.0.0.0 ในฐานะปลายทาง = เครื่องนี้
@@ -163,12 +188,19 @@ fn new_socket(datagram: bool, six: bool, link: Link) -> Object {
         local: SpinLock::new(None),
         peer: SpinLock::new(None),
         timeouts: SpinLock::new([0; 2]),
+        opens: AtomicU32::new(0),
+        full: AtomicU32::new(0),
     }))
 }
 
 fn open_socket(family: u64, kind: u64, protocol: u64) -> i64 {
-    // AF_UNIX แบบ datagram: libc เปิดไว้ถามเรื่องการ์ดแลนเฉย ๆ (ioctl) ส่ง/รับจริงไม่ได้
-    if !matches!(family, 2 | 10) && (family, kind & 0xF) != (1, 2) {
+    if family == 1 {
+        return match unix::kind_of(kind & 0xF) {
+            Some(k) => add_fd(Object::Unix(Local::new(k)), kind & 0x80800 | 2, 0),
+            None => -ESOCKTNOSUPPORT,
+        };
+    }
+    if !matches!(family, 2 | 10) {
         return -EAFNOSUPPORT;
     }
     let datagram = match (kind & 0xF, protocol) {
@@ -181,6 +213,9 @@ fn open_socket(family: u64, kind: u64, protocol: u64) -> i64 {
 }
 
 fn bind(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
+    if let Any::Unix(s) = any_of(fd)? {
+        return s.bind(unix::read_name(address, length)?).map(|_| 0);
+    }
     let socket = socket_of(fd)?;
     let (ip, port) = read_address(&socket, address, length)?;
     if port != 0 && port < 1024 && tasks::cred().uid != 0 {
@@ -208,6 +243,9 @@ fn bind(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
 }
 
 fn listen(fd: u64, backlog: u64) -> Result<i64, i64> {
+    if let Any::Unix(s) = any_of(fd)? {
+        return s.listen((backlog as i32).max(1) as usize).map(|_| 0);
+    }
     let socket = socket_of(fd)?;
     if socket.datagram {
         return Err(-EOPNOTSUPP);
@@ -227,6 +265,13 @@ fn listen(fd: u64, backlog: u64) -> Result<i64, i64> {
 }
 
 fn accept(fd: u64, address: u64, length_at: u64, flags: u64) -> Result<i64, i64> {
+    if let Any::Unix(s) = any_of(fd)? {
+        let new = s.accept(fd)?;
+        let name = new.name(true).ok().flatten();
+        let fd = add_fd(Object::Unix(new), flags & 0x80800 | 2, 0);
+        write_bytes_out(address, length_at, &unix::name_bytes(name.as_deref()));
+        return Ok(fd);
+    }
     let socket = socket_of(fd)?;
     let mut stream = None;
     let limit = socket.timeouts.lock()[0];
@@ -246,6 +291,13 @@ fn accept(fd: u64, address: u64, length_at: u64, flags: u64) -> Result<i64, i64>
 }
 
 fn connect(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
+    if let Any::Unix(s) = any_of(fd)? {
+        if s.kind == unix::Kind::Datagram && user_slice(address, 2).and_then(|b| u16_at(&b, 0)) == Some(0) {
+            s.disconnect();
+            return Ok(0);
+        }
+        return s.connect(fd, &unix::read_name(address, length)?).map(|_| 0);
+    }
     let socket = socket_of(fd)?;
     if socket.datagram && user_slice(address, 2).and_then(|b| u16_at(&b, 0)) == Some(0) {
         *socket.peer.lock() = None; // AF_UNSPEC = เลิกผูกกับปลายทาง
@@ -338,6 +390,9 @@ pub fn send_bytes(fd: u64, socket: &Socket, data: &[u8], flags: u64, to: Option<
             Link::Tcp(t) => t.try_write(&data[sent..]).map(|r| r.map_or_else(|e| -error_number(e), |n| n as i64)),
             _ => Some(-ENOTCONN),
         });
+        if r == -EAGAIN {
+            socket.full.fetch_add(1, Ordering::Relaxed);
+        }
         if r < 0 {
             if sent > 0 {
                 return sent as i64;
@@ -415,20 +470,34 @@ pub fn receive_bytes(fd: u64, socket: &Socket, most: usize, flags: u64) -> Resul
 }
 
 fn send(fd: u64, address: u64, length: u64, flags: u64, to: u64, to_length: u64) -> Result<i64, i64> {
-    if let Some(Object::Pair { .. }) = object(fd) {
-        return Ok(write(fd, address, length, None));
-    }
-    let socket = socket_of(fd)?;
+    let socket = match any_of(fd)? {
+        Any::Unix(s) => {
+            let to = if to == 0 { None } else { Some(unix::read_name(to, to_length)?) };
+            let data = user_slice(address, length.min(16 << 20)).ok_or(-EFAULT)?;
+            return Ok(s.send(fd, &data, Vec::new(), flags, to, unix::Who::me()));
+        }
+        Any::Net(s) => s,
+    };
     let data = user_slice(address, length.min(1 << 20)).ok_or(-EFAULT)?.to_vec();
     let to = if to == 0 { None } else { Some(read_address(&socket, to, to_length)?) };
     Ok(send_bytes(fd, &socket, &data, flags, to))
 }
 
 fn receive(fd: u64, address: u64, length: u64, flags: u64, from: u64, from_length: u64) -> Result<i64, i64> {
-    if let Some(Object::Pair { .. }) = object(fd) {
-        return Ok(read(fd, address, length, None));
-    }
-    let socket = socket_of(fd)?;
+    let socket = match any_of(fd)? {
+        Any::Unix(s) => {
+            let length = length.min(1 << 20);
+            user_room(address, length).ok_or(-EFAULT)?;
+            let got = s.receive(fd, length as usize, flags)?;
+            close_all(got.fds.into_iter().map(Some).collect());
+            if put(address, &got.data) < 0 {
+                return Err(-EFAULT);
+            }
+            write_bytes_out(from, from_length, &unix::name_bytes(got.from.as_deref()));
+            return Ok(if flags & 0x20 != 0 { got.length } else { got.data.len() } as i64);
+        }
+        Any::Net(s) => s,
+    };
     let length = length.min(1 << 20);
     user_slice(address, length).ok_or(-EFAULT)?;
     let (data, n, name) = receive_bytes(fd, &socket, length as usize, flags)?;
@@ -450,30 +519,19 @@ fn message(fd: u64, address: u64, flags: u64, sending: bool) -> Result<i64, i64>
         return Err(-EMSGSIZE);
     }
     let parts: Vec<(u64, u64)> = user_slice(table, count * 16).ok_or(-EFAULT)?.chunks_exact(16).map(|p| (u64_at(p, 0).unwrap_or(0), u64_at(p, 8).unwrap_or(0))).collect();
-    if let Some(Object::Pair { .. }) = object(fd) {
-        return Ok(vector(fd, table, count, None, if sending { write } else { read }));
-    }
-    let socket = socket_of(fd)?;
+    let socket = match any_of(fd)? {
+        Any::Unix(s) => return unix_message(fd, &s, address, (name, name_length), &parts, (v(4), v(5)), flags, sending),
+        Any::Net(s) => s,
+    };
     if sending {
-        let mut data = Vec::new();
-        for (at, n) in parts {
-            if data.len() as u64 + n > 1 << 20 {
-                break;
-            }
-            data.extend_from_slice(&user_slice(at, n).ok_or(-EFAULT)?);
-        }
+        let data = gather(&parts)?;
         let to = if name == 0 || name_length == 0 { None } else { Some(read_address(&socket, name, name_length)?) };
         return Ok(send_bytes(fd, &socket, &data, flags, to));
     }
     let total: u64 = parts.iter().fold(0u64, |t, p| t.saturating_add(p.1)).min(1 << 20);
     let (data, n, from) = receive_bytes(fd, &socket, total as usize, flags)?;
-    let mut rest = &data[..];
-    for (at, room) in parts {
-        let k = rest.len().min(room as usize);
-        if put(at, &rest[..k]) < 0 {
-            return Err(-EFAULT);
-        }
-        rest = &rest[k..];
+    if !scatter(&parts, &data) {
+        return Err(-EFAULT);
     }
     let mut length = 0u32;
     if let (Some(from), true) = (from, name != 0) {
@@ -485,6 +543,37 @@ fn message(fd: u64, address: u64, flags: u64, sending: bool) -> Result<i64, i64>
     put(address + 40, &0u64.to_le_bytes()); // ไม่มีข้อมูลพิเศษ
     put(address + 48, &0u32.to_le_bytes());
     Ok(n)
+}
+
+// sendmsg/recvmsg ของ unix socket: แนบ fd และบอกว่าใครส่งได้ control = (ที่อยู่, ยาว) ของส่วนแนบ
+#[allow(clippy::too_many_arguments)]
+fn unix_message(fd: u64, socket: &Arc<Local>, address: u64, name: (u64, u64), parts: &[(u64, u64)], control: (u64, u64), flags: u64, sending: bool) -> Result<i64, i64> {
+    if sending {
+        let (fds, who) = unix::read_control(control.0, if control.0 == 0 { 0 } else { control.1 })?;
+        let to = if name.0 == 0 || name.1 == 0 { None } else { Some(unix::read_name(name.0, name.1)?) };
+        return Ok(socket.send(fd, &gather(parts)?, fds, flags, to, who));
+    }
+    let total = parts.iter().fold(0u64, |t, p| t.saturating_add(p.1)).min(1 << 20);
+    let got = socket.receive(fd, total as usize, flags)?;
+    if !scatter(parts, &got.data) {
+        close_all(got.fds.into_iter().map(Some).collect());
+        return Err(-EFAULT);
+    }
+    let mut out_flags = if got.length > got.data.len() { 0x20 } else { 0u32 }; // MSG_TRUNC
+    let who = got.who.filter(|_| socket.wants_who.load(Ordering::Relaxed));
+    let room = if control.0 == 0 { 0 } else { control.1.min(65536) };
+    let (used, more) = unix::write_control(control.0, room, got.fds, who, flags & 0x4000_0000 != 0)?;
+    out_flags |= more;
+    let mut length = 0u32;
+    if let (Some(from), true) = (&got.from, name.0 != 0) {
+        let b = unix::name_bytes(Some(from));
+        put(name.0, &b[..(name.1 as usize).min(b.len())]);
+        length = b.len() as u32;
+    }
+    put(address + 8, &length.to_le_bytes());
+    put(address + 40, &used.to_le_bytes());
+    put(address + 48, &out_flags.to_le_bytes());
+    Ok(if flags & 0x20 != 0 { got.length } else { got.data.len() } as i64)
 }
 
 // ส่ง/รับหลายข้อความในคำสั่งเดียว (ตัวแปลงชื่อเป็น IP ของบาง libc ใช้)
@@ -505,10 +594,11 @@ fn messages(fd: u64, table: u64, count: u64, flags: u64, sending: bool) -> Resul
 }
 
 fn shutdown(fd: u64, how: u64) -> Result<i64, i64> {
-    if let Some(Object::Pair { .. }) = object(fd) {
-        return Ok(0);
-    }
-    let socket = socket_of(fd)?;
+    let socket = match any_of(fd)? {
+        Any::Unix(_) if how > 2 => return Err(-EINVAL),
+        Any::Unix(s) => return s.shutdown(how).map(|_| 0),
+        Any::Net(s) => s,
+    };
     let link = socket.link.lock();
     let Link::Tcp(t) = &*link else { return Err(-ENOTCONN) };
     if how >= 1 {
@@ -520,15 +610,13 @@ fn shutdown(fd: u64, how: u64) -> Result<i64, i64> {
 }
 
 fn name_of(fd: u64, address: u64, length_at: u64, peer: bool) -> Result<i64, i64> {
-    if let Some(Object::Pair { .. }) = object(fd) {
-        // socketpair ไม่มีชื่อ ตอบแค่ชนิด (AF_UNIX = 1): Python ถามอย่างนี้เพื่อดูว่า fd นี้เป็น socket แบบไหน
-        let room = user_slice(length_at, 4).and_then(|b| u32_at(&b, 0)).ok_or(-EFAULT)?;
-        if put(address, &1u16.to_le_bytes()[..room.min(2) as usize]) < 0 {
-            return Err(-EFAULT);
+    let socket = match any_of(fd)? {
+        Any::Unix(s) => {
+            let name = s.name(peer)?;
+            return Ok(write_bytes_out(address, length_at, &unix::name_bytes(name.as_deref())));
         }
-        return Ok(put(length_at, &2u32.to_le_bytes()));
-    }
-    let socket = socket_of(fd)?;
+        Any::Net(s) => s,
+    };
     let names = match &*socket.link.lock() {
         Link::Tcp(t) => t.names(),
         _ => None,
@@ -550,17 +638,28 @@ fn name_of(fd: u64, address: u64, length_at: u64, peer: bool) -> Result<i64, i64
 }
 
 fn set_option(fd: u64, level: u64, option: u64, value: u64, length: u64) -> Result<i64, i64> {
-    if let Some(Object::Pair { .. }) = object(fd) {
-        return Ok(0);
-    }
-    let socket = socket_of(fd)?;
-    if level == 1 && matches!(option, 20 | 21) && length >= 16 {
+    let socket = any_of(fd)?;
+    let number = || user_slice(value, length.min(4)).and_then(|b| u32_at(&b, 0)).ok_or(-EINVAL);
+    if level == 1 && matches!(option, 20 | 21 | 66 | 67) && length >= 16 {
         // SO_RCVTIMEO / SO_SNDTIMEO: struct timeval
         let b = user_slice(value, 16).ok_or(-EFAULT)?;
         let (s, us) = (u64_at(&b, 0).unwrap_or(0), u64_at(&b, 8).unwrap_or(0));
         let t = s.saturating_mul(TIMER_HZ).saturating_add(us.saturating_mul(TIMER_HZ).div_ceil(1_000_000));
-        socket.timeouts.lock()[(option - 20) as usize] = t;
+        let which = (option % 2) as usize; // 20, 66 = รับ, 21, 67 = ส่ง
+        match &socket {
+            Any::Net(s) => s.timeouts.lock()[which] = t,
+            Any::Unix(s) => s.timeouts.lock()[which] = t,
+        }
     }
+    let socket = match socket {
+        Any::Unix(s) => {
+            if (level, option) == (1, 16) {
+                s.wants_who.store(number()? != 0, Ordering::Relaxed);
+            }
+            return if level == 1 { Ok(0) } else { Err(-EOPNOTSUPP) };
+        }
+        Any::Net(s) => s,
+    };
     if (level, option) == (41, 26) && socket.six {
         // IPV6_V6ONLY: ต้องตั้งก่อน bind
         if !matches!(&*socket.link.lock(), Link::New) || socket.local.lock().is_some() {
@@ -573,17 +672,38 @@ fn set_option(fd: u64, level: u64, option: u64, value: u64, length: u64) -> Resu
 }
 
 fn get_option(fd: u64, level: u64, option: u64, value: u64, length_at: u64) -> Result<i64, i64> {
-    let pair = matches!(object(fd), Some(Object::Pair { .. }));
-    let socket = if pair { None } else { Some(socket_of(fd)?) };
+    let socket = match any_of(fd)? {
+        Any::Unix(s) => {
+            let bytes: Vec<u8> = match (level, option) {
+                (1, 17) => s.peer_who().ok_or(-ENOTCONN)?.bytes().to_vec(), // SO_PEERCRED
+                (1, 3) => (s.kind as u32).to_le_bytes().to_vec(),
+                (1, 39) => 1u32.to_le_bytes().to_vec(),
+                (1, 7 | 8) => (unix::ROOM as u32).to_le_bytes().to_vec(),
+                (1, 16) => (s.wants_who.load(Ordering::Relaxed) as u32).to_le_bytes().to_vec(),
+                (1, 30) => (s.is_listening() as u32).to_le_bytes().to_vec(),
+                (1, 2 | 4 | 6 | 9 | 38) => alloc::vec![0; 4],
+                (1, 20 | 21 | 66 | 67) => {
+                    let t = s.timeouts.lock()[(option % 2) as usize];
+                    words(&[t / TIMER_HZ, t % TIMER_HZ * (1_000_000 / TIMER_HZ)])
+                }
+                (1, _) => return Err(-ENOPROTOOPT),
+                _ => return Err(-EOPNOTSUPP),
+            };
+            let room = user_slice(length_at, 4).and_then(|b| u32_at(&b, 0)).ok_or(-EFAULT)?;
+            let n = bytes.len().min(room as usize);
+            return if put(value, &bytes[..n]) < 0 { Err(-EFAULT) } else { Ok(put(length_at, &(n as u32).to_le_bytes())) };
+        }
+        Any::Net(s) => s,
+    };
     let answer: u32 = match (level, option) {
-        (1, 39) => socket.as_ref().map_or(1, |s| if s.six { 10 } else { 2 }), // SO_DOMAIN: AF_UNIX, AF_INET หรือ AF_INET6
-        (41, 26) => socket.as_ref().is_some_and(|s| s.only_six.load(Ordering::Relaxed)) as u32,
-        (1, 38) => socket.as_ref().map_or(0, |s| if s.datagram { 17 } else { 6 }), // SO_PROTOCOL
-        (1, 3) => 1 + socket.as_ref().is_some_and(|s| s.datagram) as u32,
-        (1, 4) => socket.as_ref().map_or(0, |s| s.error() as u32),
+        (1, 39) => if socket.six { 10 } else { 2 }, // SO_DOMAIN: AF_INET หรือ AF_INET6
+        (41, 26) => socket.only_six.load(Ordering::Relaxed) as u32,
+        (1, 38) => if socket.datagram { 17 } else { 6 }, // SO_PROTOCOL
+        (1, 3) => 1 + socket.datagram as u32,
+        (1, 4) => socket.error() as u32,
         (1, 7 | 8) => 65536,
         (1, 2) | (6, 1) => 1,
-        (1, 30) => socket.as_ref().is_some_and(|s| matches!(&*s.link.lock(), Link::Listening(_))) as u32,
+        (1, 30) => matches!(&*socket.link.lock(), Link::Listening(_)) as u32,
         (6, 2) => 1460,
         _ => 0,
     };
@@ -596,14 +716,13 @@ fn get_option(fd: u64, level: u64, option: u64, value: u64, length_at: u64) -> R
 }
 
 fn make_pair(family: u64, kind: u64, address: u64) -> i64 {
-    if family != 1 || kind & 0xF != 1 {
-        return -EOPNOTSUPP;
-    }
-    let [a, b] = [(); 2].map(|_| Arc::new(SpinLock::new(Pipe { data: Default::default() })));
-    let flags = kind & 0x80800 | 2;
-    let one = add_fd(Object::Pair { input: a.clone(), output: b.clone() }, flags, 0);
-    let two = add_fd(Object::Pair { input: b, output: a }, flags, 0);
-    if one < 0 || two < 0 {
+    let Some(k) = unix::kind_of(kind & 0xF).filter(|_| family == 1) else { return -EOPNOTSUPP };
+    let ends = Local::pair(k).map(|s| Fd::new(Object::Unix(s), kind & 0x80800 | 2));
+    let [one, two] = ends.map(|fd| install(fd, 0));
+    if two < 0 {
+        if let Some(fd) = state(|s| s.fds.get_mut(one.max(0) as usize).filter(|_| one >= 0).and_then(|f| f.take())) {
+            close_fd(fd);
+        }
         return -EMFILE;
     }
     put(address, &[(one as u32).to_le_bytes(), (two as u32).to_le_bytes()].concat())
@@ -659,29 +778,49 @@ impl Socket {
 
 // ---------- poll / select / epoll ----------
 
-const IN: u16 = 1;
-const OUT: u16 = 4;
-const FAILED: u16 = 8;
-const HANG_UP: u16 = 0x10;
+pub const IN: u16 = 1;
+pub const OUT: u16 = 4;
+pub const FAILED: u16 = 8;
+pub const HANG_UP: u16 = 0x10;
 const INVALID: u16 = 0x20;
-const PEER_ENDED: u16 = 0x2000;
+pub const PEER_ENDED: u16 = 0x2000;
 
 // ของชิ้นนี้ตอนนี้ทำอะไรได้บ้าง
 fn events(object: &Object) -> u16 {
-    let reading = |p: &Arc<SpinLock<Pipe>>| if !p.lock().data.is_empty() { IN } else if writer_open(p) { 0 } else { HANG_UP };
-    let writing = |p: &Arc<SpinLock<Pipe>>| if !reader_open(p) { FAILED } else if p.lock().data.len() < 65536 { OUT } else { 0 };
+    let reading = |p: &Arc<Pipe>| if !p.data.lock().is_empty() { IN } else { 0 } | if p.writers.load(Ordering::SeqCst) == 0 && p.opened[1].load(Ordering::SeqCst) + (p.opened[0].load(Ordering::SeqCst) == 0) as u32 > 0 { HANG_UP } else { 0 };
+    let writing = |p: &Arc<Pipe>| if p.readers.load(Ordering::SeqCst) == 0 { FAILED } else if p.data.lock().len() < PIPE_ROOM - 4095 { OUT } else { 0 };
     match object {
         Object::Terminal => OUT | if terminal_ready() { IN } else { 0 },
         Object::PipeRead(p) => reading(p),
         Object::PipeWrite(p) => writing(p),
-        Object::Pair { input, output } => reading(input) | writing(output),
+        Object::PipeBoth(p) => reading(p) & IN | writing(p) & OUT,
+        Object::Unix(s) => s.events(),
         Object::Socket(s) => s.events(),
+        Object::Timer(t) => if t.lock().rings() > 0 { IN } else { 0 },
+        Object::Signals(set) => if more::signals_waiting(set.load(Ordering::SeqCst)) { IN } else { 0 },
+        Object::Process(pid) => if more::ended(*pid) { IN } else { 0 },
         Object::Event(e) => OUT | if e.lock().0 > 0 { IN } else { 0 },
         Object::Epoll(list) => {
             let list = list.lock().clone();
-            if list.iter().any(|w| watched(w) != 0) { IN } else { 0 }
+            if list.iter().any(|w| w.fresh().0 != 0) { IN } else { 0 }
         }
         _ => IN | OUT,
+    }
+}
+
+// ของชิ้นนี้มี "ข่าว" ไปแล้วกี่เรื่อง: (มีของเข้ามากี่ครั้ง, เขียนแล้วเต็มกี่ครั้ง) None = ไม่ได้นับ
+fn news(object: &Object) -> Option<(u32, u32)> {
+    let pipe = |p: &Arc<Pipe>| Some((p.arrived.load(Ordering::Relaxed), p.full.load(Ordering::Relaxed)));
+    match object {
+        Object::PipeRead(p) | Object::PipeWrite(p) | Object::PipeBoth(p) => pipe(p),
+        Object::Unix(s) => Some((s.arrived.load(Ordering::Relaxed), s.full.load(Ordering::Relaxed))),
+        Object::Event(e) => Some((e.lock().2, 0)),
+        Object::Timer(t) => { let t = t.lock(); Some((t.set.wrapping_add(t.rings() as u32), 0)) }
+        Object::Socket(s) => match &*s.link.lock() {
+            Link::Tcp(t) => Some((t.arrived(), s.full.load(Ordering::Relaxed))),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -702,9 +841,21 @@ fn wait_for_any(list: &mut [(i32, u16, u16)], end: u64) -> i64 {
         if ready > 0 || ticks() >= end {
             return ready;
         }
-        if let Err(e) = wait(seen, end) {
+        // นาฬิกา (timerfd) ไม่มีใครปลุก: ตื่นเองตอนมันดัง
+        let alarm = list.iter().filter(|e| e.0 >= 0).filter_map(|e| object(e.0 as u64)).map(|o| wake_at(&o)).min().unwrap_or(u64::MAX);
+        if let Err(e) = wait(seen, end.min(alarm)) {
             return e;
         }
+    }
+}
+
+fn wake_at(o: &Object) -> u64 {
+    match o {
+        Object::Epoll(list) => {
+            let list = list.lock().clone();
+            list.iter().filter_map(|w| object(w.fd as u64)).map(|o| more::wake_at(&o)).min().unwrap_or(u64::MAX)
+        }
+        o => more::wake_at(o),
     }
 }
 
@@ -801,15 +952,35 @@ fn select(count: u64, sets: [u64; 3], end: u64) -> i64 {
 #[derive(Clone, Copy)]
 pub struct Watch {
     fd: i32,
-    events: u32, // บิต 30 = แจ้งครั้งเดียวแล้วพัก, บิต 31 (edge) เราแจ้งซ้ำจนกว่าจะทำ ซึ่งโปรแกรมรับได้
+    events: u32, // บิต 30 = แจ้งครั้งเดียวแล้วพัก, บิต 31 = แบบ edge: แจ้งเฉพาะเมื่อมีอะไรใหม่
     data: u64,
+    told: u16,        // แบบ edge: แจ้งอะไรไปแล้วบ้าง
+    news: (u32, u32), // และตอนนั้นมีข่าวไปกี่เรื่อง
 }
 
-fn watched(w: &Watch) -> u16 {
-    if w.events & 0xFFFF == 0 {
-        return 0;
+impl Watch {
+    // (ควรแจ้งอะไรตอนนี้, ที่พร้อมอยู่ทั้งหมด, เลขข่าว)
+    // แบบธรรมดา (level) แจ้งทุกครั้งที่ถามจนกว่าจะหมด แบบ edge แจ้งเมื่อเพิ่งพร้อม หรือพร้อมอยู่แล้วแต่มีของมาเพิ่ม
+    // โปรแกรมที่ใช้ edge ขอ "เขียนได้" ทิ้งไว้ตลอด ถ้าแจ้งซ้ำเรื่อย ๆ มันจะวนไม่ได้หลับ
+    fn fresh(&self) -> (u16, u16, (u32, u32)) {
+        const NONE: (u16, u16, (u32, u32)) = (0, 0, (0, 0));
+        if self.events & 0xFFFF == 0 {
+            return NONE;
+        }
+        let Some(o) = object(self.fd as u64) else { return NONE };
+        let nested = matches!(o, Object::Epoll(_));
+        let count = if self.events & 1 << 31 != 0 && !nested { news(&o) } else { None }; // อ่านก่อนดูสถานะ: พลาดข่าวไม่ได้ แจ้งเกินได้
+        let ready = events(&o) & (self.events as u16 | FAILED | HANG_UP);
+        let Some(count) = count else { return (ready, ready, (0, 0)) };
+        let mut fresh = ready & !self.told;
+        if count.0 != self.news.0 {
+            fresh |= ready & (IN | PEER_ENDED | HANG_UP | FAILED);
+        }
+        if count.1 != self.news.1 {
+            fresh |= ready & OUT;
+        }
+        (if fresh != 0 { ready } else { 0 }, ready, count)
     }
-    object(w.fd as u64).map_or(0, |o| if matches!(o, Object::Epoll(_)) { 0 } else { events(&o) & (w.events as u16 | FAILED | HANG_UP) })
 }
 
 fn epoll_control(epoll: u64, operation: u64, fd: u64, event: u64) -> i64 {
@@ -828,7 +999,7 @@ fn epoll_control(epoll: u64, operation: u64, fd: u64, event: u64) -> i64 {
     } else {
         // struct epoll_event บน x86-64 ยาว 12 ไบต์: events, data
         let Some(b) = user_slice(event, 12) else { return -EFAULT };
-        Some(Watch { fd: fd as i32, events: u32_at(&b, 0).unwrap_or(0), data: u64_at(&b, 4).unwrap_or(0) })
+        Some(Watch { fd: fd as i32, events: u32_at(&b, 0).unwrap_or(0), data: u64_at(&b, 4).unwrap_or(0), told: 0, news: (0, 0) })
     };
     let result = {
         let mut list = list.lock();
@@ -871,19 +1042,36 @@ fn epoll_wait(epoll: u64, out: u64, most: u64, end: u64) -> i64 {
         let watches = list.lock().clone();
         let mut bytes = Vec::new();
         let mut hits = Vec::new();
+        let mut alarm = u64::MAX;
+        let mut quiet = Vec::new(); // แบบ edge ที่เลิกพร้อมแล้ว: ครั้งหน้าที่พร้อมถือว่าใหม่
         for w in &watches {
-            let e = watched(w);
+            let (e, ready, count) = w.fresh();
             if e != 0 && hits.len() < most as usize {
                 bytes.extend_from_slice(&(e as u32).to_le_bytes());
                 bytes.extend_from_slice(&w.data.to_le_bytes());
-                hits.push(w.fd);
+                hits.push((w.fd, e, count));
+            } else if w.told & !ready != 0 {
+                quiet.push((w.fd, ready));
+            }
+            if e == 0 {
+                alarm = alarm.min(object(w.fd as u64).map_or(u64::MAX, |o| wake_at(&o)));
+            }
+        }
+        if !quiet.is_empty() {
+            for w in list.lock().iter_mut() {
+                if let Some((_, ready)) = quiet.iter().find(|q| q.0 == w.fd) {
+                    w.told &= ready;
+                }
             }
         }
         if !hits.is_empty() {
             let mut list = list.lock();
             // หมุนตัวที่แจ้งแล้วไปท้ายแถว: fd ที่พร้อมตลอดไม่บังตัวอื่น
-            let (told, mut rest): (Vec<Watch>, Vec<Watch>) = list.drain(..).partition(|w| hits.contains(&w.fd));
+            let (told, mut rest): (Vec<Watch>, Vec<Watch>) = list.drain(..).partition(|w| hits.iter().any(|h| h.0 == w.fd));
             rest.extend(told.into_iter().map(|mut w| {
+                if let Some(&(_, e, count)) = hits.iter().find(|h| h.0 == w.fd) {
+                    (w.told, w.news) = (e, count);
+                }
                 if w.events & 1 << 30 != 0 {
                     w.events &= !0xFFFF;
                 }
@@ -896,7 +1084,7 @@ fn epoll_wait(epoll: u64, out: u64, most: u64, end: u64) -> i64 {
         if ticks() >= end {
             return 0;
         }
-        if let Err(e) = wait(seen, end) {
+        if let Err(e) = wait(seen, end.min(alarm)) {
             return e;
         }
     }
@@ -905,7 +1093,7 @@ fn epoll_wait(epoll: u64, out: u64, most: u64, end: u64) -> i64 {
 // fd ถูกปิด: epoll ทุกตัวของโปรแกรมนี้เลิกเฝ้า (เลข fd เดิมอาจถูกใช้กับอย่างอื่นต่อ)
 pub fn forget_fd(fd: u64) {
     let lists: Vec<_> = state(|s| {
-        s.fds.iter().flatten().filter_map(|f| if let Object::Epoll(l) = &f.object { Some(l.clone()) } else { None }).collect()
+        s.fds.iter().flatten().filter_map(|f| if let Object::Epoll(l) = &f.object.0 { Some(l.clone()) } else { None }).collect()
     });
     for list in lists {
         list.lock().retain(|w| w.fd != fd as i32);
@@ -913,7 +1101,7 @@ pub fn forget_fd(fd: u64) {
 }
 
 // eventfd: ตัวนับที่ปลุกคนรอได้ (ค่า, แบบลดทีละหนึ่ง)
-pub fn event_read(fd: u64, event: &SpinLock<(u64, bool)>) -> Result<u64, i64> {
+pub fn event_read(fd: u64, event: &SpinLock<(u64, bool, u32)>) -> Result<u64, i64> {
     let mut value = 0;
     let r = until_ready(!nonblocking(fd), 0, || {
         let mut e = event.lock();
@@ -960,9 +1148,13 @@ pub fn handle(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Op
         233 => epoll_control(a, b, c, d),
         232 => epoll_wait(a, b, c, deadline(d as i32 as i64)),
         281 => masked(e, || epoll_wait(a, b, c, deadline(d as i32 as i64))),
+        441 => match until(d, 1_000_000_000) {
+            Ok(end) => masked(e, || epoll_wait(a, b, c, end)),
+            Err(e) => e,
+        },
         284 | 290 => {
             let flags = if number == 290 { b } else { 0 };
-            add_fd(Object::Event(Arc::new(SpinLock::new((a as u32 as u64, flags & 1 != 0)))), flags & 0x80800 | 2, 0)
+            add_fd(Object::Event(Arc::new(SpinLock::new((a as u32 as u64, flags & 1 != 0, 0)))), flags & 0x80800 | 2, 0)
         }
         41 => open_socket(a, b, c),
         42 => flat(connect(a, b, c)),

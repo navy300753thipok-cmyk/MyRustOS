@@ -1689,6 +1689,16 @@ impl TcpStream {
         .unwrap_or(Ready { readable: true, writable: true, ended: true, closed: true, ..Ready::default() })
     }
 
+    // เลขที่เปลี่ยนทุกครั้งที่มีของเข้ามา (รวมการบอกว่าจบสาย)
+    pub fn arrived(&self) -> u32 {
+        with_stack(|s| {
+            let k = &s.sockets[s.socket(self.id)?];
+            Some(k.rcv_nxt.wrapping_add((k.state == TcpState::Closed) as u32))
+        })
+        .flatten()
+        .unwrap_or(0)
+    }
+
     // (ฝั่งเรา, ฝั่งโน้น)
     pub fn names(&self) -> Option<((Ip, u16), (Ip, u16))> {
         with_stack(|s| {

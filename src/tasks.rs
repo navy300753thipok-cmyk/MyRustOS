@@ -135,6 +135,7 @@ struct Slot {
     group_end: Option<GroupEnd>,
     on_core: bool,
     nice: i8,   // -20 (สำคัญสุด) ถึง 19 (หลีกทางให้ทุกคน) งานลูกได้ค่าเดียวกับคนสร้าง
+    spent: u64, // เวลา CPU ที่ใช้ไปจริง ไม่ถ่วง (รอบนาฬิกา TSC)
     used: u64,  // เวลา CPU ที่ใช้ไป ถ่วงน้ำหนักด้วย nice แล้ว (หน่วย = รอบนาฬิกา TSC)
     waits_for: u64, // กำลังรอกุญแจที่งานซึ่งใช้ stack นี้ถืออยู่ (0 = ไม่ได้รอ)
     realtime: bool, // งานที่ช้าไม่ได้ (เสียง): ตื่นแล้วได้ CPU ก่อนงานเบื้องหลังอื่น
@@ -173,6 +174,7 @@ impl Slot {
         group_end: None,
         on_core: false,
         nice: 0,
+        spent: 0,
         used: 0,
         waits_for: 0,
         realtime: false,
@@ -538,7 +540,7 @@ pub fn spawn(name: &str, killable: bool, job: impl FnOnce() -> String + Send + '
         let cred = s.slots[s.current()].cred; // งานใหม่ทำในนามของคนที่สร้างมัน
         let (nice, used) = (s.slots[s.current()].nice, s.floor);
         let slot = &mut s.slots[free];
-        (slot.nice, slot.used, slot.waits_for) = (nice, used, 0);
+        (slot.nice, slot.used, slot.spent, slot.waits_for) = (nice, used, 0, 0);
         slot.id = id;
         slot.cred = cred;
         set_name(&mut slot.name, name);
@@ -713,7 +715,7 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
         s.next_id += 1;
         let (nice, used) = (s.slots[s.current()].nice, s.floor);
         let slot = &mut s.slots[free];
-        (slot.nice, slot.used, slot.waits_for) = (nice, used, 0);
+        (slot.nice, slot.used, slot.spent, slot.waits_for) = (nice, used, 0, 0);
         slot.id = id;
         slot.cred = cred;
         slot.name = name;
@@ -752,7 +754,8 @@ pub fn clone_thread(mut context: Context, fs_base: u64, clear_tid: u64, write_id
 }
 
 // โปรแกรมใหม่ที่เริ่มจากสถานะที่ให้มา (fork ของ Linux): มีหน่วยความจำและหมายเลขของตัวเอง ไม่ใช่ thread
-pub fn spawn_process(mut context: Context, space: Arc<crate::vm::Space>, fs_base: u64) -> Result<u32, ThreadError> {
+// id จาก reserve_id
+pub fn spawn_process(id: u32, mut context: Context, space: Arc<crate::vm::Space>, fs_base: u64) -> Result<(), ThreadError> {
     if crate::heap::free_bytes() < crate::process::KERNEL_RESERVE + USER_STACK {
         return Err(ThreadError::NoMemory);
     }
@@ -762,18 +765,16 @@ pub fn spawn_process(mut context: Context, space: Arc<crate::vm::Space>, fs_base
     let now = crate::pic::ticks();
     let cr3 = space.cr3;
     let mut space = Some(space);
-    let id = with(|s| {
+    let done = with(|s| {
         let me = s.current();
         if s.slots[me].stop {
             return None;
         }
         let free = s.free_slot()?;
         let (name, cred) = (s.slots[me].name, s.slots[me].cred);
-        let id = s.next_id;
-        s.next_id += 1;
         let (nice, used) = (s.slots[s.current()].nice, s.floor);
         let slot = &mut s.slots[free];
-        (slot.nice, slot.used, slot.waits_for) = (nice, used, 0);
+        (slot.nice, slot.used, slot.spent, slot.waits_for) = (nice, used, 0, 0);
         slot.id = id;
         slot.process = id;
         slot.cred = cred;
@@ -800,12 +801,12 @@ pub fn spawn_process(mut context: Context, space: Arc<crate::vm::Space>, fs_base
         slot.group_end = None;
         slot.state = State::Ready;
         s.kick(1);
-        Some(id)
+        Some(())
     });
-    if id.is_none() {
+    if done.is_none() {
         free_stack(stack, USER_STACK);
     }
-    id.ok_or(ThreadError::Full)
+    done.ok_or(ThreadError::Full)
 }
 
 // exec: โปรแกรมนี้เปลี่ยนไปใช้หน่วยความจำชุดใหม่ คืนชุดเก่าให้คนเรียกทิ้งเอง (ห้ามคืน heap ขณะถือตารางงาน)
@@ -838,6 +839,38 @@ pub fn rename(name: &str) {
         let me = s.current();
         s.slots[me].name = short;
     });
+}
+
+// จองหมายเลขให้โปรแกรมที่กำลังจะสร้าง
+pub fn reserve_id() -> u32 {
+    with(|s| {
+        s.next_id += 1;
+        s.next_id - 1
+    })
+}
+
+// ชื่อของงานที่เรียกอยู่
+pub fn name() -> String {
+    let name = with(|s| s.slots[s.current()].name);
+    String::from(name.as_str())
+}
+
+pub fn current_core() -> usize {
+    with(|_| cpu_id())
+}
+
+// เวลา CPU ที่โปรแกรมนี้ใช้ไป รวมทุก thread (นาโนวินาที)
+pub fn cpu_time(process: u32) -> u64 {
+    crate::pic::cycles_to_nanoseconds(with(|s| {
+        let me = s.current();
+        let running = tsc().wrapping_sub(s.cores[cpu_id()].since);
+        s.slots[..s.top].iter().filter(|t| t.process == process && t.state != State::Free).map(|t| t.spent).sum::<u64>() + if s.slots[me].process == process { running } else { 0 }
+    }))
+}
+
+// ของ thread ที่เรียกอยู่ตัวเดียว
+pub fn thread_time() -> u64 {
+    crate::pic::cycles_to_nanoseconds(with(|s| s.slots[s.current()].spent + tsc().wrapping_sub(s.cores[cpu_id()].since)))
 }
 
 // งานนี้ยังทำอยู่ไหม (จบแล้วหรือไม่มี = false)
@@ -1420,6 +1453,7 @@ pub fn reap() {
     let mut stacks: Vec<(*mut u8, usize)> = Vec::with_capacity(count);
     let mut results: Vec<Option<String>> = Vec::with_capacity(count);
     let mut spaces: Vec<Option<Arc<crate::vm::Space>>> = Vec::with_capacity(count);
+    let mut times: Vec<(u32, u64)> = Vec::with_capacity(count); // เวลา CPU ของ thread ที่จบ: ยกให้ thread แรกของโปรแกรม
     with(|s| {
         for slot in s.slots[..s.top].iter_mut() {
             if stacks.len() == count {
@@ -1433,10 +1467,18 @@ pub fn reap() {
                 stacks.push((core::mem::replace(&mut slot.stack, core::ptr::null_mut()), slot.stack_size));
                 spaces.push(slot.space.take()); // หน่วยความจำของโปรแกรม: คืนนอก with (ห้ามแตะ heap ตอนปิด interrupt)
                 slot.cr3 = 0;
+                if slot.process != slot.id && slot.process != 0 {
+                    times.push((slot.process, core::mem::take(&mut slot.spent)));
+                }
                 if slot.detached {
                     results.push(slot.result.take());
                     slot.state = State::Free;
                 }
+            }
+        }
+        for &(process, spent) in &times {
+            if let Some(first) = s.slots[..s.top].iter_mut().find(|t| t.id == process) {
+                first.spent += spent;
             }
         }
         while s.top > 1 && s.slots[s.top - 1].state == State::Free {
@@ -1563,6 +1605,7 @@ fn schedule(s: &mut Scheduler, cpu: usize, frame: &mut InterruptFrame, fx: *mut 
     s.cores[cpu].since = clock;
     if me < MAX_TASKS {
         s.slots[me].used = s.used(me) + spent * 1024 / s.weight(me);
+        s.slots[me].spent += spent;
     }
     if cpu == 0 && event == Event::Timer {
         let tick = clock.wrapping_sub(s.tick_tsc);

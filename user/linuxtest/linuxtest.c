@@ -116,6 +116,238 @@ static void wide(void *arg) {
     __atomic_add_fetch(&wide_ok, 1, __ATOMIC_SEQ_CST);
 }
 
+/* unix sockets: programs on this machine talking to each other */
+typedef struct { void *name; u32 name_length; struct { void *p; u64 n; } *parts; u64 count; void *control; u64 control_length; u32 flags; } Message;
+typedef struct { u16 family; char path[108]; } Name;
+static long send_fds(long s, const char *text, u64 n, int *fds, int count) {
+    struct { u64 n; u32 level, type; int fds[8]; } c = {16 + 4 * count, 1, 1, {0}};
+    for (int i = 0; i < count; i++) c.fds[i] = fds[i];
+    struct { void *p; u64 n; } part = {(void *)text, n};
+    Message m = {0, 0, (void *)&part, 1, count ? &c : 0, count ? 16 + 4 * count : 0, 0};
+    return S3(46, s, &m, 0);
+}
+static struct { u64 n; u32 level, type; int fds[8]; } got_control;
+static u32 got_flags;
+static long receive_fds(long s, char *out, u64 n, int flags) {
+    struct { void *p; u64 n; } part = {out, n};
+    memset(&got_control, 0, sizeof got_control);
+    Message m = {0, 0, (void *)&part, 1, &got_control, sizeof got_control, 0};
+    long r = S3(47, s, &m, flags);
+    got_flags = m.flags;
+    return r;
+}
+static void unix_tests(void) {
+    int two[2], back[2];
+    char text[300];
+    check("socketpair, both ways", S4(53, 1, 1, 0, two) == 0 && S3(1, two[0], "ping", 4) == 4 && S3(0, two[1], text, 99) == 4 && text[3] == 'g' && S3(1, two[1], "ok", 2) == 2 && S3(0, two[0], text, 99) == 2 && text[0] == 'o', 0);
+    /* a child sends us an open file and the end of a pipe */
+    long pid = S0(57);
+    if (pid == 0) {
+        int ends[2];
+        S1(22, ends);
+        long f = S3(2, "passed.txt", 0x242, 0600);
+        S3(1, f, "from the child", 14); S3(8, f, 5, 0);
+        int both[2] = {f, ends[0]};
+        long r = send_fds(two[1], "x", 1, both, 2);
+        S1(3, ends[0]); S3(1, ends[1], "pipe too", 8);
+        S1(231, r == 1 ? 0 : 1);
+    }
+    long n = receive_fds(two[0], text, 9, 0x40000000);
+    int f = got_control.fds[0], p = got_control.fds[1];
+    check("a child passes two open files to us", n == 1 && status_of(pid) == 0 && got_control.n == 24 && got_control.type == 1 && S3(0, f, text, 99) == 9 && text[4] == 'c' && S3(72, f, 1, 0) == 1, got_control.n);
+    check("the pipe that travelled still has its data", S3(0, p, text, 99) == 8 && text[5] == 't' && S3(0, p, text, 99) == 0, 0);
+    S1(3, f); S1(3, p); S1(87, "passed.txt");
+    u32 who[3], size = 12;
+    check("SO_PEERCRED tells who is there", S6(55, two[0], 1, 17, who, &size, 0) == 0 && who[0] == S0(39) && who[1] == S0(102) && size == 12, who[0]);
+    S1(3, two[1]);
+    check("the other end closed: the end, then EPIPE", S3(0, two[0], text, 9) == 0 && S6(44, two[0], "x", 1, 0x4000, 0, 0) == -32, 0);
+    S1(3, two[0]);
+    /* a server with a name in the file system, and one with a name that is no file */
+    for (int round = 0; round < 2; round++) {
+        Name a = {1, "lt.sock"};
+        if (round) { memset(a.path, 0, 108); memcpy(a.path + 1, "lt-abstract", 11); }
+        long size_of = round ? 14 : 10, server = S3(41, 1, 1, 0);
+        int fine = S3(49, server, &a, size_of) == 0 && S2(50, server, 5) == 0;
+        if (!round) { struct { u64 dev, ino, nlink; u32 mode; u64 rest[20]; } st; fine = fine && S2(4, "lt.sock", &st) == 0 && (st.mode & 0170000) == 0140000 && S3(2, "lt.sock", 2, 0) == -6; }
+        long other = S3(41, 1, 1, 0);
+        fine = fine && S3(49, other, &a, size_of) == -98;
+        S1(3, other);
+        pid = S0(57);
+        if (pid == 0) {
+            long c = S3(41, 1, 1, 0);
+            if (S3(42, c, &a, size_of) != 0) S1(231, 1);
+            static char big[300000];
+            for (int i = 0; i < 300000; i++) big[i] = (char)(i * 7);
+            long at = 0;
+            while (at < 300000) { long k = S3(1, c, big + at, 300000 - at); if (k <= 0) S1(231, 2); at += k; }
+            S2(48, c, 1);
+            S1(231, S3(0, c, big, 9) == 4 ? 0 : 3);
+        }
+        long c = S3(43, server, 0, 0), total = 0, good = 1, k;
+        static char in[70000];
+        while ((k = S3(0, c, in, 70000)) > 0) { for (long i = 0; i < k; i++) good &= in[i] == (char)((total + i) * 7); total += k; }
+        S3(1, c, "done", 4);
+        fine = fine && total == 300000 && good && status_of(pid) == 0;
+        S1(3, c); S1(3, server);
+        long late = S3(41, 1, 1, 0);
+        fine = fine && S3(42, late, &a, size_of) == -111;
+        S1(3, late);
+        check(round ? "a server without a file name (abstract)" : "a server with a file name", fine, total);
+    }
+    S1(87, "lt.sock");
+    /* messages keep their edges */
+    S4(53, 1, 5, 0, two);
+    S3(1, two[0], "one", 3); S3(1, two[0], "three", 5);
+    long a1 = receive_fds(two[1], text, 2, 0), cut = got_flags & 0x20, a2 = S3(0, two[1], text, 99);
+    check("SEQPACKET keeps the messages apart", a1 == 2 && cut && a2 == 5 && text[0] == 't', a2);
+    S1(3, two[0]); S1(3, two[1]);
+    Name d1 = {1, {0, 'd', '1'}}, d2 = {1, {0, 'd', '2'}}, from; u32 from_size = sizeof from;
+    long s1 = S3(41, 1, 2, 0), s2 = S3(41, 1, 0x802, 0);
+    S3(49, s1, &d1, 5); S3(49, s2, &d2, 5);
+    check("DGRAM with names", S6(44, s1, "hi", 2, 0, &d2, 5) == 2 && S6(45, s2, text, 99, 0, &from, &from_size) == 2 && from_size == 5 && from.path[2] == '1' && S3(0, s2, text, 9) == -11, from_size);
+    S1(3, s1); S1(3, s2);
+    /* a socket sent into itself must not stay forever: 300 rounds with 200 KB each */
+    for (int i = 0; i < 300; i++) {
+        static char fill[100000];
+        S4(53, 1, 0x801, 0, two); S4(53, 1, 0x801, 0, back);
+        S3(1, two[0], fill, 100000); S3(1, back[0], fill, 100000);
+        send_fds(two[0], "x", 1, back, 2); send_fds(back[0], "x", 1, two, 2);
+        S1(3, two[0]); S1(3, two[1]); S1(3, back[0]); S1(3, back[1]);
+    }
+    check("sockets inside each other", S4(53, 1, 1, 0, two) == 0 && two[0] < 20, two[0]);
+    S1(3, two[0]); S1(3, two[1]);
+    /* memfd: seal it, hand it over, both see one memory */
+    long m = S2(319, "shared", 2);
+    S2(77, m, 8192);
+    char *mine = (char *)S6(9, 0, 8192, 3, 1, m, 0);
+    mine[5000] = 'M';
+    int sealed = S3(72, m, 1033, 2 | 4) == 0 && S3(72, m, 1034, 0) == 6 && S2(77, m, 100) == -1 && S2(77, m, 10000) == -1 && S3(72, m, 1033, 8) == -16;
+    S4(53, 1, 1, 0, two);
+    pid = S0(57);
+    if (pid == 0) {
+        receive_fds(two[1], text, 9, 0);
+        char *theirs = (char *)S6(9, 0, 8192, 3, 1, got_control.fds[0], 0);
+        int ok = (long)theirs > 0 && theirs[5000] == 'M';
+        theirs[0] = 'W';
+        S1(231, ok ? 0 : 1);
+    }
+    int mm = m;
+    send_fds(two[0], "m", 1, &mm, 1);
+    check("a sealed memfd is one memory for two programs", sealed && status_of(pid) == 0 && mine[0] == 'W', sealed);
+    S2(11, mine, 8192);
+    check("no more writing after F_SEAL_WRITE", S3(72, m, 1033, 8) == 0 && S3(1, m, "x", 1) == -1 && S6(9, 0, 4096, 3, 1, m, 0) == -1, 0);
+    S1(3, m); S1(3, two[0]); S1(3, two[1]);
+}
+
+/* the other kinds of descriptors, and system calls that programs of ordinary Linux distributions use */
+static void fd_tests(void) {
+    char text[400];
+    u64 n = 0, t1[2], t2[2];
+    u32 event[3];
+    long ep = S1(291, 0), timer = S2(283, 1, 0x800);
+    u64 when[4] = {0, 30000000, 0, 45000000};
+    event[0] = 1; event[1] = 77; event[2] = 0;
+    S4(233, ep, 1, timer, event);
+    S2(228, 1, t1);
+    check("timerfd is quiet until its time", S3(0, timer, &n, 8) == -11 && S4(286, timer, 0, when, 0) == 0 && S4(232, ep, event, 1, 0) == 0, 0);
+    long r = S4(232, ep, event, 1, 1000);
+    S2(228, 1, t2);
+    long ms = (long)(t2[0] - t1[0]) * 1000 + ((long)t2[1] - (long)t1[1]) / 1000000;
+    check("timerfd wakes epoll", r == 1 && event[1] == 77 && ms >= 44 && ms < 100 && S3(0, timer, &n, 8) == 8 && n >= 1, ms);
+    u64 nap[2] = {0, 100000000};
+    S2(35, nap, 0);
+    check("timerfd counts the rings nobody read", S3(0, timer, &n, 8) == 8 && n >= 2 && n <= 5, n);
+    S1(3, timer);
+    /* edge triggered epoll: told once, told again when there is more */
+    int ends[2];
+    S2(293, ends, 0x800);
+    event[0] = 1 | 1u << 31; S4(233, ep, 1, ends[0], event);
+    event[0] = 4 | 1u << 31; S4(233, ep, 1, ends[1], event);
+    long first = S4(232, ep, event, 1, 0), again = S4(232, ep, event, 1, 0);
+    S3(1, ends[1], "a", 1);
+    long came = S4(232, ep, event, 1, 100), quiet = S4(232, ep, event, 1, 0);
+    S3(1, ends[1], "b", 1);
+    long more = S4(232, ep, event, 1, 100);
+    check("epoll edge: once for each thing that happens", first == 1 && again == 0 && came == 1 && quiet == 0 && more == 1, first * 10000 + again * 1000 + came * 100 + quiet * 10 + more);
+    while (S3(1, ends[1], text, 400) > 0) ;
+    long full = S4(232, ep, event, 1, 0) >= 0 && S4(232, ep, event, 1, 0) == 0;
+    static char drain[70000];
+    S3(0, ends[0], drain, 70000);
+    check("epoll edge: there is room again", full && S4(232, ep, event, 1, 0) == 1 && event[0] == 4, event[0]);
+    S1(3, ends[0]); S1(3, ends[1]); S1(3, ep);
+    /* signals as a file */
+    u64 set = 1 << 9 | 1 << 16, old;
+    S4(14, 0, &set, &old, 8);
+    long sfd = S4(289, -1, &set, 8, 0x800);
+    int none = S3(0, sfd, text, 400) == -11;
+    S2(62, S0(39), 10);
+    check("signalfd reads a signal", none && S3(0, sfd, text, 400) == 128 && text[0] == 10 && *(u32 *)(text + 12) == S0(39), text[0]);
+    long pid = S0(57);
+    if (pid == 0) S1(231, 9);
+    u32 info[32]; u64 second[2] = {1, 0};
+    long got = S4(128, &set, info, second, 8);
+    check("sigtimedwait gets SIGCHLD with its sender", got == 17 && info[4] == pid && info[6] == 9 && info[2] == 1, got);
+    check("waitid", S6(247, 1, pid, info, 4 | 0x1000000, 0, 0) == 0 && info[4] == pid && status_of(pid) == 9 << 8 && S4(128, &set, 0, nap, 8) == -11, info[4]);
+    S1(3, sfd); S4(14, 2, &old, 0, 8);
+    pid = S0(57);
+    if (pid == 0) { S2(35, nap, 0); S1(231, 0); }
+    long pfd = S2(434, pid, 0);
+    struct { int fd; u16 want, got; } ask = {pfd, 1, 0};
+    int early = S3(7, &ask, 1, 0) == 0;
+    check("pidfd tells when a program ends", pfd > 0 && early && S3(7, &ask, 1, 2000) == 1 && S4(424, pfd, 0, 0, 0) == -3 && status_of(pid) == 0, early);
+    S1(3, pfd);
+    /* vfork: the child uses our memory until it ends */
+    static volatile int shared, spins; /* the child has another stack: nothing on ours can be reached the usual way */
+    shared = 1;
+    pid = sys(56, 0x100 | 0x4000 | 17, (long)(text + 384) & -16, 0, 0, 0, 0);
+    if (pid == 0) { for (spins = 0; spins < 100000; spins++) __asm__ volatile("pause"); shared = 2; S1(231, 0); }
+    check("vfork shares memory and waits", pid > 0 && shared == 2 && status_of(pid) == 0, shared);
+    u32 child_id = 0;
+    pid = sys(56, 0x1000000 | 17, 0, 0, (long)&child_id, 0, 0);
+    if (pid == 0) S1(231, child_id == S0(39) ? 0 : 1);
+    check("clone writes the child's number in the child", status_of(pid) == 0 && child_id == 0, child_id);
+    /* named pipes */
+    check("mkfifo", S3(133, "lt.fifo", 0010600, 0) == 0 && S3(133, "lt.fifo", 0010600, 0) == -17 && S3(2, "lt.fifo", 0x801, 0) == -6, 0);
+    pid = S0(57);
+    if (pid == 0) { long w = S3(2, "lt.fifo", 1, 0); S3(1, w, "through a name", 14); S1(231, 0); }
+    long in = S3(2, "lt.fifo", 0, 0);
+    check("two programs meet at a named pipe", in > 0 && S3(0, in, text, 99) == 14 && text[10] == 'n' && S3(0, in, text, 99) == 0 && status_of(pid) == 0, in);
+    S1(3, in); S1(87, "lt.fifo");
+    /* files */
+    long a = S3(2, "lt.a", 0x242, 0600), b = S3(2, "lt.b", 0x242, 0600);
+    for (int i = 0; i < 1000; i++) S3(1, a, "0123456789", 10);
+    u64 at = 5;
+    check("sendfile", S4(40, b, a, &at, 9000) == 9000 && at == 9005 && S3(8, b, 0, 1) == 9000 && S4(17, b, text, 5, 0) == 5 && text[0] == '5', at);
+    S3(8, a, 0, 0);
+    check("copy_file_range", S6(326, a, 0, b, 0, 100000, 0) == 10000 && S3(8, b, 0, 1) == 19000 && S6(326, a, 0, b, 0, 9, 0) == 0, 0);
+    check("fallocate grows and punches holes", S4(285, b, 0, 0, 50000) == 0 && S3(8, b, 0, 2) == 50000 && S4(285, b, 3, 9000, 10) == 0 && S4(17, b, text, 12, 8999) == 12 && text[0] && !text[1] && !text[10] && text[11], 0);
+    S1(87, "lt.a"); S1(87, "lt.b");
+    long high = S3(72, a, 0, 600);
+    check("close_range", high == 600 && S3(436, 500, 700, 4) == 0 && S3(72, high, 1, 0) == 1 && S3(436, 500, 700, 0) == 0 && S3(72, high, 1, 0) == -9, high);
+    long copy = S1(32, a);
+    S3(72, a, 4, 0x800);
+    check("dup shares the flags", (S3(72, copy, 3, 0) & 0x800) != 0, S3(72, copy, 3, 0));
+    S1(3, a); S1(3, b); S1(3, copy);
+    /* limits, names, times */
+    u64 limit[2] = {0, 0}, lower[2] = {40, 4096};
+    S2(97, 7, limit);
+    int set_ok = S2(160, 7, lower) == 0;
+    long many = 0, last = 0;
+    while ((last = S1(32, 0)) >= 0) many++;
+    S3(436, 3, 100, 0);
+    S2(160, 7, limit);
+    check("RLIMIT_NOFILE is kept", set_ok && last == -24 && many < 40 && many > 20, many);
+    char name[16] = {0};
+    check("prctl names a thread, and never claims a sandbox", S2(157, 15, "renamed") == 0 && S2(157, 16, name) == 0 && same(name, "renamed") && S3(157, 22, 2, 0) == -22 && S1(272, 0x10000000) == -1, 0);
+    S2(228, 1, t1);
+    int steps = 0;
+    for (int i = 0; i < 2000; i++) { S2(228, 1, t2); if (t2[0] < t1[0] || (t2[0] == t1[0] && t2[1] < t1[1])) { steps = -1; break; } if (t2[1] != t1[1]) steps++; memcpy(t1, t2, 16); }
+    check("the clock is finer than a microsecond and never goes back", steps > 1500, steps);
+    u64 used[18];
+    for (volatile int i = 0; i < 30000000; i++) ;
+    check("getrusage", S2(98, 0, used) == 0 && used[0] * 1000000 + used[1] > 5000, used[1]);
+}
+
 static void thread_tests(void) {
     static Thread t[8];
     u64 nap[2] = {0, 50000000};
@@ -644,6 +876,8 @@ __attribute__((used)) static void start(u64 *sp) {
         check("the stack grows and shrinks in four programs at once", good == 4, good);
     }
     thread_tests();
+    unix_tests();
+    fd_tests();
     memory_tests();
     lock_tests();
     socket_tests();
