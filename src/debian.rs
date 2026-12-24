@@ -332,6 +332,9 @@ fn unpack(packed: &str) -> Result<usize, String> {
 fn settings() -> Result<(), FsError> {
     let write = |name: &str, content: &str| fs::write_any(&format!("{}/{}", NEW, name), content.as_bytes());
     write("etc/debian_chroot", "debian\n")?; // prompt ของ bash ขึ้นว่าอยู่ในห้อง Debian
+    // ในห้องนี้เป็น root ด้วย sudo ไม่ได้ (เราไม่มี setuid): บอกว่าต้องทำอย่างไรแทน
+    write("usr/local/bin/sudo", "#!/bin/sh\necho \"Leave this room first (type exit), then:  sudo debian $*\" >&2\nexit 1\n")?;
+    FS.lock().chmod(&format!("{}/usr/local/bin/sudo", NEW), 0o755)?;
     write("etc/hostname", "myos\n")
 }
 
@@ -339,8 +342,8 @@ pub fn remove() -> Result<String, String> {
     if !FS.lock().is_dir(ROOT) {
         return Err(String::from("Debian is not installed"));
     }
-    let count = fs::remove_tree_any(ROOT).map_err(text)?;
-    Ok(format!("Debian is gone ({} files and folders). Your own files in /home were not touched.", count))
+    fs::remove_tree_any(ROOT).map_err(text)?;
+    Ok(String::from("Debian is gone. Your own files in /home were not touched."))
 }
 
 // ---------- เข้าห้อง ----------

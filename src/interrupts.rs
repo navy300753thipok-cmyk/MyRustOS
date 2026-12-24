@@ -118,6 +118,8 @@ isr_common:
     push r15
     // เราอยู่ฝั่ง MIRROR: โปรแกรมแบบที่อยู่ตายตัวใช้ช่วงล่างของที่อยู่เอง ตารางหน้าตอนมันทำงานจึงไม่มีเคอร์เนลที่ที่อยู่ปกติ
     // มาจาก ring 3 (หรือพลาดระหว่างกำลังกลับไป: rip อยู่ฝั่ง MIRROR = ติดลบ) ให้ใช้ตารางของเคอร์เนลก่อน แล้วย้ายมาที่อยู่ปกติ
+    cmp dword ptr [rip + low_programs], 0
+    je .Lkernel_tables      // ไม่มีโปรแกรมแบบนั้นเปิดอยู่เลย (ปกติ): ไม่ต้องดูอะไรต่อ
     test byte ptr [rsp + 144], 3
     jnz .Lfrom_program
     cmp dword ptr [rsp + 140], 0
@@ -177,6 +179,8 @@ isr_common:
     fxrstor [rsp]
 .Lrestored:
     // กลับไปโปรแกรมที่ใช้ช่วงล่างเอง: ย้ายไปฝั่ง MIRROR ก่อน แล้วค่อยเปลี่ยนเป็นตารางหน้าของมัน
+    cmp dword ptr [rip + low_programs], 0
+    je .Lleave
     test byte ptr [rbp + 144], 3
     jz .Lleave
     swapgs

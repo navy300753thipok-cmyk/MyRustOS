@@ -35,6 +35,10 @@ pub const USER_END: u64 = 0x7FFF_FFFF_F000; // เท่า Linux
 pub const LOW_START: u64 = 0x1_0000; // ต่ำกว่านี้ห้ามใช้เสมอ: pointer ว่างต้องพัง
 pub const LOW_END: u64 = 1 << 39;    // ช่องแรกของ P4 ทั้งช่อง
 pub const MIRROR: u64 = 0xFFFF_8000_0000_0000; // หน่วยความจำของเคอร์เนลเห็นได้ที่นี่ด้วย ในตารางหน้าทุกชุด (paging::mirror)
+// มีโปรแกรมที่ใช้ช่วงล่างเองอยู่กี่ตัว (interrupts.rs อ่านใน assembly) ต้องไม่เป็น 0 ตราบใดที่ตารางหน้าของมันยังอยู่
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+static low_programs: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 const LOW_VIEW: u64 = MIRROR + LOW_END; // ช่องถัดไป: เคอร์เนลมองช่วงล่างของโปรแกรมที่กำลังรันผ่านตรงนี้
 
 // ที่อยู่ของโปรแกรม → ที่อยู่ที่เคอร์เนลใช้แตะ
@@ -477,6 +481,7 @@ impl AddressSpace {
         let mirror = (MIRROR >> 39) as usize & 0x1FF;
         unsafe { *(low.0.as_mut_ptr() as *mut u64).add(mirror) = *(space.top.0.as_ptr() as *const u64).add(mirror) };
         space.low = Some(low);
+        low_programs.fetch_add(1, Ordering::SeqCst);
         space
     }
 
@@ -1101,6 +1106,9 @@ impl Drop for AddressSpace {
             self.release(swap_entry(slot, 0));
         }
         self.regions.values().for_each(|r| count_writable(r, -1));
+        if self.low.is_some() {
+            low_programs.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 

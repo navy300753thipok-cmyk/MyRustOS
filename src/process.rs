@@ -1412,6 +1412,8 @@ fn return_to_user(context: &Context) -> ! {
             "2:",
             "fxrstor [rcx]",
             "3:",
+            "cmp dword ptr [rip + low_programs], 0",
+            "je 5f",
             "test byte ptr [rsi + 144], 3",
             "jz 5f",
             "swapgs",
